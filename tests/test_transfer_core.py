@@ -1785,6 +1785,7 @@ class BlenderTests(TransferScene, unittest.TestCase):
         self.assertFalse(self.settings.seam_sync_across_objects)
         self.assertAlmostEqual(self.settings.seam_distance, 0.0001)
         self.assertFalse(self.settings.normalize_weights_after_transfer)
+        self.assertFalse(self.settings.crotch_smoothing)
         # FFXIV models take 8 bones per vertex.
         self.assertTrue(self.settings.enforce_four_bone_limit)
         self.assertEqual(self.settings.num_limit_groups, 8)
@@ -1798,8 +1799,10 @@ class BlenderTests(TransferScene, unittest.TestCase):
         self.settings.seam_sync_across_objects = True
         self.settings.seam_distance = 0.01
         self.settings.normalize_weights_after_transfer = True
+        self.settings.crotch_smoothing = True
         self.settings.num_limit_groups = 4
         bpy.ops.magic_fit.reset_transfer_settings()
+        self.assertFalse(self.settings.crotch_smoothing)
         self.assertEqual(self.settings.num_limit_groups, 8)
         self.assertTrue(self.settings.virtual_merge)
         self.assertTrue(self.settings.seam_sync)
@@ -2194,9 +2197,10 @@ class CreaseSmoothingTests(TransferScene, unittest.TestCase):
     """How Weight Transfer trusts its matches: copied where the mesh lies on the body, blended where it bridges
     a crease, hems, fingers and the pose left out."""
 
-    def crease_scene(self, gusset=False):
+    def crease_scene(self, gusset=False, tight=False):
         """A V-shaped groove weighted to bones L and R, and a narrow strap lying in it. With `gusset`, a
-        wider piece instead that lies on both walls and bridges the bottom of the groove."""
+        wider piece instead that lies on both walls and bridges the bottom of the groove; with `tight` too, it
+        follows the walls down into the groove instead."""
         data = bpy.data.armatures.new('CreaseRig')
         rig = bpy.data.objects.new('CreaseRig', data)
         bpy.context.collection.objects.link(rig)
@@ -2230,7 +2234,7 @@ class CreaseSmoothingTests(TransferScene, unittest.TestCase):
         if gusset:
             # 1 mm above the walls, and flat across the groove where they're less than 2 cm high.
             sx, sy = np.meshgrid(np.linspace(-0.05, 0.05, 26), np.linspace(-0.06, 0.06, 13), indexing='ij')
-            height = np.maximum(np.abs(sx.ravel()), 0.02) + 0.001
+            height = np.maximum(np.abs(sx.ravel()), 0.0 if tight else 0.02) + 0.001
             strap = rigged('Gusset', np.column_stack([sx.ravel(), sy.ravel(), height]), quads(26, 13))
         else:
             sx, sy = np.meshgrid(np.linspace(-0.012, 0.012, 7), np.linspace(-0.06, 0.06, 13), indexing='ij')
@@ -2936,6 +2940,7 @@ class CreaseSmoothingTests(TransferScene, unittest.TestCase):
         # With its bones as the thighs (their heads at z == 0.03, no knees), the pass reaches the gusset's middle
         # where it lies lower than them.
         zone = (rest[:, 2] < 0.03) & (np.abs(x) < wt.CROTCH_REACH)
+        self.settings.crotch_smoothing = True
         smooth, process = transfer.smooth_crotch, transfer.process_weights
         calls, results, stretch = [], {}, {}
 
@@ -2965,9 +2970,18 @@ class CreaseSmoothingTests(TransferScene, unittest.TestCase):
             self.assertEqual([name for name, _changed in calls], ['smooth_crotch', 'process_weights'])
             self.assertGreater(calls[0][1], 0)
             bone.rotation_euler = (0, 0, 0)
+            bpy.context.view_layer.update()
+            # With Smooth Crotch off it isn't run: the weights are what no pass gives.
+            calls.clear()
+            self.settings.crotch_smoothing = False
+            self.assertEqual(bpy.ops.magic_fit.transfer_weights(), {'FINISHED'})
+            self.assertEqual([name for name, _changed in calls], ['process_weights'])
+            off = self.read(gusset, ['L', 'R'])
+            self.settings.crotch_smoothing = True
             self.settings.num_limit_groups = 1
             self.assertEqual(bpy.ops.magic_fit.transfer_weights(), {'FINISHED'})
             limited_weights = self.read(gusset, ['L', 'R'])
+        np.testing.assert_allclose(off, results['plain'], atol=1e-6)
         changed = np.any(np.abs(results['averaged'] - results['plain']) > 1e-5, axis=1)
         self.assertTrue(changed.any())
         np.testing.assert_allclose(results['averaged'][~zone], results['plain'][~zone], atol=1e-6)
@@ -2977,6 +2991,25 @@ class CreaseSmoothingTests(TransferScene, unittest.TestCase):
         # The group limit still holds.
         self.assertLessEqual(np.count_nonzero(limited_weights > 0, axis=1).max(), 1)
         np.testing.assert_allclose(limited_weights.sum(axis=1), 1, atol=1e-5)
+
+    def test_tight_cloth_between_the_legs_keeps_the_skin_weights_unless_smoothed(self):
+        rig, cloth, x = self.crease_scene(gusset=True, tight=True)
+        rest = np.array([vertex.co[:] for vertex in cloth.data.vertices])
+        # The same region as above: below the thighs' heads, within CROTCH_REACH of the middle.
+        zone = (rest[:, 2] < 0.03) & (np.abs(x) < wt.CROTCH_REACH)
+        skin = self.copied(cloth)
+        written = {}
+        with patch.object(wt, 'HEM_LEGS', ('L', 'R')):
+            for smoothing in (False, True):
+                self.settings.crotch_smoothing = smoothing
+                self.assertEqual(bpy.ops.magic_fit.transfer_weights(), {'FINISHED'})
+                written[smoothing] = self.read(cloth, ['L', 'R'])
+        # Off (the default), the cloth lying in the crease keeps the weights of the body under it.
+        off = np.abs(written[False][zone] - skin[zone]).max()
+        self.assertLess(off, 0.02, off)
+        # On, it's averaged there, and only there.
+        self.assertGreater(np.abs(written[True][zone] - written[False][zone]).max(), 0.05)
+        np.testing.assert_allclose(written[True][~zone], written[False][~zone], atol=1e-6)
 
 
 if __name__ == '__main__':

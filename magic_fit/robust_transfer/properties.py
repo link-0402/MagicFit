@@ -185,6 +185,15 @@ class WeightTransferSettings(bpy.types.PropertyGroup):
         ),
         default=False,
     )
+    crotch_smoothing: BoolProperty(
+        name="Smooth Crotch",
+        description=(
+            "Average the weights of the cloth between the legs with their neighbors' once, so it stretches less "
+            "when the legs part. Its weights then differ more from the body's under it, so tight bottoms can clip "
+            "at the crotch when moving. Not With Customize+, on posed transfers or on Rigid meshes"
+        ),
+        default=False,
+    )
     normalize_weights_after_transfer: BoolProperty(
         name="Normalize Weights After Transfer",
         description="Make the bone weights of each changed vertex add up to 1. Locked groups aren't changed",

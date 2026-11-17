@@ -57,6 +57,9 @@ def _draw_settings(layout, settings):
         row.prop(settings, "seam_sync_across_objects", text="Across Objects")
         col = body.column(heading="Weights")
         col.prop(settings, "normalize_weights_after_transfer", text="Normalize")
+        row = col.row()
+        row.active = not settings.use_cplus
+        row.prop(settings, "crotch_smoothing")
         row = body.row()
         row.enabled = not settings.enforce_four_bone_limit
         row.prop(settings, "group_selection")

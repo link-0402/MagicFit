@@ -751,7 +751,8 @@ HEM_FLEX_BRIDGE = 0.5
 # same tearing. On 13 trousers and shorts over 15 poses, one pass took the inseam edges growing over 5 mm down by
 # 12 %, for 11 % more of the area under the skin (on 5 briefs: 63 % down, for 22 % more); three passes 19 %, for
 # 30 % more (82 %, for 51 % more). Repeating while edges still tore in the poses, or while a pass still shortened
-# the longest growth, did no better than one pass.
+# the longest growth, did no better than one pass. Only with Smooth Crotch on (crotch_smoothing, off by default since
+# 2026-11-17): it moves the crotch's weights off the body's, and tight bottoms clip there.
 CROTCH_REACH = 0.04
 CROTCH_PASSES = 1
 
