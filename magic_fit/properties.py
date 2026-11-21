@@ -631,7 +631,10 @@ class MagicFitSettings(bpy.types.PropertyGroup):
     )
     hair_joint_blend: FloatProperty(
         name="Joint Blend",
-        description="How smoothly the hair bones blend into each other at their joints. Higher: softer bends",
+        description=(
+            "How smoothly the hair bones blend into each other at their joints. Higher: softer bends. With the "
+            "hair's own skeleton, at most the length of the shorter bone at each joint"
+        ),
         subtype='DISTANCE',
         default=0.30,
         min=0.0,

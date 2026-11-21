@@ -819,7 +819,13 @@ def hair_weights(points, tris, rig, *, hang_start=0.025, hang_length=0.07, neck_
                     length = down[mine, i][order][min(np.searchsorted(cumulative, HAIR_LENGTH_SHARE), len(order) - 1)]
                 even = length * np.arange(len(chain.bones)) / len(chain.bones)
                 joints = chain.joints + chain_stretch * (np.maximum(chain.joints, even) - chain.joints)
-                widths[1:] = np.maximum(joint_blend, JOINT_SPREAD * np.diff(joints))
+                spacing = np.diff(joints)
+                if rig.custom:
+                    # The hair's own bones are short (bangs: about 7 cm): a joint blends over at most the
+                    # shorter bone next to it, so no vertex takes more than two bones of one chain.
+                    widths[1:] = np.minimum(joint_blend, np.minimum(spacing, np.append(spacing[1:], np.inf)))
+                else:
+                    widths[1:] = np.maximum(joint_blend, JOINT_SPREAD * spacing)
             shares = segment_shares(down[:, i], joints, widths)
             hangs = hanging if hang is None else hang[:, i]
             for k, bone in enumerate(chain.bones):

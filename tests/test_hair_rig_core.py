@@ -2360,6 +2360,31 @@ def test_ramp_from_first_joint():
               float(np.abs(planned - weights).max()) if _names == bone_names else math.inf))
 
 
+def test_short_chain_joints():
+    # A 25 cm lock with a chain of 3 bones of about 8 cm: the default 30 cm Joint Blend would give every vertex all
+    # three bones, so the lock moved as one plate. Its joints blend over at most the shorter bone next to them.
+    model_rig = rig(MIQOTE)
+    co, tris, (lock,) = join([hair.strip((0.085, -0.035, 1.53), (0.09, -0.045, 1.28), 0.025, (0.0, 1.0, 0.0))])
+    plan = hairrig.plan_selection(co, tris, model_rig, lock)
+    check(plan is not None and len(plan.joints) == 3, "short chain: the lock gets 3 bones")
+    if plan is None:
+        return
+    custom = own_rig(model_rig, [plan], None)
+    bones = [hairrig.bone_name(0, b) for b in range(3)]
+    counts = {}
+    for blend in (0.30, 0.01):
+        names, weights = hairing.hair_weights(co, tris, custom, joint_blend=blend, layer_range=0.0)
+        own = weights[:, [names.index(name) for name in bones]]
+        hanging = own.sum(1) > 0.5
+        counts[blend] = (own[hanging] > 0.02).sum(1)
+    print("      vertices on 2 bones: {:d} at 0.30, {:d} at 0.01".format(
+        int((counts[0.30] == 2).sum()), int((counts[0.01] == 2).sum())))
+    check(int(counts[0.30].max()) <= 2, "short chain: no vertex on all three bones at Joint Blend 0.30 ({:d} at most)"
+          .format(int(counts[0.30].max())))
+    check((counts[0.01] == 2).sum() < (counts[0.30] == 2).sum(),
+          "short chain: a Joint Blend under the bone length still blends less")
+
+
 def test_cap_stays():
     # The fringe with the neck sheet behind it: the lone fringe gets no chain (test_lanes_flat_fringe), and with no
     # chain the cap would stay trivially.
@@ -2613,7 +2638,7 @@ def main():
                      test_edited_rig_is_kept, test_branch_starts_chain, test_chain_collection, test_bones_hash,
                      test_kind_change_writes_json,
                      test_state_keeps_light, test_state_keeps_columns, test_old_rig_state, test_chain_along,
-                     test_ramp_from_first_joint,
+                     test_ramp_from_first_joint, test_short_chain_joints,
                      test_cap_stays, test_bun_light, test_own_neck_weight, test_ramp_follows_edited_bone,
                      test_selection_chain, test_selection_two_cards, test_selection_stacked_cards, test_add_chain,
                      test_add_chain_keeps_edits, test_delete_chain, test_delete_chain_unsynced):
