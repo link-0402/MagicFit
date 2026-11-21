@@ -25,8 +25,8 @@ Then every hanging vertex gets one area (`areas`), by where it hangs:
   average (by area) and ends no lower than the neck pivot (j_kubi) + BANGS_ABOVE. In a split part, its vertices
   within FRONT_ANGLE of the front at that height or higher.
 - With Hair Type Ponytail the back area is the tail: the back hair, and every whole part rooted behind the ears,
-  wherever it then hangs (of its top ROOT_SHARE by height, most lies beyond ROOT_BEHIND from the front). A split part
-  stays split; its back vertices are the tail.
+  wherever it then hangs (of its top ROOT_SHARE by height, most lies beyond ROOT_BEHIND from the front; a tie within
+  ROOT_TIE is not most). A split part stays split; its back vertices are the tail.
 - The hair is short when under SHORT_SHARE of its hanging hair (by area) lies more than SHORT_BELOW below the neck
   pivot + BANGS_ABOVE.
 
@@ -78,7 +78,7 @@ The whole rig (`plan`; `detect` proposes its counts):
   gives it the arc its hanging hair covers (RING_BIN) per Chain Spacing.
 - Over the budget (`hairrig.MAX_HAIR_BONES`) the bones get longer by `hairrig.BONE_GROWTH` and every area is planned
   again, until the rig fits or every chain has two bones; nothing merges.
-- The chains are in name order, by their first joint's angle around the head, then its X. Each area is one sheet,
+- The chains are in name order, by their first joint's angle around the head, then (within ANGLE_TIE) its X. Each area is one sheet,
   numbered by its first chain; a chain's order is its place across its area.
 
 Like `hairing`, nothing here depends on the 3D view.
@@ -108,9 +108,11 @@ DEPTH_BIAS = 0.2
 # right never share a part.
 MIDDLE_WIDTH = 0.08
 # With Hair Type Ponytail, a whole part is rooted behind the ears, and tied into the tail, when most (by area) of
-# its top ROOT_SHARE (of its height) lies beyond ROOT_BEHIND (degrees) from the front.
+# its top ROOT_SHARE (of its height) lies beyond ROOT_BEHIND (degrees) from the front. Ties are not most: half and
+# half within ROOT_TIE stays where it is, and a row within ROOT_TIE (of the height) below ROOT_SHARE is in the top.
 ROOT_BEHIND = 90.0
 ROOT_SHARE = 0.2
+ROOT_TIE = 1e-3
 # Short hair: less than SHORT_SHARE of the hanging hair (by area) lies more than SHORT_BELOW (metres) below the neck
 # pivot + BANGS_ABOVE.
 SHORT_BELOW = 0.05
@@ -161,6 +163,9 @@ MIN_BONE = LEVEL_STEP
 # Detect on short hair: its Bang Chains are the arc it covers around the head per Chain Spacing, the arc being the
 # RING_BIN (degrees) directions around the head's axis that hold hanging hair times its median distance from the axis.
 RING_BIN = 15.0
+# The chains are named by their first joint's angle around the head; those within ANGLE_TIE (degrees) of the one
+# before them go by X.
+ANGLE_TIE = 0.5
 
 
 class Hair:
@@ -249,10 +254,12 @@ def areas(hair, ponytail=False):
             best = LEFT if np.average(x, weights=weight[mine]) >= 0.0 else RIGHT
         label[mine] = best
         if ponytail:
-            # Rooted behind the ears: most of its top lies behind.
-            root = depth <= ROOT_SHARE
+            # Rooted behind the ears: most of its top lies behind, by more than ROOT_TIE. A lock whose top row
+            # straddles the ear half and half, or with a row on ROOT_SHARE, doesn't flip between side hair and tail
+            # with the rounding of its points.
+            root = depth <= ROOT_SHARE + ROOT_TIE
             behind = turn[mine] > math.radians(ROOT_BEHIND)
-            if weight[mine][root & behind].sum() > 0.5 * weight[mine][root].sum():
+            if weight[mine][root & behind].sum() > (0.5 + ROOT_TIE) * weight[mine][root].sum():
                 label[mine] = BACK
                 continue
         ahead = np.average(turn[mine], weights=weight[mine]) <= math.radians(FRONT_ANGLE)
@@ -812,7 +819,8 @@ def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_B
     longer (`hairrig.BONE_SPACING` grows by `hairrig.BONE_GROWTH`) and every area is planned again, until the rig
     fits or every chain has `hairrig.CHAIN_BONES`[0] bones; nothing merges.
 
-    The chains are in name order: by their first joint's angle around the head (`hairrig._angle`), then its X. Each
+    The chains are in name order: by their first joint's angle around the head (`hairrig._angle`), then within
+    ANGLE_TIE its X. Each
     area is one sheet, the sheets numbered from 0 in the order of their first chain; a chain's order is its place in
     its area: +X first behind, front to back at the sides, -X first across the front, from the front toward +X
     around short hair."""
@@ -852,7 +860,17 @@ def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_B
         chains.append((name, place, hairrig.ChainPlan(
             kinds[name], joints, tip, float(hair.area[lane.members].sum()), False, hairrig._angle(rig, joints[0]),
             np.sort(hair.index[lane.members]), light=lane.light, length=length, moved=lane.moved, lifted=lane.lifted)))
-    chains.sort(key=lambda item: (round(item[2].angle, 6), item[2].joints[0][0]))
+    # Chains within ANGLE_TIE of each other around the head (mirrored ones, left and right) go by X: a tie broken by
+    # rounding would swap their names when the hair's points round differently.
+    chains.sort(key=lambda item: item[2].angle)
+    tied, ordered = [], []
+    for item in chains + [None]:
+        if tied and (item is None or item[2].angle - tied[-1][2].angle > ANGLE_TIE):
+            ordered += sorted(tied, key=lambda tie: tie[2].joints[0][0])
+            tied = []
+        if item is not None:
+            tied.append(item)
+    chains = ordered
     sheets = {}
     for name, _place, chain in chains:
         chain.sheet = sheets.setdefault(name, len(sheets))

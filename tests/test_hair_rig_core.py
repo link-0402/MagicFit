@@ -461,6 +461,30 @@ def test_lanes_ponytail_areas():
           "lanes ponytail: of the one-piece mesh only the hair beyond SIDE_ANGLE is the tail")
 
 
+def test_lanes_noise():
+    # Rebuild reads the hair through its armature modifier, so new weights round its points differently. The long
+    # hair's side locks have a top row straddling the ear (78 and 94 degrees, equal areas) and mirror each other:
+    # rounding used to move a lock into the tail (3 to 7 chains) and swap the left and right chains' names.
+    co, tris, _part, _names = long_hair()
+    model_rig = rig(MIQOTE)
+    cap = hairing.cap_depth(co, tris, model_rig)
+    rng = np.random.default_rng(1)
+    for ponytail, counts in ((True, hairrig.ChainCounts(back=2, ponytail=1, left=2, right=2, bangs=2)), (False, None)):
+        plans = hairrig.plan_layout(co, tris, model_rig, cap=cap, ponytail=ponytail, counts=counts)[0]
+        same, moved = 0, 0.0
+        for _draw in range(10):
+            noisy = hairrig.plan_layout(co + rng.normal(0.0, 1e-7, co.shape), tris, model_rig, cap=cap,
+                                        ponytail=ponytail, counts=counts)[0]
+            if [(p.kind, len(p.joints)) for p in noisy] != [(p.kind, len(p.joints)) for p in plans]:
+                continue
+            same += 1
+            moved = max(moved, max(float(np.abs(np.vstack((a.joints, a.tip)) - np.vstack((b.joints, b.tip))).max())
+                                   for a, b in zip(plans, noisy)))
+        check(len(plans) > 2 and same == 10 and moved < 1e-4,
+              "lanes noise: {:s}: 1e-7 m of noise keeps the {:d} chains, in order ({:d} of 10 the same, joints {:.2e} m "
+              "apart at most)".format("ponytail" if ponytail else "loose, Detect", len(plans), same, moved))
+
+
 def test_lanes_nothing_hangs():
     co, tris, _ranges = join([hair.cap()])
     check(hairlanes.measure(co, tris, rig()) is None, "lanes nothing hangs: a cap alone measures as None")
@@ -2630,7 +2654,7 @@ def main():
                      test_lanes_detect_width,
                      test_lanes_rig_counts, test_lanes_left_right_apart, test_lanes_order_and_sheets,
                      test_lanes_area_without_hair, test_lanes_short_ring, test_lanes_loose_ties_nothing,
-                     test_lanes_ponytail, test_lanes_budget, test_lanes_detect, test_lanes_no_counts, test_lanes_empty,
+                     test_lanes_ponytail, test_lanes_noise, test_lanes_budget, test_lanes_detect, test_lanes_no_counts, test_lanes_empty,
                      test_lanes_moved_rig, test_lanes_card_hair_time, test_plan_layout_is_lanes, test_lanes_maeve,
                      test_lanes_briar, test_lanes_flat_fringe, test_lanes_neck_layer, test_lanes_neck_only_layer,
                      test_lanes_cap_rim, test_lanes_roots_near_scalp,
