@@ -2409,6 +2409,38 @@ def test_short_chain_joints():
           "short chain: a Joint Blend under the bone length still blends less")
 
 
+def test_strand_below_root():
+    # The cap and a lock lying close along the side of the head, its chain rooted at its top, high on the cap (the
+    # user's bangs hang 1-2.5 cm in front of the temple, where the head is still scalp): below its first joint the
+    # chain takes the whole lock, however close to the head it lies, and the cap under the root stays on the head.
+    model_rig = rig(MIQOTE)
+    co, tris, (cap, lock) = join([hair.cap(race=MIQOTE),
+                                  hair.strip((0.085, -0.035, 1.53), (0.09, -0.045, 1.28), 0.025, (0.0, 1.0, 0.0))])
+    plan = hairrig.plan_selection(co, tris, model_rig, lock)
+    check(plan is not None, "strand below root: the lock gets a chain")
+    if plan is None:
+        return
+    custom = own_rig(model_rig, [plan], hairing.cap_depth(co, tris, model_rig))
+    names, weights = hairing.hair_weights(co, tris, custom, layer_range=0.0)
+    along, first = chain_along(custom, co)
+    held = ~hairrig._hanging(custom.scalp(co), custom.head_distance(co), custom.cap_depth)
+    on_lock = np.zeros(len(co), dtype=bool)
+    on_lock[lock] = True
+    lying = on_lock & held & (along > 0.5 * hairing.RAMP_SHARE * first)
+    under = np.zeros(len(co), dtype=bool)
+    under[cap] = True
+    under &= held & (along > 0.0)
+    own = own_weight(names, weights)
+    print("      {:d} lock vertices below the ramp lying on the cap, {:d} cap vertices below the root".format(
+        int(lying.sum()), int(under.sum())))
+    check(lying.any() and float(own[lying].min()) >= 0.95,
+          "strand below root: the lock below its first joint hangs, where it lies on the cap too ({:.3f} at least)"
+          .format(float(own[lying].min()) if lying.any() else math.nan))
+    check(under.any() and float(own[under].max()) <= 1e-6,
+          "strand below root: the cap under the chain stays on the head ({:.2e} at most)".format(
+              float(own[under].max()) if under.any() else math.nan))
+
+
 def test_cap_stays():
     # The fringe with the neck sheet behind it: the lone fringe gets no chain (test_lanes_flat_fringe), and with no
     # chain the cap would stay trivially.
@@ -2663,7 +2695,7 @@ def main():
                      test_kind_change_writes_json,
                      test_state_keeps_light, test_state_keeps_columns, test_old_rig_state, test_chain_along,
                      test_ramp_from_first_joint, test_short_chain_joints,
-                     test_cap_stays, test_bun_light, test_own_neck_weight, test_ramp_follows_edited_bone,
+                     test_strand_below_root, test_cap_stays, test_bun_light, test_own_neck_weight, test_ramp_follows_edited_bone,
                      test_selection_chain, test_selection_two_cards, test_selection_stacked_cards, test_add_chain,
                      test_add_chain_keeps_edits, test_delete_chain, test_delete_chain_unsynced):
             print("==", test.__name__)

@@ -17,7 +17,7 @@ Hair Weights needs no weights and no armature:
   95 % three times as far (1 - exp(-(distance - start) / length)), as the game's hair and well-made
   modded hair both do on average. With the hair's own skeleton (`hairrig`) its chains tell instead: each
   takes the hair from about its first joint down, the hair over the face and what stands off the cap, a light
-  chain a third of the latter (see `own_hanging`).
+  chain a third of the latter, and all of a strand that leaves the scalp (see `own_hanging`).
 - The hanging part goes to a chain of hair bones (a chain runs from a bone hanging from the head down
   its children, and on past the last one along its axis), by a score of how close the vertex is to
   it, how far around the head from it, whether it falls on the side of the head the chain's hair
@@ -224,6 +224,17 @@ STAND_BLEND = 0.01
 RAMP_SHARE = 0.5
 LIGHT_SHARE = 1.0 / 3.0
 SCALP_BLEND = 0.2
+# Below a chain's first joint the chain takes all of a loose part whose hair it takes there leaves the scalp,
+# however close to the head it lies (bangs hanging 1-2.5 cm in front of the temple): none when FREE_START of that
+# hair's area lies off the scalp (weighted by how far off, `own_hanging`), all from FREE_START + FREE_BLEND. Of a
+# whole loose part, a cap lying on the head has 0-4 %, bang strands and ponytail cards 40-100 % (the user's
+# c0201h0127, 2026-11-21). Only hair within FREE_REACH of the chain (metres), fading out over FREE_FADE: that hair's
+# bangs and ponytail lie within 1.7 and 3.8 cm of their chains, while short hair with few chains has cap strands
+# 7-19 cm from the nearest one (c0801h0001, h0052, h0194).
+FREE_START = 0.10
+FREE_BLEND = 0.15
+FREE_REACH = 0.04
+FREE_FADE = 0.02
 # A hair with less than CAP_MIN_AREA (m²) over the scalp has no cap of its own: its cap depth is CAP_FALLBACK.
 CAP_FALLBACK = 0.01
 CAP_MIN_AREA = 0.001
@@ -705,9 +716,11 @@ def chain_shares(model, rig, chains):
     return share / share.sum(1, keepdims=True)
 
 
-def own_hanging(points, tris, rig, chains):
+def own_hanging(points, tris, rig, chains, part=None, share=None):
     """How much of hair ``points`` (world space, rest pose) with triangles ``tris`` hangs from each of
-    the ``chains`` of the hair's own skeleton (``rig`` custom): (n, len(chains)).
+    the ``chains`` of the hair's own skeleton (``rig`` custom): (n, len(chains)). ``part`` numbers each point's
+    loose part (from 0); without it each point is a part of its own. ``share`` is `chain_shares` of the points
+    when already known.
 
     A chain takes the hair down it (`Chain.along`) from none half a ramp above its first joint to all of it
     half a ramp below, the ramp being RAMP_SHARE of its first bone's length: hair above a chain stays with
@@ -716,18 +729,31 @@ def own_hanging(points, tris, rig, chains):
     from these points when not known), blending in over STAND_BLEND; a light chain takes only LIGHT_SHARE of
     that. Hair is over the scalp by its scalp share (`HairRig.scalp`): none of it SCALP_BLEND below
     SCALP_HALF, all of it from SCALP_HALF on, so all the hair `hairrig` holds counts as over the scalp. Hair
-    lying on the cap over the scalp stays with the head."""
+    lying on the cap over the scalp stays with the head, except below the first joint: there the chain takes
+    all of a loose part whose hair it takes there (the part's points it has the most of, below its first joint)
+    leaves the scalp (FREE_START, FREE_BLEND), within FREE_REACH of it (fading out over FREE_FADE). So the user's
+    bones decide where strands start to hang, and a cap lying on the head under a chain raised onto it stays,
+    joined to other hanging hair or not."""
     model = rig.model(points)
-    share = rig.scalp(points)
-    cap = rig.cap_depth if rig.cap_depth is not None else cap_depth(points, tris, rig, share=share)
-    scalp = smoothstep((share - SCALP_HALF + SCALP_BLEND) / SCALP_BLEND)
+    scalp_share = rig.scalp(points)
+    cap = rig.cap_depth if rig.cap_depth is not None else cap_depth(points, tris, rig, share=scalp_share)
+    scalp = smoothstep((scalp_share - SCALP_HALF + SCALP_BLEND) / SCALP_BLEND)
     stand = smoothstep((rig.head_distance(points) - cap - STAND_MARGIN) / STAND_BLEND)
+    area = vertex_areas(points, np.asarray(tris, dtype=np.int64).reshape(-1, 3))
+    part = np.arange(len(points)) if part is None else np.asarray(part)
+    parts = int(part.max()) + 1 if len(part) else 0
+    nearest = (chain_shares(model, rig, chains) if share is None else share).argmax(1)
     hang = np.zeros((len(points), len(chains)))
     for i, chain in enumerate(chains):
+        distance, _down, along = chain._closest(model)
         width = RAMP_SHARE * (float(chain.seg[0]) if len(chain.seg) else BONE_LENGTH)
-        ramp = smoothstep((chain.along(model) + 0.5 * width) / width)
+        ramp = smoothstep((along + 0.5 * width) / width)
         light = LIGHT_SHARE if chain.root in rig.light else 1.0
-        hang[:, i] = ramp * ((1.0 - scalp) + scalp * stand * light)
+        taken = (nearest == i) & (along > 0.0)
+        total = np.bincount(part[taken], area[taken], minlength=parts)
+        off = np.bincount(part[taken], (area * (1.0 - scalp))[taken], minlength=parts) / np.maximum(total, 1e-12)
+        free = smoothstep((off - FREE_START) / FREE_BLEND)[part] * (1.0 - smoothstep((distance - FREE_REACH) / FREE_FADE))
+        hang[:, i] = ramp * np.maximum((1.0 - scalp) + scalp * stand * light, free * ramp)
     return hang
 
 
@@ -780,22 +806,23 @@ def hair_weights(points, tris, rig, *, hang_start=0.025, hang_length=0.07, neck_
         for i, chain in enumerate(chains):
             down[:, i] = chain.project(model)[1]
         share = chain_shares(model, rig, chains)
+        if weld is None:
+            weld, weld_count = fitting.weld_groups(points, fitting.WELD_DISTANCE)
+        else:
+            weld_count = int(weld.max()) + 1 if len(weld) else 0
+        part = None
+        if len(tris):
+            wt = weld[tris]
+            part = components(weld_count, np.vstack([wt[:, [0, 1]], wt[:, [1, 2]]]))[weld]
         # How much of each vertex hangs from each chain: the same for every chain, unless the hair has its own.
         if rig.custom:
-            hang = own_hanging(points, tris, rig, chains)
+            hang = own_hanging(points, tris, rig, chains, part, share)
             hanging = (share * hang).sum(1)
         else:
             hanging = hanging_share(rig.head_distance(points), hang_start, hang_length)
             hang = None
         # Loose parts take their vertices' choice as a whole when they mostly agree.
-        if weld is None:
-            weld, weld_count = fitting.weld_groups(points, fitting.WELD_DISTANCE)
-        else:
-            weld_count = int(weld.max()) + 1 if len(weld) else 0
-        if len(tris):
-            wt = weld[tris]
-            edges = np.vstack([wt[:, [0, 1]], wt[:, [1, 2]]])
-            part = components(weld_count, edges)[weld]
+        if part is not None:
             parts = int(part.max()) + 1
             mass = vertex_areas(points, tris) * np.maximum(hanging, 1e-3)
             pooled = np.zeros((parts, len(chains)))
