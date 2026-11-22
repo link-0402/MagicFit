@@ -40,6 +40,8 @@ Accumulate every dab smooths the weights the last ones left.
 Like `painting`, nothing here depends on the 3D view.
 """
 
+from itertools import chain
+
 import numpy as np
 from mathutils.bvhtree import BVHTree
 
@@ -75,6 +77,9 @@ SOLVE_ITERATIONS = 150
 SOLVE_TOLERANCE = 1e-5
 # Solve with SciPy's sparse LU where it can be imported (the tests turn it off to try the fallback).
 USE_SCIPY = True
+# `SmoothStroke._fill` reads the weights of this many vertices at a time into one array (a region of a large
+# Reach on a dense mesh holds 100k vertices).
+FILL_CHUNK = 16384
 _direct = []  # [(scipy.sparse, splu)] once imported, [None] when there's no SciPy
 
 
@@ -125,6 +130,26 @@ def _span(pointers, keys):
     owner = np.repeat(np.arange(len(keys)), lengths)
     offsets = np.arange(len(owner)) - np.repeat(np.cumsum(lengths) - lengths, lengths)
     return starts[owner] + offsets, owner
+
+
+def _dense(rows, width, lookup=None):
+    """The ``rows`` ({group: value} each) as an array (len(rows), width), and where each row has an entry.
+    With ``lookup`` (group -> column, -1 for none), in its columns. Groups past the end are left out."""
+    counts = np.fromiter(map(len, rows), dtype=np.int64, count=len(rows))
+    entries = int(counts.sum())
+    groups = np.fromiter(chain.from_iterable(rows), dtype=np.int64, count=entries)
+    values = np.fromiter(chain.from_iterable(row.values() for row in rows), dtype=np.float64, count=entries)
+    owner = np.repeat(np.arange(len(rows)), counts)
+    if lookup is not None:
+        use = groups < len(lookup)
+        owner, groups, values = owner[use], lookup[groups[use]], values[use]
+    use = (groups >= 0) & (groups < width)
+    owner, groups, values = owner[use], groups[use], values[use]
+    dense = np.zeros((len(rows), width))
+    present = np.zeros((len(rows), width), dtype=bool)
+    dense[owner, groups] = values
+    present[owner, groups] = True
+    return dense, present
 
 
 def close_pairs(points, radius):
@@ -461,6 +486,17 @@ class SmoothStroke(goals.GoalStroke):
         self.smoothed = np.zeros(self.weld_count, dtype=bool)
         self.smoothed_weights = {}  # node -> {group: share} or None, see `_smooth`
         self.coverage = {}          # strongest blend factor applied per vertex (without Accumulate)
+        # For `_blend_all` and `_fill`, per group: which are bones and locked, the column in `table` (-1:
+        # none), and where its name as text sorts (`goals.GoalStroke` breaks ties between weights that way).
+        width = len(self.groups)
+        self.bone_mask = np.zeros(width, dtype=bool)
+        self.bone_mask[[group for group in self.bone_groups if group < width]] = True
+        self.locked_mask = np.zeros(width, dtype=bool)
+        self.locked_mask[[group for group in self.locked if group < width]] = True
+        self.column_lookup = np.full(width, -1, dtype=np.int64)
+        self.column_lookup[self.columns] = np.arange(len(self.columns))
+        self.text_rank = np.empty(width, dtype=np.int64)
+        self.text_rank[sorted(range(width), key=str)] = np.arange(width)
 
     # -------------------------------------------------------------------------
     # Public API
@@ -478,6 +514,11 @@ class SmoothStroke(goals.GoalStroke):
         if len(fresh):
             self._smooth(fresh)
 
+        if self.active is None:
+            self._blend_all(verts, nodes, factors)
+            if self.accumulate:
+                self._fill(np.unique(nodes))  # the next dab smooths what this one left
+            return
         removals = {}
         coverage = self.coverage
         for vert, node, factor in zip(verts.tolist(), nodes.tolist(), factors.tolist()):
@@ -534,29 +575,122 @@ class SmoothStroke(goals.GoalStroke):
         total = sum(kept.values())
         return {key: share / total for key, share in kept.items()} if total > 1e-12 else None
 
+    def _blend_all(self, verts, nodes, factors):
+        """The rest of `apply` for All Groups: `goals.GoalStroke._blend` (with `_compose`) and
+        `painting.WeightEdit._write` for all of a dab's vertices at once, in arrays over the groups. Only
+        the order of additions differs, so the weights agree to rounding (a per-vertex loop took over half
+        of a dab on dense meshes)."""
+        goals = self.smoothed_weights
+        aimed = np.fromiter((goals[node] is not None for node in nodes.tolist()), dtype=bool, count=len(nodes))
+        verts, nodes, factors = verts[aimed], nodes[aimed], factors[aimed]
+        if not self.accumulate:
+            # Within a stroke a vertex moves at most as far as the strongest dab that touched it.
+            coverage = self.coverage
+            reached = np.fromiter((coverage.get(vert, 0.0) for vert in verts.tolist()), dtype=np.float64,
+                                  count=len(verts))
+            stronger = factors > reached + MIN_CHANGE
+            verts, nodes, factors = verts[stronger], nodes[stronger], factors[stronger]
+            coverage.update(zip(verts.tolist(), factors.tolist()))
+        if not len(verts):
+            return
+        vert_list = verts.tolist()
+        for vert in vert_list:
+            self._read(vert)
+        width = len(self.groups)
+        source = self.current if self.accumulate else self.start
+        weights, _present = _dense([source[vert] for vert in vert_list], width)
+        goal, _present = _dense([goals[node] for node in nodes.tolist()], width)
+
+        # The vertex's bone weights: its total, the locked ones' and the shares of the others.
+        bone = self.bone_mask & (weights > 0.0)
+        locked = bone & self.locked_mask
+        free = bone & ~self.locked_mask
+        total = np.where(bone, weights, 0.0).sum(axis=1)
+        unweighted = total <= 1e-9  # no bone weights yet: they all come from the goal
+        total[unweighted] = 1.0
+        free[unweighted] = False
+        budget = total - np.where(locked, weights, 0.0).sum(axis=1)
+        free_weights = np.where(free, weights, 0.0)
+        free_total = free_weights.sum(axis=1)
+        in_shares = free & (free_total > 1e-9)[:, None]
+        shares = np.divide(free_weights, free_total[:, None], out=np.zeros_like(free_weights), where=in_shares)
+        limit = np.maximum(1, self.max_groups - locked.sum(axis=1))
+        # (`GoalStroke._blend` leaves vertices with a budget up to 1e-9 alone, `_compose` up to ZERO_WEIGHT.)
+        ok = budget > ZERO_WEIGHT
+
+        # `_compose`: the largest shares of the goal and the next largest worth keeping, up to the limit.
+        in_goal = goal > 0.0
+        rank = self._ranks(goal, in_goal)
+        kept = in_goal & ((rank == 0) | ((rank < limit[:, None]) & (goal * budget[:, None] > ZERO_WEIGHT)))
+        kept_total = np.where(kept, goal, 0.0).sum(axis=1)
+        ok &= kept_total > 1e-12
+        goal = np.where(kept, goal * (1.0 / np.where(ok, kept_total, 1.0))[:, None], 0.0)
+        goal_total = goal.sum(axis=1)
+        ok &= goal_total > 1e-12
+        goal /= np.where(ok, goal_total, 1.0)[:, None]
+
+        # Blended, without weights too small to keep and beyond the limit, keeping the budget.
+        mixed = shares + (goal - shares) * factors[:, None]
+        changing = in_shares | kept
+        keep = changing & (mixed * budget[:, None] > ZERO_WEIGHT)
+        over = np.flatnonzero(keep.sum(axis=1) > limit)
+        if len(over):
+            keep[over] &= self._ranks(mixed[over], keep[over]) < limit[over, None]
+        norm = np.where(keep, mixed, 0.0).sum(axis=1)
+        ok &= norm > 1e-12
+        new = np.where(keep, np.minimum(mixed / np.where(ok, norm, 1.0)[:, None] * budget[:, None], 1.0), 0.0)
+
+        # `_write`: weights that changed, and memberships this brush faded out.
+        changing &= ok[:, None]
+        new = np.clip(new, 0.0, 1.0)
+        old, present = _dense([self.current[vert] for vert in vert_list], width)
+        added = changing & (new > ZERO_WEIGHT) & (~present | (np.abs(new - old) > MIN_CHANGE))
+        dropped = changing & (new <= ZERO_WEIGHT) & present & (old > ZERO_WEIGHT)
+        groups, current = self.groups, self.current
+        rows, columns = np.nonzero(added)
+        for row, group, weight in zip(rows.tolist(), columns.tolist(), new[rows, columns].tolist()):
+            vert = vert_list[row]
+            groups[group].add((vert,), weight, 'REPLACE')
+            current[vert][group] = weight
+        removals = {}
+        rows, columns = np.nonzero(dropped)
+        for row, group in zip(rows.tolist(), columns.tolist()):
+            vert = vert_list[row]
+            removals.setdefault(group, []).append(vert)
+            del current[vert][group]
+        self._remove(removals)
+        if added.any() or dropped.any():
+            self.changed = self.modified = True
+
+    def _ranks(self, values, mask):
+        """Each entry's place (0, 1...) in its row of ``values`` among those in ``mask``, largest first, ties
+        by the group's name as text, as `goals.GoalStroke` sorts them; entries outside ``mask`` come last."""
+        order = np.lexsort((np.broadcast_to(self.text_rank, values.shape), np.where(mask, -values, np.inf)))
+        rank = np.empty_like(order)
+        np.put_along_axis(rank, order, np.broadcast_to(np.arange(values.shape[1]), values.shape), axis=1)
+        return rank
+
     def _fill(self, nodes):
         """Work out the table rows of ``nodes`` from the weights of their vertices."""
         positions, owner = _span(self.member_pointers, nodes)
         size = np.bincount(owner, minlength=len(nodes))
         source = self.current if self.accumulate else self.start
-        column_of = self.column_of
-        rows, columns, values = [], [], []
-        confidence = np.zeros(len(nodes))
-        for vert, row in zip(self.members[positions].tolist(), owner.tolist()):
+        members = self.members[positions].tolist()
+        for vert in members:
             self._read(vert)
-            entries = [(column_of[group], weight) for group, weight in source[vert].items()
-                       if weight > 0.0 and group in column_of]
-            total = sum(weight for _column, weight in entries)
-            if total <= 1e-9:
-                continue
-            have = min(total, 1.0) / size[row]
-            confidence[row] += have
-            for column, weight in entries:
-                rows.append(row)
-                columns.append(column)
-                values.append(weight / total * have)
         block = np.zeros((len(nodes), len(self.columns)))
-        np.add.at(block, (np.array(rows, dtype=np.int64), np.array(columns, dtype=np.int64)), values)
+        confidence = np.zeros(len(nodes))
+        for start in range(0, len(members), FILL_CHUNK):
+            chunk = slice(start, start + FILL_CHUNK)
+            values, _present = _dense([source[vert] for vert in members[chunk]], len(self.columns),
+                                      self.column_lookup)
+            values = np.where(values > 0.0, values, 0.0)
+            total = values.sum(axis=1)
+            weighted = total > 1e-9
+            rows = owner[chunk][weighted]
+            have = np.minimum(total[weighted], 1.0) / size[rows]
+            confidence += np.bincount(rows, weights=have, minlength=len(nodes))
+            np.add.at(block, rows, values[weighted] / total[weighted, None] * have[:, None])
         self.table[nodes] = block
         self.confidence[nodes] = confidence
         self.known[nodes] = True
@@ -574,20 +708,25 @@ class SmoothStroke(goals.GoalStroke):
         values[:, :-1] = block[:, used]
         values[:, -1] = self.confidence[region]
         smoothed = graph.smooth(region, values, self.reach)[np.searchsorted(region, nodes)]
-        groups = [self.columns[column] for column in used.tolist()]
-        for node, row in zip(nodes.tolist(), smoothed.tolist()):
-            share = np.maximum(row[:-1], 0.0)
-            if row[-1] <= 1e-6 or not len(share):
-                self.smoothed_weights[node] = None
-                continue
-            share = share / row[-1]
-            big = share > CUTOFF
-            if not big.any():
-                big[int(np.argmax(share))] = True
-            kept = share[big]
-            self.smoothed_weights[node] = dict(zip(
-                (groups[column] for column in np.flatnonzero(big).tolist()), (kept / kept.sum()).tolist(),
-            ))
+        # Each node's shares of the groups (of what it has), without those below CUTOFF unless that leaves
+        # none, made to add up to 1; None where nothing around it has weights.
+        aimless = (smoothed[:, -1] <= 1e-6) | (not len(used))
+        share = np.maximum(smoothed[:, :-1], 0.0) / np.where(aimless, 1.0, smoothed[:, -1])[:, None]
+        big = (share > CUTOFF) & ~aimless[:, None]
+        lone = np.flatnonzero(~aimless & ~big.any(axis=1))
+        if len(lone):
+            big[lone, np.argmax(share[lone], axis=1)] = True
+        rows, columns = np.nonzero(big)
+        kept = share[rows, columns]
+        bounds = np.searchsorted(rows, np.arange(len(nodes) + 1))
+        if len(kept):
+            # Summed per node over the kept shares alone, as `kept.sum()` would.
+            kept = kept / np.add.reduceat(kept, bounds[:-1][~aimless])[np.cumsum(~aimless)[rows] - 1]
+        groups = np.asarray(self.columns, dtype=np.int64)[used][columns].tolist()
+        kept = kept.tolist()
+        for node, first, last, empty in zip(nodes.tolist(), bounds[:-1].tolist(), bounds[1:].tolist(),
+                                            aimless.tolist()):
+            self.smoothed_weights[node] = None if empty else dict(zip(groups[first:last], kept[first:last]))
         self.smoothed[nodes] = True
 
 
