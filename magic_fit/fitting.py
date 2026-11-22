@@ -169,8 +169,9 @@ BODY_HITS = 4
 # A vertex rides on the layer under it when it lies no farther from it than this many times the middle of
 # the distances at which its part lies on layers (its thickness). Farther, the gap between them isn't the
 # clothing's thickness (an overlapping panel sunk deep into the body under it): the vertex is fitted on
-# its own, just never closer to that layer than that.
-LAYER_SPREAD = 2.0
+# its own, just never closer to that layer than that. More than twice: where a stack of shells misses one,
+# the shell over the hole lies twice as far from the next one down, and still rides on it.
+LAYER_SPREAD = 2.25
 # Layers riding on layers pass on how the innermost one moves through at most this many of them (a stack
 # of shells, fur or lace, each riding on the one under it).
 MAX_LAYERS = 32
@@ -1985,29 +1986,42 @@ class FitStroke:
         under it (a strap's edge pressed under the top it lies on, which rides on that top; a layer that
         may not move). A vertex lying farther from that layer than its part's layers usually do needs
         that much less (see `_slack`): the layer rises that far before it pushes the vertex. ``riders``
-        need what their own distance from the body (``near``, their closest points) says, and layers
-        that may not move nothing. Over and over, for layers on layers (see ``MAX_LAYERS``)."""
+        need what the spot they ride on needs, as that is how far they go (in a stack of shells, the
+        innermost one's need, not each shell's own), or failing that what their own distance from the
+        body (``near``, their closest points) says, and layers that may not move nothing. Over and over,
+        for layers on layers (see ``MAX_LAYERS``)."""
         rows = np.flatnonzero((self.carrier[fitted] >= 0) & self.carrier_below[fitted])
         if not len(rows):
             return need
         values = np.full(len(self.co), np.nan)
         values[fitted] = need
-        if len(riders):
-            came = self.co[riders] - self.start[riders]
-            values[riders] = self.offset - (near.distance - np.einsum("ij,ij->i", came, near.normal))
-        corners = self.tris[self.carrier[fitted[rows]]]
         # Layers that may not move stay where they are.
-        values[corners[~self.movable[corners]]] = 0.0
+        values[~self.movable] = 0.0
+        corners = self.tris[self.carrier[fitted[rows]]]
         bary = self.carrier_bary[fitted[rows]]
         slack = self._slack(fitted[rows])
+
+        def under(corners, bary):
+            """What the spots under vertices need (by their ``corners`` and ``bary``), and which are known."""
+            found = values[corners]
+            weights = np.where(np.isnan(found), 0.0, bary)
+            total = weights.sum(axis=1)
+            return (weights * np.nan_to_num(found)).sum(axis=1) / np.maximum(total, 1e-12), total > 0.0
+        if len(riders):
+            came = self.co[riders] - self.start[riders]
+            own = self.offset - (near.distance - np.einsum("ij,ij->i", came, near.normal))
+            rider_corners, rider_bary = self.tris[self.carrier[riders]], self.carrier_bary[riders]
         need = need.copy()
         for _ in range(MAX_LAYERS):
-            under = values[corners]
-            weights = np.where(np.isnan(under), 0.0, bary)
-            total = weights.sum(axis=1)
-            under = (weights * np.nan_to_num(under)).sum(axis=1) / np.maximum(total, 1e-12) - slack
-            raised = np.where(total > 0.0, np.maximum(need[rows], under), need[rows])
-            settled = np.array_equal(raised, need[rows])
+            settled = True
+            if len(riders):
+                carried, known = under(rider_corners, rider_bary)
+                carried = np.where(known, carried, own)
+                settled = np.allclose(carried, values[riders], rtol=0.0, atol=1e-9, equal_nan=True)
+                values[riders] = carried
+            below, known = under(corners, bary)
+            raised = np.where(known, np.maximum(need[rows], below - slack), need[rows])
+            settled &= np.array_equal(raised, need[rows])
             need[rows] = raised
             values[fitted[rows]] = raised
             if settled:

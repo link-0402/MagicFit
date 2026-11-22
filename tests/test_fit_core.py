@@ -1087,7 +1087,7 @@ def test_rounded_solid():
 def test_layer_far_over_a_sunk_panel():
     # An outer layer 2 mm over its lining, but where the lining has sunk 11 mm into the body (an overlapping
     # panel pushed in): there the gap between them isn't the clothing's thickness. Pushing the lining out
-    # carried the outer layer 12 mm farther off the skin; now it only keeps twice the layers' usual
+    # carried the outer layer 12 mm farther off the skin; now it only keeps about twice the layers' usual
     # thickness over the lining, and moves with the part of it riding on the lining around it.
     surface = torso()
     lining, tris = uv_sphere(TORSO + 0.001, 144, 72, gaussian(FRONT, 0.08, -0.012 / (TORSO + 0.001)))
@@ -1138,6 +1138,31 @@ def test_stack_of_shells():
     check(max(abs(gap - 0.001) for gap in gaps) < 0.0002 and clear > 0.0005,
           "stack of shells: every shell keeps its distance from the one under it ({} mm, {:.2f} mm clear at "
           "least)".format(", ".join("{:.2f}".format(gap * 1000) for gap in gaps), clear * 1000))
+
+
+def test_stack_missing_a_shell():
+    # Three shells 1 mm apart, the middle one only on one side: past its edge the outer shell lies 2 mm over
+    # the inner one, twice its usual distance from the layer under it, which is where it stopped riding and
+    # was fitted on its own. Stroke after stroke, as the brush makes them, it then drifted from the stack.
+    surface = torso()
+    inner, tris = uv_sphere(TORSO + 0.006, 144, 72)
+    middle, _ = uv_sphere(TORSO + 0.007, 144, 72)
+    outer, _ = uv_sphere(TORSO + 0.008, 144, 72)
+    count = len(inner)
+    half = tris[(middle[tris][:, :, 0] < 0.0).all(axis=1)]
+    co = np.concatenate((inner, middle, outer))
+    all_tris = np.concatenate((tris, half + count, tris + 2 * count))
+    edges = edges_of(all_tris)
+    for _ in range(4):
+        stroke = fitting.FitStroke(surface, co, np.ones(len(co), bool), mode='FIT', offset=0.001, layer_radius=0.02,
+                                   max_distance=0.05, edges=edges, tris=all_tris, smooth=0.5)
+        stroke_across(stroke, passes=1, strength=0.3)
+    band = np.flatnonzero(angle_from(inner, FRONT) < 0.25)
+    apart = np.linalg.norm(co[2 * count:][band], axis=1) - np.linalg.norm(co[:count][band], axis=1)
+    came_in = TORSO + 0.006 - np.linalg.norm(co[:count][band], axis=1).mean()
+    check(came_in > 0.002, "stack missing a shell: tightened ({:.1f} mm)".format(came_in * 1000))
+    check(np.abs(apart - 0.002).max() < 0.0001, "stack missing a shell: the outer shell keeps its distance from the "
+          "inner one on both sides ({:.2f} to {:.2f} mm)".format(apart.min() * 1000, apart.max() * 1000))
 
 
 def test_hidden_inner_layer_holds_the_outer_one():
