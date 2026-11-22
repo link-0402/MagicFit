@@ -1149,7 +1149,7 @@ def _hold(target, settings, transferred_deform_names, tree, points, tris, reache
     own /= sizes[:, None]
 
     edges = merge[np.vstack((triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]))]
-    edges = np.unique(np.sort(edges[edges[:, 0] != edges[:, 1]], axis=1), axis=0)
+    edges = weighttransfer.unique_rows(np.sort(edges[edges[:, 0] != edges[:, 1]], axis=1))
     facing = np.zeros((clusters, 3))
     np.add.at(facing, merge, normals.astype(np.float64))
     facing /= np.maximum(np.linalg.norm(facing, axis=1, keepdims=True), 1e-12)
