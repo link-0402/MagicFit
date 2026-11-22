@@ -409,6 +409,105 @@ def test_line_up_import():
         with_setting(None)
 
 
+def test_twin_name():
+    cases = {"mHipLeft": "mHipRight", "mKneeRight": "mKneeLeft", "L_UPPER_LEG": "R_UPPER_LEG",
+             "R_LOWER_LEG": "L_LOWER_LEG", "LEFT_PEC": "RIGHT_PEC", "Thigh_L": "Thigh_R", "mPelvis": None,
+             "BUTT": None}
+    found = {name: secondlife.twin_name(name) for name in cases}
+    check(found == cases, "twin: the other side's bone names ({!s})".format(found))
+
+
+def strip(columns=8, rows=4, step=0.01):
+    """A flat strip ``columns`` x ``rows`` vertices, its left half weighted to mHipLeft, the right to mHipRight,
+    the bottom row also half mPelvis. Returns (points, triangles, names, weights)."""
+    points = np.array([(x * step, 0.0, z * step) for z in range(rows) for x in range(columns)])
+    tris = []
+    for z in range(rows - 1):
+        for x in range(columns - 1):
+            a = z * columns + x
+            tris += [(a, a + 1, a + columns + 1), (a, a + columns + 1, a + columns)]
+    names = ["mHipLeft", "mHipRight", "mPelvis"]
+    weights = np.zeros((len(points), 3))
+    weights[points[:, 0] < (columns - 1) * step / 2.0, 0] = 1.0
+    weights[points[:, 0] >= (columns - 1) * step / 2.0, 1] = 1.0
+    weights[:columns, :2] *= 0.5
+    weights[:columns, 2] = 0.5
+    return points, np.array(tris), names, weights
+
+
+def test_even_sides():
+    points, tris, names, weights = strip()
+    evened = secondlife.even_sides(points, tris, names, weights, width=0.03)
+    check(np.allclose(evened[:, 0] + evened[:, 1], weights[:, 0] + weights[:, 1]) and
+          np.allclose(evened[:, 2], weights[:, 2]), "even: each pair's sum and the other groups stay")
+    row = evened[8:16, 0] / (evened[8:16, 0] + evened[8:16, 1])
+    check(np.all(np.diff(row) < 0) and row[0] > 0.6 and row[-1] < 0.4 and np.abs(np.diff(row)).max() < 0.3,
+          "even: the left share falls off gradually across the strip ({!s})".format(np.round(row, 2)))
+    one_side = weights.copy()
+    one_side[:, 0] += one_side[:, 1]
+    one_side[:, 1] = 0.0
+    check(np.array_equal(secondlife.even_sides(points, tris, names, one_side, width=0.03), one_side),
+          "even: a piece on one side only keeps its weights")
+    split = points.copy()
+    split[points[:, 0] >= 0.035, 0] += 0.5  # two loose halves: nothing joins them
+    check(np.allclose(secondlife.even_sides(split, tris[np.all(np.isin(tris, np.flatnonzero(points[:, 0] < 0.035)),
+                                                                 axis=1) |
+                                                          np.all(np.isin(tris, np.flatnonzero(points[:, 0] >= 0.035)),
+                                                                 axis=1)], names, weights, width=0.03), weights),
+          "even: two loose parts (a pair of boots) keep their own sides")
+    copies = np.concatenate([points, points[[3, 11]]])  # unwelded copies of two middle vertices, as UV seams leave
+    weld_tris = np.concatenate([tris, [(len(points), len(points) + 1, 4)]])
+    welded = secondlife.even_sides(copies, weld_tris, names, np.concatenate([weights, weights[[3, 11]]]), width=0.03)
+    check(np.allclose(welded[[3, 11]], welded[len(points):]), "even: coincident vertices get the same weights")
+
+
+def dress_scene(legs_in):
+    """A Second Life Body file whose body's legs turn ``legs_in`` degrees in, the FFXIV body as Line Up's target,
+    and a dress around both legs cut for it, as a prim. Returns (path, body, dress)."""
+    path = os.path.join(tempfile.gettempdir(), "sl_body_legs_in.blend")
+    fixture.clear()
+    fixture.write_second_life_blend(path, legs_in)
+    body, _skeleton, _joints = fixture.build_body()
+    bpy.context.scene.magic_fit.target = body
+    sl_body, rig, joints = fixture.build_second_life_body(legs_in)
+    dress, _centre = fixture.dress_prim(joints, SHARED)
+    for obj in (sl_body, rig):
+        data = obj.data
+        bpy.data.objects.remove(obj)
+        (bpy.data.armatures if isinstance(data, bpy.types.Armature) else bpy.data.meshes).remove(data)
+    return path, body, dress
+
+
+def edge_lengths(obj):
+    edges = np.empty(len(obj.data.edges) * 2, dtype=np.int64)
+    obj.data.edges.foreach_get("vertices", edges)
+    edges = edges.reshape(-1, 2)
+    points = world_points(obj)
+    return np.linalg.norm(points[edges[:, 0]] - points[edges[:, 1]], axis=1)
+
+
+def test_line_up_dress():
+    # The Second Life body's legs turn in, the FFXIV body's hang straight: Line Up turns each thigh out. The
+    # nearest body point of the dress's panels switched legs between two rows of vertices, and that row took the
+    # whole opening (an eBody dress, 2026-11-22: 9.4 times as long; this dress, whose panels narrow to 4 mm edges
+    # where the legs meet: 28.6 times, 99 % of edges under 5.9).
+    path, body, dress = dress_scene(6.0)
+    before = edge_lengths(dress)
+    with_setting(path)
+    try:
+        result = secondlife.line_up(bpy.context, [dress], body, False, False)
+        ratio = edge_lengths(dress) / before
+        ratio /= np.median(ratio)
+        worst, most = ratio.max(), np.percentile(ratio, 99)
+        check(result.placed == ["Dress"] and worst < 4.0 and most < 2.0,
+              "dress: the opening spreads over the panels (worst edge {:.2f} times the dress's stretch, 99 % under "
+              "{:.2f})".format(worst, most))
+        check(gap_to(body, dress) < 0.02, "dress: lies on the FFXIV body ({:.1f} mm median)".format(
+            1000.0 * gap_to(body, dress)))
+    finally:
+        with_setting(None)
+
+
 def test_line_up_failure_cleans_up():
     path, body, made, board, root = import_scene()
     matrices = [obj.matrix_world.copy() for obj in made]

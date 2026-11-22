@@ -432,9 +432,20 @@ SL_REGIONS = {
 }
 
 
-def build_second_life_body():
-    """A Second Life body like the eBody: "SL Body", bent by "SL Rig" with Second Life's bone names."""
+def build_second_life_body(legs_in=0.0):
+    """A Second Life body like the eBody: "SL Body", bent by "SL Rig" with Second Life's bone names; with
+    ``legs_in`` (degrees), its legs turned that much towards the middle about the hips, as the eBody's are."""
     joints = model_joints(**SL_JOINTS)
+    if legs_in:
+        for side in ("l", "r"):
+            hip = np.asarray(joints["hip_" + side], dtype=np.float64)
+            # The body faces +X: turning about X tips the leg sideways; take the way that brings the knee in.
+            turned = [_turn(np.asarray(joints["knee_" + side]) - hip, np.array((1.0, 0.0, 0.0)), sign * legs_in)
+                      for sign in (1.0, -1.0)]
+            sign = 1.0 if abs((hip + turned[0])[1]) < abs((hip + turned[1])[1]) else -1.0
+            for name in ("knee", "ankle", "toe"):
+                key = name + "_" + side
+                joints[key] = hip + _turn(np.asarray(joints[key]) - hip, np.array((1.0, 0.0, 0.0)), sign * legs_in)
     vertices, faces, weights, _markers = build_humanoid(joints, SL_BONES)
     # Tube legs are mirror images of one another, so a boot would fit either: bulge each shin out at the
     # outer ankle, as real ankles do.
@@ -508,10 +519,52 @@ def box_prim(name, size, shared):
     return _prim(name, np.array(corners) * np.array(size), faces, shared)[0]
 
 
-def write_second_life_blend(path):
-    """Save a stand-in for the eBody devkit to ``path``: "SL Body" bent by "SL Rig", feet "SL Feet" under it,
-    a 40 m decoy bent by the rig and two stray prims; then remove them from the open file."""
-    body, rig, joints = build_second_life_body()
+def dress_prim(joints, shared, out=0.004, step=0.01):
+    """A tube dress around both legs of a Second Life body with ``joints`` (facing +X), from just under the hips to
+    a little under the knees, ``out`` (m) off the thighs and shins, with flat panels across the gap between the
+    legs in front and behind, rings and points about ``step`` apart, as a prim at ``shared``. Returns (prim, its
+    true centre)."""
+    def centre(side, z):
+        chain = [np.asarray(joints[name + "_" + side], dtype=np.float64) for name in ("hip", "knee", "ankle")]
+        for a, b in zip(chain, chain[1:]):
+            if b[2] <= z <= a[2]:
+                return a + (b - a) * (a[2] - z) / (a[2] - b[2])
+        return chain[-1]
+
+    top = min(joints["hip_l"][2], joints["hip_r"][2]) - 0.02
+    bottom = joints["knee_l"][2] - 0.12
+    heights = np.linspace(top, bottom, int(round((top - bottom) / step)) + 1)
+    widest = max(abs(centre("l", z)[1] - centre("r", z)[1]) for z in heights)
+    across = max(int(round(widest / step)), 2)
+    arc = 16
+    rings = []
+    for z in heights:
+        left, right = centre("l", z), centre("r", z)
+        if left[1] < right[1]:
+            left, right = right, left
+        radius = (RADII["hip"] if z > joints["knee_l"][2] else RADII["knee"]) + out
+        ring = []
+        for t in np.linspace(0.0, 1.0, across, endpoint=False):  # front panel, right to left
+            ring.append(right + (left - right) * t + np.array((radius, 0.0, 0.0)))
+        for a in np.linspace(0.0, np.pi, arc, endpoint=False):  # around the left leg's outside
+            ring.append(left + radius * np.array((np.cos(a), np.sin(a), 0.0)))
+        for t in np.linspace(0.0, 1.0, across, endpoint=False):  # back panel, left to right
+            ring.append(left + (right - left) * t - np.array((radius, 0.0, 0.0)))
+        for a in np.linspace(np.pi, 2.0 * np.pi, arc, endpoint=False):  # around the right leg's outside
+            ring.append(right + radius * np.array((np.cos(a), np.sin(a), 0.0)))
+        rings.append(ring)
+    count = len(rings[0])
+    points = np.array([point for ring in rings for point in ring])
+    faces = [(k * count + s, k * count + (s + 1) % count, (k + 1) * count + (s + 1) % count, (k + 1) * count + s)
+             for k in range(len(rings) - 1) for s in range(count)]
+    return _prim("Dress", points, faces, shared)
+
+
+def write_second_life_blend(path, legs_in=0.0):
+    """Save a stand-in for the eBody devkit to ``path``: "SL Body" bent by "SL Rig" (legs ``legs_in`` degrees in,
+    see `build_second_life_body`), feet "SL Feet" under it, a 40 m decoy bent by the rig and two stray prims; then
+    remove them from the open file."""
+    body, rig, joints = build_second_life_body(legs_in)
     feet = box_prim("SL Feet", (0.3, 0.3, 0.06), (0.05, 0.0, 0.03))
     feet.data.transform(feet.matrix_world)
     feet.matrix_world = feet.matrix_world.Identity(4)

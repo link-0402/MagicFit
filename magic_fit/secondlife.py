@@ -421,16 +421,105 @@ def torso_centre(joints):
     return (np.asarray(joints[lineup.TORSO]) + np.asarray(joints[lineup.NECK])) / 2.0
 
 
+def twin_name(name):
+    """The other side's name of a Second Life bone (mHipLeft, L_UPPER_LEG, LEFT_PEC...), or None."""
+    for left, right in (("Left", "Right"), ("LEFT", "RIGHT"), ("left", "right")):
+        if left in name:
+            return name.replace(left, right)
+        if right in name:
+            return name.replace(right, left)
+    for left, right in (("L_", "R_"), ("l_", "r_")):
+        if name.startswith(left):
+            return right + name[len(left):]
+        if name.startswith(right):
+            return left + name[len(right):]
+    for left, right in (("_L", "_R"), (".L", ".R"), ("_l", "_r"), (".l", ".r")):
+        if name.endswith(left):
+            return name[:-len(left)] + right
+        if name.endswith(right):
+            return name[:-len(right)] + left
+    return None
+
+
+# Where a piece spans both legs (a dress's front and back between the thighs), the nearest body point switches
+# from one leg to the other between two rows of its vertices, and Line Up pulled that row apart by the difference
+# of the legs' moves: on a dress (2026-11-22) up to 9.4 times as long, 87 mm at the hem, the eBody's legs
+# converging about 5 degrees and the FFXIV body's hanging straight. So the share each left group has of it and its
+# right twin is smoothed over the piece's surface (coincident vertices welded) over about SIDE_BLEND (m), keeping
+# their sum: the hem's opening spreads over the panel. A piece only on one side (a boot, a glove, each trouser
+# leg away from the crotch) keeps its weights. On 7 eBody exports, 12 cm beat 8 cm with Fit Shape on (two storm
+# skirt layers got worse at 8 cm and not at 12) and on the dress; boot pieces crossing the middle went from up
+# to 185 times as long to under 4 at either width.
+SIDE_BLEND = 0.12
+WELD = 1e-5
+
+
+def even_sides(points, tris, names, weights, width=None):
+    """``weights`` (one column per group of ``names``, a row per vertex at ``points`` of the triangles ``tris``)
+    with each left and right group's share of their sum smoothed over the surface, about ``width`` (m, by default
+    SIDE_BLEND) wide, and their sum kept."""
+    width = SIDE_BLEND if width is None else width
+    weights = np.asarray(weights, dtype=np.float64)
+    index = {name: k for k, name in enumerate(names)}
+    pairs = [(k, index[twin_name(name)]) for k, name in enumerate(names)
+             if twin_name(name) in index and k < index[twin_name(name)]]
+    # Only pairs this piece has both sides of.
+    pairs = [(a, b) for a, b in pairs if weights[:, a].any() and weights[:, b].any()]
+    tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+    if not pairs or not len(tris) or width <= 0:
+        return weights
+    from .robust_transfer import dependencies
+    dependencies.add_dll_directories()
+    import scipy.sparse as sparse
+    from scipy.sparse.linalg import splu
+    from .robust_transfer.weighttransfer import find_vertex_merge_map
+
+    points = np.asarray(points, dtype=np.float64)
+    merge = find_vertex_merge_map(points, WELD)
+    count = int(merge.max()) + 1
+    members = np.bincount(merge, minlength=count).astype(np.float64)
+    centres = np.stack([np.bincount(merge, points[:, k], count) for k in range(3)], axis=1) / members[:, None]
+    edges = merge[np.concatenate((tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]))]
+    edges = np.unique(np.sort(edges[edges[:, 0] != edges[:, 1]], axis=1), axis=0)
+    # One implicit diffusion step, (I + width^2 L) x = b, L the graph Laplacian with weights 1 / length^2.
+    links = width * width / np.maximum(((centres[edges[:, 0]] - centres[edges[:, 1]]) ** 2).sum(axis=1), 1e-12)
+    rows, cols = edges[:, 0], edges[:, 1]
+    degree = np.bincount(rows, links, count) + np.bincount(cols, links, count)
+    system = sparse.coo_matrix((np.concatenate((-links, -links, 1.0 + degree)),
+                                (np.concatenate((rows, cols, np.arange(count))),
+                                 np.concatenate((cols, rows, np.arange(count))))), shape=(count, count))
+    columns = []
+    for a, b in pairs:
+        columns.append(np.bincount(merge, weights[:, a], count) / members)
+        columns.append(np.bincount(merge, weights[:, a] + weights[:, b], count) / members)
+    smooth = splu(system.tocsc()).solve(np.stack(columns, axis=1))
+    out = weights.copy()
+    for k, (a, b) in enumerate(pairs):
+        left, total = smooth[:, 2 * k], smooth[:, 2 * k + 1]
+        share = np.divide(left, total, out=np.zeros(count), where=total > 1e-9)
+        both = weights[:, a] + weights[:, b]
+        out[:, a] = both * np.clip(share[merge], 0.0, 1.0)
+        out[:, b] = both - out[:, a]
+    return out
+
+
 def borrow_groups(piece, body_points, body_groups):
     """Give each vertex of ``piece`` the weights of the nearest of ``body_points`` in ``body_groups`` (name ->
-    weight per body point), as vertex groups."""
+    weight per body point), with left and right evened out where the piece spans both sides (`even_sides`), as
+    vertex groups."""
     from .robust_transfer import dependencies
     dependencies.add_dll_directories()
     from scipy.spatial import cKDTree
 
-    _distance, nearest = cKDTree(body_points).query(lineup.mesh_positions(piece))
-    for name, weights in body_groups.items():
-        levels = np.round(weights[nearest] * 255.0).astype(np.int64)
+    points = lineup.mesh_positions(piece)
+    _distance, nearest = cKDTree(body_points).query(points)
+    names = list(body_groups)
+    if not names:
+        return
+    borrowed = even_sides(points, lineup.mesh_tris(piece), names,
+                          np.stack([body_groups[name][nearest] for name in names], axis=1))
+    for name, weights in zip(names, borrowed.T):
+        levels = np.round(weights * 255.0).astype(np.int64)
         if not levels.any():
             continue
         group = piece.vertex_groups.new(name=name)
