@@ -171,6 +171,9 @@ BODY_HITS = 4
 # clothing's thickness (an overlapping panel sunk deep into the body under it): the vertex is fitted on
 # its own, just never closer to that layer than that.
 LAYER_SPREAD = 2.0
+# Layers riding on layers pass on how the innermost one moves through at most this many of them (a stack
+# of shells, fur or lace, each riding on the one under it).
+MAX_LAYERS = 32
 
 
 def _barycentric(p, a, b, c):
@@ -1169,10 +1172,18 @@ class FitStroke:
             # the vertex was from it.
             self.carrier_below = np.zeros(len(co), dtype=bool)
             self.carrier_gap = np.zeros(len(co))
-            # How many vertices of each part were found right above another part, as {part * parts + other:
-            # count}: where parts cross each other (a strap's edge dipping under the top it lies on), a
-            # part rides on another only if more of its vertices lie on that part than the other way round.
-            self.on_part = {}
+            # The layer each triangle and each vertex lies in (any of them, on a rim): a sheet of one part.
+            # A part alone can be a shell closed around another layer, under it with one wall and over it
+            # with the other, and a sheet alone several parts on each other that touch somewhere.
+            self.tri_layer = np.unique(
+                self.part[tris[:, 0]] * len(self.sheet_sign) + self.tri_sheet, return_inverse=True)[1].reshape(-1)
+            self.layers = int(self.tri_layer.max()) + 1
+            self.layer = np.zeros(len(co), dtype=np.int64)
+            self.layer[tris.reshape(-1)] = np.repeat(self.tri_layer, 3)
+            # How many vertices of each layer were found right above another one, as {layer * layers + other:
+            # count}: where parts cross each other (a strap's edge dipping under the top it lies on), one
+            # rides on the other only if more of its vertices lie on that one than the other way round.
+            self.on_layer = {}
             # How far the vertices of each part found right above a layer were from it, and the middle of
             # those distances (NaN: none yet), the thickness its layers keep (see `_riding`).
             self.part_gaps = {}
@@ -1919,11 +1930,11 @@ class FitStroke:
         # How far each vertex lies from that layer, square to it.
         gaps = np.abs(np.einsum("ij,ij->i", self.start[vertices] - location, self.tri_unit[np.maximum(found, 0)]))
         self.carrier_gap[vertices[rides]] = gaps[rides]
-        parts = self.part_count
         rides &= below
-        keys, counts = np.unique(part[vertices[rides]] * parts + part[corners[rides, 0]], return_counts=True)
+        keys, counts = np.unique(
+            self.layer[vertices[rides]] * self.layers + self.tri_layer[found[rides]], return_counts=True)
         for key, count in zip(keys.tolist(), counts.tolist()):
-            self.on_part[key] = self.on_part.get(key, 0) + count
+            self.on_layer[key] = self.on_layer.get(key, 0) + count
         # The thickness of each part's layers: the middle of the distances at which its vertices lie on one.
         own = part[vertices[rides]]
         gaps = gaps[rides]
@@ -1943,21 +1954,20 @@ class FitStroke:
 
     def _riding(self, candidates):
         """Which ``candidates`` ride on the layer found for them (see `_layers`): one that may move, on
-        their own part (a fold) or on a part that more of their part's vertices lie on than the other way
+        their own part (a fold) or on a layer that more of their layer's vertices lie on than the other way
         round, and that they lie no farther from than their part's layers usually do (see `_slack`)."""
         riding = self.carrier[candidates] >= 0
         if not riding.any():
             return riding
         rows = np.flatnonzero(riding)
         vertices = candidates[rows]
-        corners = self.tris[self.carrier[vertices]]
-        own = self.part[vertices]
-        under = self.part[corners[:, 0]]
-        parts = self.part_count
-        pairs, inverse = np.unique(own * parts + under, return_inverse=True)
-        over = np.array([self.on_part.get(key, 0) for key in pairs.tolist()])
-        back = np.array([self.on_part.get((key % parts) * parts + key // parts, 0) for key in pairs.tolist()])
-        voted = ((over > back) | (pairs // parts == pairs % parts))[inverse.reshape(-1)]
+        carrier = self.carrier[vertices]
+        corners = self.tris[carrier]
+        layers = self.layers
+        pairs, inverse = np.unique(self.layer[vertices] * layers + self.tri_layer[carrier], return_inverse=True)
+        over = np.array([self.on_layer.get(key, 0) for key in pairs.tolist()])
+        back = np.array([self.on_layer.get((key % layers) * layers + key // layers, 0) for key in pairs.tolist()])
+        voted = (over > back)[inverse.reshape(-1)] | (self.part[vertices] == self.part[corners[:, 0]])
         riding[rows] = voted & self.movable[corners].any(axis=1) & (self._slack(vertices) <= 0.0)
         return riding
 
@@ -1976,7 +1986,7 @@ class FitStroke:
         may not move). A vertex lying farther from that layer than its part's layers usually do needs
         that much less (see `_slack`): the layer rises that far before it pushes the vertex. ``riders``
         need what their own distance from the body (``near``, their closest points) says, and layers
-        that may not move nothing. Twice over, for layers on layers."""
+        that may not move nothing. Over and over, for layers on layers (see ``MAX_LAYERS``)."""
         rows = np.flatnonzero((self.carrier[fitted] >= 0) & self.carrier_below[fitted])
         if not len(rows):
             return need
@@ -1991,13 +2001,17 @@ class FitStroke:
         bary = self.carrier_bary[fitted[rows]]
         slack = self._slack(fitted[rows])
         need = need.copy()
-        for _ in range(2):
+        for _ in range(MAX_LAYERS):
             under = values[corners]
             weights = np.where(np.isnan(under), 0.0, bary)
             total = weights.sum(axis=1)
             under = (weights * np.nan_to_num(under)).sum(axis=1) / np.maximum(total, 1e-12) - slack
-            need[rows] = np.where(total > 0.0, np.maximum(need[rows], under), need[rows])
-            values[fitted[rows]] = need[rows]
+            raised = np.where(total > 0.0, np.maximum(need[rows], under), need[rows])
+            settled = np.array_equal(raised, need[rows])
+            need[rows] = raised
+            values[fitted[rows]] = raised
+            if settled:
+                break
         return need
 
     def _held(self, riders, fitted, target):
@@ -2019,11 +2033,23 @@ class FitStroke:
         np.maximum.at(values, inverse.reshape(-1), value[keep])
         return held, values
 
+    @staticmethod
+    def _carry(values, here, corners, bary):
+        """Give each rider (row ``here`` of ``values``) what the spot it rides on has: the ``values`` at the
+        ``corners`` of the triangle under it, weighted by ``bary``. Repeated until nothing changes, at most
+        ``MAX_LAYERS`` times, so it reaches up through layers riding on layers, however many."""
+        for _ in range(MAX_LAYERS):
+            carried = np.einsum("ij,ijk->ik", bary, values[corners])
+            settled = np.abs(carried - values[here]).max(initial=0.0) <= 1e-12
+            values[here] = carried
+            if settled:
+                break
+
     def _ride(self, riders, near, direction, indices, motion):
         """How the ``riders`` move this dab: as far as the spots they ride on rise from the body, so their
         distance from the layer under them stays as it is. That is interpolated from the corners of the
-        triangle under each rider, which moved by ``motion`` (one row per vertex in ``indices``), twice
-        over for layers riding on layers. Like the fitted vertices, riders move straight along their
+        triangle under each rider, which moved by ``motion`` (one row per vertex in ``indices``), up
+        through layers riding on layers (see `_carry`). Like the fitted vertices, riders move straight along their
         ``direction`` (see `_turn`), rather than sliding along with a layer that moves at a slant, and
         never closer to the body (``near``, their closest points) than the offset, or than they already
         are. A rider whose direction faces away from the body under it (an outer layer starting over the
@@ -2037,8 +2063,7 @@ class FitStroke:
         moves = np.zeros((len(verts), 3))
         moves[np.searchsorted(verts, indices)] = motion
         corners, here = np.searchsorted(verts, corners), np.searchsorted(verts, riders)
-        for _ in range(2):
-            moves[here] = np.einsum("ij,ijk->ik", bary, moves[corners])
+        self._carry(moves, here, corners, bary)
         rise = np.einsum("ij,ij->i", moves[here], near.normal)
         rise = np.maximum(rise, np.minimum(self.offset - near.distance, 0.0))
         astray = np.einsum("ij,ij->i", direction, near.normal) < FACING_COSINE
@@ -2223,8 +2248,7 @@ class FitStroke:
         if corners is not None:
             bary = self.carrier_bary[riders]
             corners, here = np.searchsorted(verts, corners), np.searchsorted(verts, riders)
-            for _ in range(2):
-                heading[here] = np.einsum("ij,ijk->ik", bary, heading[corners])
+            self._carry(heading, here, corners, bary)
         unique, inverse = np.unique(self.weld[members], return_inverse=True)
         inverse = inverse.reshape(-1)
         edges = self._local_edges(unique)

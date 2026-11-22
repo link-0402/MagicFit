@@ -1108,6 +1108,38 @@ def test_layer_far_over_a_sunk_panel():
           "it (rose {:.1f} mm at most, {:.1f} mm over it at least)".format(rise.max() * 1000, apart.min() * 1000))
 
 
+def test_stack_of_shells():
+    # Six shells 1 mm apart, each a part of its own facing in or out, but the third and the fifth, which are one
+    # part (a shell closed around the fourth). Riders passed on how the innermost layer moves through two
+    # layers only, and the fourth shell and the part around it lie on each other about as often, so neither
+    # rode on the other: tightening by 9 mm left the upper shells behind or pulled them through each other.
+    # Now layers are told apart by sheet within a part, and riders follow through all of them.
+    surface = torso()
+    layers, all_tris, firsts = [], [], [0]
+    for k in range(6):
+        co, tris = uv_sphere(TORSO + 0.010 + 0.001 * k, *((144, 72) if k % 2 == 0 else (120, 60)))
+        layers.append(co)
+        all_tris.append((tris if k % 3 else tris[:, ::-1]) + firsts[-1])
+        firsts.append(firsts[-1] + len(co))
+    co, tris = np.concatenate(layers), np.concatenate(all_tris)
+    # The third and the fifth shell, joined at the back.
+    joined = [[firsts[k] + int(np.argmax(layers[k][:, 1])) for k in (2, 4)]]
+    edges = np.concatenate((edges_of(tris), joined))
+    start = co.copy()
+    stroke = fitting.FitStroke(surface, co, np.ones(len(co), bool), mode='FIT', offset=0.001, layer_radius=0.02,
+                               max_distance=0.05, edges=edges, tris=tris, smooth=0.5)
+    stroke_across(stroke)
+    bands = [firsts[k] + np.flatnonzero(angle_from(layers[k], FRONT) < 0.1) for k in range(6)]
+    radius = [np.linalg.norm(co[band], axis=1) for band in bands]
+    came_in = TORSO + 0.010 - radius[0].mean()
+    gaps = [radius[k + 1].mean() - radius[k].mean() for k in range(5)]
+    clear = min(radius[k + 1].min() - radius[k].max() for k in range(5))
+    check(came_in > 0.005, "stack of shells: tightened ({:.1f} mm)".format(came_in * 1000))
+    check(max(abs(gap - 0.001) for gap in gaps) < 0.0002 and clear > 0.0005,
+          "stack of shells: every shell keeps its distance from the one under it ({} mm, {:.2f} mm clear at "
+          "least)".format(", ".join("{:.2f}".format(gap * 1000) for gap in gaps), clear * 1000))
+
+
 def test_hidden_inner_layer_holds_the_outer_one():
     # With the inner layer hidden, the outer one was fitted on its own and pulled 4 mm through it. It now
     # stays clear of the layer under it, though that one may not move.
