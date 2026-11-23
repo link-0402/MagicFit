@@ -10,6 +10,7 @@ import os
 import sys
 import traceback
 
+import bmesh
 import bpy
 import numpy as np
 
@@ -19,7 +20,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import resize  # noqa: E402
 import magic_fit  # noqa: E402
-from magic_fit import operators  # noqa: E402
+from magic_fit import operators, resizing, sizing  # noqa: E402
 
 SHOTS = os.environ.get("MF_SCREENSHOTS")
 FAILURES = []
@@ -198,6 +199,93 @@ def steps():
     yield 0.4
     check("Small Rue" not in keys_of(bpy.data.objects["Suit"]) and "Medium Rue" in keys_of(bpy.data.objects["Suit"]),
           "several: undone in one step")
+
+    # --- Detect From Size from Edit Mode: one undo puts the body's size and the clothing's key back. (An undo
+    # step made in Edit Mode holds the edited meshes alone.)
+    body, garments = resize.devkit_body()
+    settings = bpy.context.scene.body_fit_brush
+    settings.resize_from_object = body
+    settings.resize_use_sizes = True
+    # The clothing's skin was made on Medium Rue; the body shows Large.
+    made_on = resizing.rest_shape(body, sizing.size_values(body, {"chest_size": 1, "rue": 1}))
+    skin = resize.mesh_object("Mod Skin", resizing._transform(made_on, body.matrix_world),
+                              [tuple(polygon.vertices) for polygon in body.data.polygons])
+    skin.data.materials.append(bpy.data.materials.get(resize.SKIN_MATERIAL)
+                               or bpy.data.materials.new(resize.SKIN_MATERIAL))
+    names = sorted(garments) + [skin.name]
+    for obj in bpy.context.view_layer.objects:
+        obj.select_set(obj.name in names)
+    bpy.context.view_layer.objects.active = bpy.data.objects["Suit"]
+    with env.override(sidebar):
+        bpy.ops.magic_fit.resize_pick(setting="chest_size", option=2)
+        bpy.ops.magic_fit.resize_pick(setting="rue", option=0)
+        result = bpy.ops.magic_fit.resize('EXEC_DEFAULT', True)
+    yield 0.5
+
+    def shown():
+        state = bpy.context.scene.ya_devkit_props.mannequin_state
+        keys = bpy.data.objects["Suit"].data.shape_keys
+        return ([state.chest_size, state.rue],
+                [(block.name, round(block.value, 4)) for block in keys.key_blocks] if keys else [])
+
+    before = shown()
+    check(result == {'FINISHED'} and ("Small", 1.0) in before[1] and before[0] == ["0", False],
+          "detect: the suit shows its Small key, the body Large ({})".format(before))
+    with env.override():
+        bpy.ops.ed.undo_push(message="Before Edit Mode")
+        bpy.ops.object.mode_set('EXEC_DEFAULT', True, mode='EDIT')
+    yield 0.4
+
+    def corner():
+        """Where the suit's first vertex is, in the key being edited."""
+        suit = bpy.data.objects["Suit"]
+        if suit.mode == 'EDIT':
+            mesh = bmesh.from_edit_mesh(suit.data)
+            mesh.verts.ensure_lookup_table()
+            return tuple(round(value, 5) for value in mesh.verts[0].co)
+        return tuple(round(value, 5) for value in suit.active_shape_key.data[0].co)
+
+    # An edit made before it stays, through Detect From Size and its undo.
+    start = corner()
+    with env.override():
+        bpy.ops.mesh.select_all('EXEC_DEFAULT', True, action='DESELECT')
+        mesh = bmesh.from_edit_mesh(bpy.data.objects["Suit"].data)
+        mesh.verts.ensure_lookup_table()
+        mesh.verts[0].select = True
+        bmesh.update_edit_mesh(bpy.data.objects["Suit"].data)
+        bpy.ops.transform.translate('EXEC_DEFAULT', True, value=(0.0, 0.0, 0.003))
+    yield 0.3
+    edited = corner()
+    check(abs(edited[2] - start[2] - 0.003) < 1e-4, "detect: a vertex moved in Edit Mode first ({} -> {})".format(
+        start, edited))
+    with env.override(sidebar):
+        check(bpy.ops.magic_fit.resize_detect_from.poll(), "detect: ready in Edit Mode")
+        result = bpy.ops.magic_fit.resize_detect_from('EXEC_DEFAULT', True)
+    yield 0.5
+    after = shown()
+    check(result == {'FINISHED'} and after[0] == ["1", True] and ("Small", 0.0) in after[1],
+          "detect: the body switched to Medium Rue and the suit's Small key went off ({})".format(after))
+    check(bpy.context.mode == 'OBJECT' and corner() == edited,
+          "detect: left Edit Mode, so that undo can put it back, the edit kept ({}, {})".format(
+              bpy.context.mode, corner()))
+    with env.override():
+        bpy.ops.ed.undo()
+    yield 0.5
+    check(shown() == before and bpy.context.mode == 'EDIT_MESH' and corner() == edited,
+          "detect: one undo puts the body and the key back, in Edit Mode again with the edit ({}, {}, {})".format(
+              shown(), bpy.context.mode, corner()))
+    with env.override():
+        bpy.ops.ed.undo()
+    yield 0.5
+    check(bpy.context.mode == 'EDIT_MESH' and corner() == start and shown() == before,
+          "detect: another undo takes the edit back ({}, {})".format(bpy.context.mode, corner()))
+    with env.override():
+        bpy.ops.ed.redo()
+    yield 0.5
+    with env.override():
+        bpy.ops.ed.redo()
+    yield 0.5
+    check(shown() == after, "detect: redo switches them again ({})".format(shown()))
 
 
 def run():

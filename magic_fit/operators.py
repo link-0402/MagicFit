@@ -3951,21 +3951,22 @@ class MAGIC_FIT_OT_resize_detect_from(bpy.types.Operator):
             return {'FINISHED'}
         was = _mm(reading.fits[reading.shows]) if reading.shows is not None else None
         # The size keys Resize shows on the clothing fit the body as it was: off first, or the next Resize would
-        # take them for the clothing's own shape.
+        # take them for the clothing's own shape. Edit Mode is left for good: an undo step made in it holds the
+        # edited meshes alone, and Ctrl+Z would leave the body and the keys switched. Made in Object Mode, one
+        # undo puts them back and goes back into Edit Mode.
         if edit:
             bpy.ops.object.mode_set(mode='OBJECT')
-        try:
-            failed = api.set_from_size(body, size, reading.settings, meshes=resize_targets(context),
-                                       job=api.Job(settings))
-        finally:
+        failed = api.set_from_size(body, size, reading.settings, meshes=resize_targets(context),
+                                   job=api.Job(settings))
+        if failed:
             if edit:
                 bpy.ops.object.mode_set(mode='EDIT')
-        if failed:
             self.report({'ERROR'}, "Couldn't switch '{:s}' to {:s}: {:s} can't be set (is the devkit's script "
                                    "running?)".format(body.name, size.name, ", ".join(failed)))
             return {'CANCELLED'}
-        self.report({'INFO'}, "Switched '{:s}' to {:s}: the skin lies {:s} off it{:s}{:s}".format(
-            body.name, size.name, fit, ", was {:s}".format(was) if was is not None else "", loose))
+        self.report({'INFO'}, "Switched '{:s}' to {:s}: the skin lies {:s} off it{:s}{:s}{:s}".format(
+            body.name, size.name, fit, ", was {:s}".format(was) if was is not None else "", loose,
+            ". Left Edit Mode, so that Ctrl+Z puts it back" if edit else ""))
         return {'FINISHED'}
 
 
