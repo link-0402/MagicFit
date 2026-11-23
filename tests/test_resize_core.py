@@ -623,6 +623,30 @@ def test_bind_keeps_offsets():
     check(gap < 1e-7, "bind: the body turned, they turn with it ({:.1e} m off)".format(gap))
 
 
+def test_bind_across_split_seam():
+    # A seam's two copies of a vertex lie together on one shape and a hair apart on the other (the YAB Mannequin's
+    # Cupcake key parts its crotch seam by 20 micrometres, and joins another pair): the body welds into other vertices
+    # there. Points bound to it still keep their place, rather than going to the vertices numbered like theirs.
+    large, _small, quads = resize.body_shapes()
+    tris = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+    middle = large.mean(axis=0)
+    for source_gap, target_gap in ((4e-6, 2e-5), (2e-5, 4e-6)):
+        vertex = int(np.argmin(np.linalg.norm(large - middle, axis=1)))
+        source = np.concatenate([large, large[vertex:vertex + 1] + (source_gap, 0.0, 0.0)])
+        target = np.concatenate([large, large[vertex:vertex + 1] + (target_gap, 0.0, 0.0)])
+        # Half the triangles around the vertex use its copy, as on either side of a seam.
+        around = np.flatnonzero((tris == vertex).any(axis=1))[::2]
+        seam = tris.copy()
+        seam[around] = np.where(seam[around] == vertex, len(large), seam[around])
+        rng = np.random.default_rng(5)
+        ways = rng.normal(size=(400, 3))
+        points = large[rng.choice(len(large), 400)] + 0.003 * ways / np.linalg.norm(ways, axis=1, keepdims=True)
+        bound = resizing.ShapeChange(source, target, seam).bind(points)
+        gap = np.abs(bound - points).max()
+        check(gap < 1e-4, "bind: a seam {:s} on the other shape, points stay put ({:.1e} m off)".format(
+            "parting" if target_gap > source_gap else "joining", gap))
+
+
 def test_sculpted_skin():
     shape_change, large, small, quads = change()
     tris = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])

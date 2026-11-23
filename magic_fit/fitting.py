@@ -674,14 +674,19 @@ class BodySurface:
 
     _cache = {}
 
-    def __init__(self, co, tris, bvh, like=None):
+    def __init__(self, co, tris, bvh, like=None, same_welds=False):
         """``like`` is an earlier surface with the same ``tris``: what they decide is taken from it
-        when the vertices weld together the same way."""
+        when the vertices weld together the same way. With ``same_welds``, its vertices are welded as
+        ``like``'s are, whether or not they still lie together, so both number their welded vertices
+        alike (another shape of the same body, read through the other's numbers)."""
         self._bvh = bvh
         self.tris = tris
         self._tri_list = None  # see `from_geometry`
 
-        weld, count = weld_groups(co, WELD_DISTANCE)
+        if same_welds and like is not None and len(like._weld) == len(co):
+            weld, count = like._weld, len(like.co)
+        else:
+            weld, count = weld_groups(co, WELD_DISTANCE)
         if like is not None and len(like.co) == count and _same_groups(like._weld, weld, count):
             # The same body posed or reshaped: only the positions changed.
             weld = like._weld

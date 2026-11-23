@@ -1047,8 +1047,12 @@ def _blend_shares(points, shares):
 
 
 def _surface(co, tris, like=None):
+    """The body at ``co`` as a BodySurface. ``like`` is another shape of it, on the same vertices: its vertices weld
+    as ``like``'s do, so a spot found on one (its welded corners) is the same spot on the other. Welded anew, a seam
+    parting or joining a hair (the YAB Mannequin's Cupcake key) renumbered the vertices after it."""
     from .fitting import BodySurface
-    return BodySurface(co, tris, BVHTree.FromPolygons(co.tolist(), tris.tolist(), all_triangles=True), like)
+    return BodySurface(co, tris, BVHTree.FromPolygons(co.tolist(), tris.tolist(), all_triangles=True), like,
+                       same_welds=True)
 
 
 def _frames(bary, corners, co, normals):
