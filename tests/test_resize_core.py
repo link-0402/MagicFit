@@ -2487,6 +2487,17 @@ def test_remove_resized_keys():
     settings.resize_key_name = "Size A"
     check(bpy.ops.magic_fit.resize() == {'FINISHED'} and "Size A" in suit.data.shape_keys.key_blocks
           and len(resizing.resized_keys(suit)) == 1, "remove: resizing again makes the key again")
+    # A key removed by hand leaves its record behind: Remove Keys clears it, so a key of that name made later
+    # isn't taken for Resize's.
+    suit.shape_key_remove(suit.data.shape_keys.key_blocks["Size A"])
+    check(resizing.RECORD in suit.data.shape_keys and not resizing.resized_keys(suit),
+          "remove: a key removed by hand leaves a record")
+    select_only([suit])
+    check(bpy.ops.magic_fit.remove_resized_keys() == {'FINISHED'} and resizing.RECORD not in suit.data.shape_keys,
+          "remove: with no key left, the record goes")
+    select_only([suit, strap])
+    check(bpy.ops.magic_fit.resize() == {'FINISHED'} and len(resizing.resized_keys(suit)) == 1,
+          "remove: resizing once more makes the key again")
     select_only([])
     check(not operators.MAGIC_FIT_OT_remove_resized_keys.poll(bpy.context), "remove: needs selected meshes")
 

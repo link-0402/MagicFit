@@ -4208,6 +4208,10 @@ class MAGIC_FIT_OT_remove_resized_keys(bpy.types.Operator):
             for obj in targets:
                 obj.update_from_editmode()
         if not any(resizing.resized_keys(obj) for obj in targets):
+            # A record of keys since removed by hand goes all the same: a key of that name made later isn't
+            # Resize's.
+            for obj in targets:
+                resizing.remove_resized_keys(obj)
             self.report({'INFO'}, "The selected meshes have no keys Auto Resize made")
             return {'FINISHED'}
         edit = leave_edit_mode(context)
@@ -4661,6 +4665,10 @@ class _SquishKeyChange(_SquishKeys):
         objects = self.objects(context)
         if objects is None:
             return {'CANCELLED'}
+        if context.mode == 'EDIT_MESH':
+            # Written back first: after an undo in Edit Mode a mesh lists the keys of before it until then.
+            for obj in objects:
+                obj.update_from_editmode()
         objects = [obj for obj in objects if obj.data.shape_keys is not None and
                    SQUISH_KEY in obj.data.shape_keys.key_blocks]
         if not objects:
