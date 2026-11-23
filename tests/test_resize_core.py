@@ -1856,8 +1856,9 @@ def test_fresh_keys_follow_neighbours():
 
 
 def test_fresh_keys_follow_matching():
-    # What matches the bodies besides their shapes counts too: the body's triangles, the UV maps matching two bodies
-    # and the parts their groups tell for a match by shape.
+    # For two bodies, what matches them besides their shapes counts too: their triangles, the UV maps matching them
+    # and the parts their groups tell for a match by shape. One body's sizes and keys go by its positions alone, so
+    # keys made before this counted stay as they are.
     body, garments = resize.build()
     suit = garments["Suit"]
     settings = reset_settings()
@@ -1884,6 +1885,18 @@ def test_fresh_keys_follow_matching():
         layer.data.foreach_set("uv", uv + np.float32(0.0001))
     remade("by UV map, the To body's UV map moved", shift_uvs)
 
+    def turn_triangles(obj=coarse):
+        import bmesh
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(obj.data)
+            bmesh.ops.triangulate(bm, faces=bm.faces[:], quad_method='ALTERNATE')
+            bm.to_mesh(obj.data)
+        finally:
+            bm.free()
+        obj.data.update()
+    remade("by UV map, the From body's quads split the other way", turn_triangles)
+
     plain = resize.coarse_body("Plain Body", uv=None)
     co = resize.positions(plain)
     hand = co[:, 0] < -0.152
@@ -1908,17 +1921,11 @@ def test_fresh_keys_follow_matching():
     settings.resize_from_object = body
     settings.resize_to_object = None
 
-    def turn_triangles():
-        import bmesh
-        bm = bmesh.new()
-        try:
-            bm.from_mesh(body.data)
-            bmesh.ops.triangulate(bm, faces=bm.faces[:], quad_method='ALTERNATE')
-            bm.to_mesh(body.data)
-        finally:
-            bm.free()
-        body.data.update()
-    remade("vertex by vertex, the body's quads split the other way", turn_triangles)
+    first, again = made(), made()
+    turn_triangles(body)
+    check((first, again, made()) == (1, 0, 0),
+          "fresh, vertex by vertex: the body's quads split the other way leave the key as it is")
+    resizing.remove_resized_keys(suit)
 
 
 def test_resize_collection():

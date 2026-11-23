@@ -237,17 +237,17 @@ def rigid_parts(obj, co, size):
 
 
 def _match_inputs(job, tris):
-    """What the From and To shapes of ``job`` depend on besides the bodies' positions (see resizing.body_shapes): the
-    From body's triangles ``tris`` and, for bodies matched by UV map or shape, the To body's triangles, their UV maps
-    or the body parts their groups tell (see resizing.part_labels). Auto takes the parts only where a body has no UV
-    map, so it goes by shape: reading them gives a mesh never given weights a weight layer, and two UV maps that fail
-    to match are rare."""
+    """What the From and To shapes of ``job`` depend on besides the bodies' positions (see resizing.body_shapes), for
+    bodies matched by UV map or shape: both bodies' triangles (the From body's are ``tris``), their UV maps or the
+    body parts their groups tell (see resizing.part_labels). Auto takes the parts only where a body has no UV map, so
+    it goes by shape: reading them gives a mesh never given weights a weight layer, and two UV maps that fail to
+    match are rare. Nothing for bodies matched vertex by vertex (one body's sizes and shape keys): their keys depend
+    on the positions alone, as they always did, so those made before this counted stay fresh."""
     body, other = job.body, job.sized
-    parts = [tris]
     way = resizing.matching(body, job.to_body, job.match)
     if way == 'VERTICES':
-        return parts
-    parts.append(resizing._tris(other.data))
+        return []
+    parts = [tris, resizing._tris(other.data)]
     mapped = True
     if way in ('UV', 'AUTO'):
         for mesh in (body.data, other.data):
@@ -366,7 +366,8 @@ class _Sizes:
                 if len(near):
                     inputs.append(near)
             self.mesh_prints.append(resizing.fingerprint(*inputs))
-        self.match_print = resizing.fingerprint(*_match_inputs(job, tris))
+        match = _match_inputs(job, tris)
+        self.match_print = [resizing.fingerprint(*match)] if match else []
         self.shared = resizing.Shared() if share else None
 
     def size(self, size, label, show=False, progress=None):
@@ -392,7 +393,7 @@ class _Sizes:
             run.own = dict(self.own)
             step(1.0)
             return run, notes
-        inputs = resizing.fingerprint(self.source, target, job.options(), self.match_print)
+        inputs = resizing.fingerprint(self.source, target, job.options(), *self.match_print)
         states = [resizing.key_state(obj, label, resizing.fingerprint(inputs, mesh_print))
                   for obj, mesh_print in zip(meshes, self.mesh_prints)]
         needed = [state in ('NEW', 'STALE') for _block, state in states]
