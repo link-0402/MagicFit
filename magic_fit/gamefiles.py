@@ -201,10 +201,14 @@ class Index:
             data = f.read()
         header = struct.unpack_from("<I", data, 0x0C)[0]
         offset, size = struct.unpack_from("<II", data, header + 0x08)
-        self.entries = {}
-        for i in range(offset, offset + size, 16):
-            file_hash, folder_hash, packed = struct.unpack_from("<III", data, i)
-            self.entries[(folder_hash, file_hash)] = packed
+        # The file table: per file its name's hash, its folder's, its entry and padding; looked up by
+        # folder << 32 | file, sorted (the last of a repeated key counts).
+        table = np.frombuffer(data, np.dtype([("file", "<u4"), ("folder", "<u4"), ("packed", "<u4"), ("pad", "<u4")]),
+                              size // 16, offset)
+        keys = table["folder"].astype(np.uint64) << np.uint64(32) | table["file"].astype(np.uint64)
+        order = np.argsort(keys, kind="stable")
+        self._keys = keys[order]
+        self._packed = table["packed"][order]
         self.used = {}
         self._dats = {}
         self._textools = {}  # .dat number: whether TexTools made it
@@ -225,7 +229,9 @@ class Index:
         game has no file there."""
         path = path.lower()
         folder, _, name = path.rpartition("/")
-        packed = self.entries.get((path_hash(folder), path_hash(name)))
+        key = np.uint64(path_hash(folder) << 32 | path_hash(name))
+        at = int(np.searchsorted(self._keys, key, side="right")) - 1
+        packed = int(self._packed[at]) if at >= 0 and self._keys[at] == key else None
         self.used[path] = packed
         return packed
 

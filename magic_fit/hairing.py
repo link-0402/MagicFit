@@ -53,7 +53,10 @@ Like `painting`, nothing here depends on the 3D view.
 import contextlib
 import math
 import os
+from itertools import chain as flatten
+from operator import itemgetter
 
+import bmesh
 import numpy as np
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
@@ -1610,16 +1613,43 @@ def same_skeleton(part, number, custom):
     return state.skeleton == number
 
 
+def deform_weights(obj):
+    """The vertex group weights of ``obj``'s mesh, read through bmesh's deform layer (Python reads them far faster
+    there than from ``MeshVertex.groups``): (how many groups each vertex is in, then their group indices and their
+    weights, vertex after vertex)."""
+    count = len(obj.data.vertices)
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(obj.data)
+        layer = bm.verts.layers.deform.active
+        if layer is None:
+            return np.zeros(count, dtype=np.int64), np.zeros(0, dtype=np.int64), np.zeros(0)
+        # Python reads each vertex's groups fastest as two lists, its group indices and its weights.
+        deform = list(map(itemgetter(layer), bm.verts))
+        groups = [vert.keys() for vert in deform]
+        values = [vert.values() for vert in deform]
+    finally:
+        bm.free()
+    sizes = np.fromiter(map(len, groups), dtype=np.int64, count=count)
+    total = int(sizes.sum())
+    return (sizes, np.fromiter(flatten.from_iterable(groups), dtype=np.int64, count=total),
+            np.fromiter(flatten.from_iterable(values), dtype=np.float64, count=total))
+
+
 def bone_weights(obj, names):
     """The weights of ``obj``'s vertices on the bones ``names`` ((n, len(names)), each row adding up to 1),
     and which vertices have any."""
-    column = {group.index: names.index(group.name) for group in obj.vertex_groups if group.name in names}
-    weights = np.zeros((len(obj.data.vertices), len(names)))
-    for vert in obj.data.vertices:
-        for elem in vert.groups:
-            k = column.get(elem.group)
-            if k is not None and elem.weight > 0.0:
-                weights[vert.index, k] += elem.weight
+    count = len(obj.data.vertices)
+    sizes, groups, values = deform_weights(obj)
+    # Each vertex group's column; groups of other bones go to a column past the bones, dropped at the end.
+    column = np.full(max(len(obj.vertex_groups), int(groups.max(initial=-1)) + 1), len(names), dtype=np.int64)
+    for group in obj.vertex_groups:
+        if group.name in names:
+            column[group.index] = names.index(group.name)
+    cells = np.repeat(np.arange(count) * (len(names) + 1), sizes) + column[groups]
+    # (Counted as floats also with no weights at all: bincount gives integers then.)
+    weights = np.bincount(cells, np.where(values > 0.0, values, 0.0), minlength=count * (len(names) + 1))
+    weights = weights.astype(np.float64).reshape(count, len(names) + 1)[:, :len(names)]
     total = weights.sum(1)
     has = total > 1e-6
     weights[has] /= total[has, None]

@@ -471,7 +471,7 @@ class MAGIC_FIT_OT_inpaint_weights(bpy.types.Operator):
             mask = transfer.inpaint_mask(obj)
             weights = util.get_groups_arr(obj, deform)
             target.update(weights=weights, matched=~mask)
-            transfer.solve_targets([target], settings)
+            transfer.solve_targets([target], settings, suggest_partial=False)
             target['weights'][~mask] = weights[~mask]
             transfer.stage_weights(target, names, deform)
             target['protected'] = ~mask

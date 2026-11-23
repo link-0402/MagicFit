@@ -75,7 +75,7 @@ The whole rig (`plan`; `detect` proposes its counts):
   area's (bangs, side, back, ponytail). An area with no chain to run builds none and Detect leaves it out.
 - Short hair is cut into Bang Chains equal sectors around the whole head, the first centered straight in front, a
   bangs chain each with the distance from the scalp as its levels; Hair Type Ponytail ties nothing on it. Detect
-  gives it the arc its hanging hair covers (RING_BIN) per Chain Spacing.
+  gives it the arc its hanging hair covers (RING_BIN) per Chain Spacing, and nothing when that ring builds no chain.
 - Over the budget (`hairrig.MAX_HAIR_BONES`) the bones get longer by `hairrig.BONE_GROWTH` and every area is planned
   again, until the rig fits or every chain has two bones; nothing merges.
 - The chains are in name order, by their first joint's angle around the head, then (within ANGLE_TIE) its X. Each area is one sheet,
@@ -685,11 +685,14 @@ def plan_area(hair, members, across, count, bone_length=hairrig.BONE_SPACING, fr
     top = float(hair.at[:, 2].max()) if hangs else None
     grid = np.arange(reach[0], reach[1] + 0.5 * LEVEL_STEP, LEVEL_STEP)
     _weight, order, low, high = _bands(level, weight, grid)
+    # A level is measured on 3 vertices at least, or on any when no band holds 3 (a lone low-poly card: two vertices
+    # across, its rows more than two LEVEL_BANDs apart).
+    least = 3 if (high - low >= 3).any() else 1
     edges = np.full((len(grid), count + 1), np.nan)
     middle = np.full((len(grid), 3), np.nan)
     for j in range(len(grid)):
         band = order[low[j]:high[j]]
-        if len(band) < 3:
+        if len(band) < least:
             continue
         edges[j] = _quantiles(u[band], weight[band], np.arange(count + 1) / count)
         middle[j] = np.average(xyz[band], axis=0, weights=weight[band])
@@ -781,14 +784,23 @@ def _detect(hair, label, short, spacing, ponytail):
     if short:
         bins = np.unique(np.floor(np.degrees(hair.phi) % 360.0 / RING_BIN))
         arc = len(bins) * math.radians(RING_BIN) * float(_quantiles(hair.far, hair.area + 1e-12, 0.5))
-        return {"bangs": int(np.clip(round(arc / spacing), 1, hairrig.COUNT_RANGES["bangs"][1]))}
+        count = int(np.clip(round(arc / spacing), 1, hairrig.COUNT_RANGES["bangs"][1]))
+        # A ring none of whose sectors has a chain to run (too little hair, or too flat) is left out, as `plan`
+        # builds none.
+        sector, ring = _ring(hair, count)
+        if not any(plan_area(hair, np.flatnonzero(sector == k), ring, 1, from_scalp=True) for k in range(count)):
+            return {}
+        return {"bangs": count}
     found = {}
     for name, number, _kind, across in _rig_areas(ponytail):
         members = np.flatnonzero(label == number)
-        # An area with no chain to run (too little hair, or too short) is left out, as `plan_area` builds none.
+        # An area with no chain to run (too little hair, or too short) is left out, as `plan_area` builds none; so
+        # is one whose lanes `plan_area` then builds none of.
         if float(hair.area[members].sum()) < MIN_AREA or _levels(hair, members, hair.area[members] + 1e-12)[2] is None:
             continue
-        found[name] = lane_count(hair, members, across(hair), spacing, hairrig.COUNT_RANGES[name][1])
+        count = lane_count(hair, members, across(hair), spacing, hairrig.COUNT_RANGES[name][1])
+        if plan_area(hair, members, across(hair), count):
+            found[name] = count
     return found
 
 
@@ -796,8 +808,9 @@ def detect(points, tris, rig, *, cap=None, weld=None, spacing=hairrig.CHAIN_SPAC
     """The chain counts Detect proposes for hair ``points`` (world space, rest pose) with triangles ``tris`` hanging
     from ``rig`` (``cap`` and ``weld`` as `measure`; ``ponytail``: Hair Type Ponytail): ({name in `hairrig.AREAS`:
     count, within `hairrig.COUNT_RANGES`}, short). Each area with a chain to run gets `lane_count`'s lanes per
-    ``spacing`` (Chain Spacing); the others are left out. Short hair (`areas`) has only "bangs": the arc its hanging
-    hair covers around the head (RING_BIN) per ``spacing``, rounded."""
+    ``spacing`` (Chain Spacing); the others, and those whose lanes build no chain, are left out. Short hair (`areas`)
+    has only "bangs": the arc its hanging hair covers around the head (RING_BIN) per ``spacing``, rounded; nothing
+    when that ring builds no chain."""
     hair = measure(points, tris, rig, cap, weld)
     if hair is None:
         return {}, False

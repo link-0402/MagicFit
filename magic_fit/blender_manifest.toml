@@ -24,5 +24,7 @@ wheels = [
 
 # Face reads the game's faces, face skeletons and face animations from the user's FFXIV install, read only.
 # Mesh Repair's Transfer Texture, Normal Map Seams and Index Map Generator save the images they make.
+# Customize+'s Paste Template reads a template copied from Customize+.
 [permissions]
 files = "Read FFXIV's faces, save textures, normal maps and index maps"
+clipboard = "Paste Customize+ templates"

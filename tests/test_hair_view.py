@@ -236,6 +236,30 @@ def test_save_keeps_in_front_off():
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def test_failed_save_shows_again():
+    # A save that fails (here into a folder that isn't there) gives the armatures their view from before for the file,
+    # as any save does: they are shown again after it, the toggle being still on.
+    _obj, armature = rig_scene()
+    wm = bpy.context.window_manager
+    armature.show_in_front = False
+    wm.magic_fit_show_chains = True
+    folder = tempfile.mkdtemp(prefix="magic_fit_hair_view_")
+    try:
+        try:
+            bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "missing", "chains.blend"))
+            failed = None
+        except RuntimeError as error:
+            failed = str(error).splitlines()[0]
+        check(failed is not None, "failed save: the save fails ({})".format(failed))
+        check(hairview._on_save_post in bpy.app.handlers.save_post_fail, "failed save: handler registered")
+        check(armature.show_in_front and chains_collection(armature).is_solo,
+              "failed save: the armature is drawn in front again, its chains soloed")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+        wm.magic_fit_show_chains = False
+    check(not armature.show_in_front, "failed save: off still gives In Front back")
+
+
 def linked_copy(obj, name):
     """A copy of ``obj`` (its data shared, its modifiers and properties copied), in the scene."""
     copy = obj.copy()
@@ -302,18 +326,35 @@ def test_undo_redo_in_front():
     armature.show_in_front = False
     wm.magic_fit_show_chains = True
     wm.magic_fit_show_chains = False
-    # Ctrl+Z back to a step taken while Show Chains was on brings In Front back: the handler undoes that.
-    armature.show_in_front = True
-    hairview._on_undo_redo()
-    check(not armature.show_in_front, "undo: with the toggle off, what off restored is applied again")
-    armature.show_in_front = True
-    hairview._on_undo_redo()
-    check(not armature.show_in_front, "undo: ...again on redo")
-    # The same for the chains' solo.
     chains = chains_collection(armature)
-    chains.is_solo = True
+
+    def as_shown():
+        # What Ctrl+Z back to a step taken while Show Chains was on brings back.
+        armature.show_in_front = True
+        chains.is_solo = True
+
+    # The handler undoes that.
+    as_shown()
     hairview._on_undo_redo()
-    check(not chains.is_solo, "undo: with the toggle off, the chains aren't soloed again")
+    check(not armature.show_in_front and not chains.is_solo,
+          "undo: with the toggle off, what off restored is applied again (In Front and the solo)")
+    as_shown()
+    hairview._on_undo_redo()
+    check(not armature.show_in_front and not chains.is_solo, "undo: ...again on redo")
+    # What the user set since off is theirs: an undo of something else keeps it, every time.
+    armature.show_in_front = True
+    for _step in range(2):
+        hairview._on_undo_redo()
+    check(armature.show_in_front, "undo: In Front the user turned on after off stays on")
+    body = armature.data.collections.new("Body")
+    body.assign(armature.data.bones[hairing.HEAD])
+    body.is_solo = True
+    hairview._on_undo_redo()
+    check(armature.show_in_front and body.is_solo and not chains.is_solo,
+          "undo: a collection of their own the user soloed after off stays soloed, In Front too")
+    armature.data.collections.remove(body)
+    chains = chains_collection(armature)
+    armature.show_in_front = False
     wm.magic_fit_show_chains = True
     check(not hairview._restored, "undo: on forgets what off restored")
     # Undo past the toggle going on.
@@ -336,7 +377,8 @@ def test_unregister_turns_off():
     try:
         check(not armature.show_in_front, "disable: the armature gets its In Front back")
         check(hairview._handle is None and hairview._on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post
-              and hairview._on_undo_redo not in bpy.app.handlers.undo_post, "disable: handlers removed")
+              and hairview._on_undo_redo not in bpy.app.handlers.undo_post
+              and hairview._on_save_post not in bpy.app.handlers.save_post_fail, "disable: handlers removed")
     finally:
         magic_fit.register()
     check(not bpy.context.window_manager.magic_fit_show_chains, "disable: Show Chains is off after enabling again")
@@ -1145,7 +1187,8 @@ def main():
     magic_fit.register()
     try:
         tests = (test_palettes, test_bones_colored_by_kind, test_current_armature, test_toggle_in_front,
-                 test_toggle_solo, test_toggle_drawn, test_save_keeps_in_front_off, test_renamed_armature_restored,
+                 test_toggle_solo, test_toggle_drawn, test_save_keeps_in_front_off, test_failed_save_shows_again,
+                 test_renamed_armature_restored,
                  test_in_front_new_current, test_undo_redo_in_front, test_unregister_turns_off, test_chain_colors,
                  test_chain_weights, test_chain_weights_edge_cases, test_overlay_meshes, test_overlay_rebuilds,
                  test_chain_lines, test_line_rebuilds, test_normals_only_when_moved, test_xray_skips,

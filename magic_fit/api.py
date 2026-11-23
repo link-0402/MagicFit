@@ -64,6 +64,11 @@ From body to before resizing, or to pick which of a mod's options to import:
     if reading.size is not None and not reading.size.now:
         api.set_from_size(body, reading.size)
 
+Given the clothing too (VERSION 5 on), set_from_size first turns off the size keys Resize shows on it, which would
+count as its own shape at the other size and be resized again:
+
+    api.set_from_size(body, reading.size, meshes=collection_meshes)
+
 Errors meant for the user raise ResizeError.
 """
 
@@ -78,8 +83,8 @@ from .resizing import ResizeError
 
 # Raised when what this module offers changes; other add-ons check they know it. 2 added Resizer, 3 its
 # ``substitute`` (and resize_collection's) and SizedMeshes.substitutes, and shown() switching the devkit's settings,
-# 4 read_from_size and set_from_size.
-VERSION = 4
+# 4 read_from_size and set_from_size, 5 set_from_size's ``meshes``.
+VERSION = 5
 
 __all__ = ("VERSION", "FromReading", "ResizeError", "Resizer", "Size", "SizedMeshes", "body_sizes", "picked_sizes",
            "read_from_size", "resize_collection", "set_from_size")
@@ -231,6 +236,30 @@ def rigid_parts(obj, co, size):
     return np.where(rigid[parts], parts, -1), count
 
 
+def _match_inputs(job, tris):
+    """What the From and To shapes of ``job`` depend on besides the bodies' positions (see resizing.body_shapes): the
+    From body's triangles ``tris`` and, for bodies matched by UV map or shape, the To body's triangles, their UV maps
+    or the body parts their groups tell (see resizing.part_labels). Auto takes the parts only where a body has no UV
+    map, so it goes by shape: reading them gives a mesh never given weights a weight layer, and two UV maps that fail
+    to match are rare."""
+    body, other = job.body, job.sized
+    parts = [tris]
+    way = resizing.matching(body, job.to_body, job.match)
+    if way == 'VERTICES':
+        return parts
+    parts.append(resizing._tris(other.data))
+    mapped = True
+    if way in ('UV', 'AUTO'):
+        for mesh in (body.data, other.data):
+            uv = resizing._corner_uvs(mesh)
+            mapped = mapped and uv is not None
+            parts += [uv if uv is not None else "no UV map", resizing._tris(mesh, "loops")]
+    if way == 'SHAPE' or (way == 'AUTO' and not mapped):
+        labels = resizing.part_labels(body)
+        parts += [labels, resizing.part_labels(other) if labels is None else None]
+    return parts
+
+
 class SizeRun:
     """What resize_meshes did for one size: ``keys`` ({mesh: its key's name, None where it's shown as it is}),
     ``own`` ({mesh shown as it is: the key values giving it the shape it fits the From body in, see
@@ -313,7 +342,8 @@ class _Sizes:
             self.edges = np.concatenate(edges)
         self.points = np.concatenate(self.shapes)
         # What a mesh's key depends on besides the bodies and options: its shape, its rigid parts and skin, and the
-        # other meshes' skin (clothing near it follows it) and, with Keep Close, their triangles (Keep Covered).
+        # other meshes' skin (clothing near it follows it), with Keep Close their triangles (Keep Covered) and with
+        # Bridge Creases their points near it (each point's crease-free share is blended over those around it).
         around = []
         if self.cover is not None:
             around += [self.points, self.cover]
@@ -325,7 +355,18 @@ class _Sizes:
         for shape, shape_print in zip(self.shapes, self.shape_prints):
             part = slice(first_vertex, first_vertex + len(shape))
             first_vertex += len(shape)
-            self.mesh_prints.append(resizing.fingerprint(shape_print, self.rigid[part] >= 0, self.bound[part], around))
+            inputs = [shape_print, self.rigid[part] >= 0, self.bound[part], around]
+            if self.cover is None and job.bridge > 0.0 and len(shape):
+                # Only the other meshes' points the bridging and its blend can reach from this mesh (by its box):
+                # a mesh far off, resized along with it, leaves its key as it is.
+                reach = job.bridge + resizing.BRIDGE_BLEND_WIDTH
+                others = np.concatenate((self.points[:part.start], self.points[part.stop:]))
+                near = others[np.all((others >= shape.min(axis=0) - reach) & (others <= shape.max(axis=0) + reach),
+                                     axis=1)]
+                if len(near):
+                    inputs.append(near)
+            self.mesh_prints.append(resizing.fingerprint(*inputs))
+        self.match_print = resizing.fingerprint(*_match_inputs(job, tris))
         self.shared = resizing.Shared() if share else None
 
     def size(self, size, label, show=False, progress=None):
@@ -351,7 +392,7 @@ class _Sizes:
             run.own = dict(self.own)
             step(1.0)
             return run, notes
-        inputs = resizing.fingerprint(self.source, target, job.options())
+        inputs = resizing.fingerprint(self.source, target, job.options(), self.match_print)
         states = [resizing.key_state(obj, label, resizing.fingerprint(inputs, mesh_print))
                   for obj, mesh_print in zip(meshes, self.mesh_prints)]
         needed = [state in ('NEW', 'STALE') for _block, state in states]
@@ -635,9 +676,20 @@ def read_from_size(meshes, job=None, *, scene=None, quick=False):
                        [reached for _values, _fit_of, reached in found], len(points), settings)
 
 
-def set_from_size(body, size, settings=None):
+def set_from_size(body, size, settings=None, meshes=(), job=None):
     """Switch the settings of the From ``body`` to ``size`` (Size), as by hand: its add-on's callbacks run. Returns
-    the names of those that couldn't be set."""
+    the names of those that couldn't be set.
+
+    ``meshes`` (VERSION 5 on), the clothing the size was read from, then show the shape they fit the body in as it
+    was (see resizing.from_values; ``job`` as for read_from_size, with this body): a size Resize shows on them would
+    count as their own shape once the body changed, and the next resize would resize them twice. They stay as they
+    are when a setting couldn't be set."""
+    from_print = None
+    if meshes:
+        if job is None:
+            job = Job(bpy.context.scene.body_fit_brush, body)
+        from_print = resizing.fingerprint(
+            resizing._transform(resizing.rest_shape(body, job.source_values()), body.matrix_world))
     if settings is None:
         settings, _problems = sizing.body_settings(body)
     by_name = {setting.name: setting for setting in settings}
@@ -657,7 +709,27 @@ def set_from_size(body, size, settings=None):
             failed.append(name)
     bpy.context.view_layer.update()
     shown = sizing.current_values(settings)
-    return [name for name in size.values if name not in failed and shown.get(name) != size.values[name]] + failed
+    failed = [name for name in size.values if name not in failed and shown.get(name) != size.values[name]] + failed
+    if from_print is not None and not failed:
+        _show_own(meshes, from_print)
+        bpy.context.view_layer.update()
+    return failed
+
+
+def _show_own(meshes, from_print):
+    """Show ``meshes`` in the shape each fits the From body in, the body's shape having the fingerprint
+    ``from_print`` (see resizing.from_values): Resize's keys made from it off, and when one of them showed, the
+    mesh's other keys as when it was made. Keys a driver sets stay as they are."""
+    for obj in meshes:
+        keys = obj.data.shape_keys if obj.type == 'MESH' else None
+        if keys is None:
+            continue
+        values, _mix = resizing.from_values(obj, from_print)
+        for name, value in values.items():
+            block = keys.key_blocks.get(name)
+            if (block is not None and (0.0 if block.mute else block.value) != value
+                    and not resizing._driven(keys, block, "value")):
+                block.value = value
 
 
 # -----------------------------------------------------------------------------

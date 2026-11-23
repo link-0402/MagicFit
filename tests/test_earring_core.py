@@ -190,6 +190,26 @@ def test_pinned_both_ends():
     check(split.weights[bottom, column(split, "a", "r")] < 0.5, "pin: the chain's bottom still swings")
 
 
+def test_draped_across():
+    # A chain worn 5 cm behind the lobes that drapes across z = 0: its top part (1 cm up) on the left, the part
+    # touching it there hanging lower on the right, where no part of it reaches above the rest.
+    lobe = LOBES[0]
+    points, parts = [], []
+    for part, zs, hs in ((0, np.linspace(0.03, 0.0003, 8), (-0.01, 0.0)), (1, np.linspace(-0.0003, -0.03, 8), (0.0, 0.005))):
+        for z in zs:
+            for h in hs:
+                points.append((lobe[0] + 0.05, lobe[1] + h, z))
+                parts.append(part)
+    split = earring.earring_weights(np.array(points), LOBES, 4, np.array(parts))
+    right = ~split.left
+    head = split.names.index(earring.HEAD)
+    check(np.allclose(split.weights.sum(1), 1.0) and split.pinned.tolist() == (np.array(parts) == 0).tolist(),
+          "pin: a chain draped across both sides is split, its top part pinned")
+    check(np.allclose(split.weights[right & (np.array(points)[:, 1] == lobe[1]), head], 1.0) and
+          not np.allclose(split.weights[right, head], 1.0),
+          "pin: the side without its top fades out of {:s} from its own top".format(earring.HEAD))
+
+
 def test_even_spacing():
     # 4 cm, 4 bones: each takes a centimetre, all of it around its middle.
     split = split_at([0.01, 0.0125, 0.015, 0.02], length=0.04)
@@ -481,6 +501,14 @@ def test_button_joints():
     weights = weights_of(pendant)
     check(np.allclose(weights.get(earring.bone_name("b", "r"), 0.0), 1.0),
           "joints: the pendant, a separate mesh below it, moves whole with b")
+    # The brush on the pendant, with the hook selected too, works the split out across both, as the button does.
+    select_only([hook, pendant], pendant)
+    stroke = earring.build_stroke(bpy.context, pendant, bpy.context.scene.magic_fit)
+    count = len(pendant.data.vertices)
+    stroke.apply(list(range(count)), [1.0] * count)
+    after = weights_of(pendant)
+    check(all(np.allclose(weights.get(name, 0.0), after.get(name, 0.0), atol=1e-3) for name in set(weights) | set(after)),
+          "joints: the brush painting the pendant fully gives what the button gave")
     bpy.context.scene.magic_fit.earring_use_joints = False
     bpy.ops.magic_fit.earring_weights()
     weights = weights_of(pendant)

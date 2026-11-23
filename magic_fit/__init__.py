@@ -15,14 +15,14 @@ bl_info = {
 # modules are reloaded too, in dependency order. (Every version so far has had `properties`.)
 _reloading = "properties" in locals()
 
-from . import properties, tabs, painting, fitting, moving, mending, straighten, goals, skirting, heeling, hairing, earring, hairrig, hairlanes, smoothing, squishing, connecting, gamefiles, facedata, facing, relaxing, resizing, refining, sizing, api, lineup, hairlineup, clipping, hairview, operators, tool  # noqa: E402
-from . import robust_transfer, cplus, resurface, preferences  # noqa: E402
+from . import tabs, painting, fitting, moving, relaxing, straighten, goals, hairing, robust_transfer, smoothing, earring, hairrig, hairlanes, hairview, properties, mending, skirting, heeling, connecting, squishing, gamefiles, facedata, facing, resizing, refining, sizing, sliders, bodyparts, api, lineup, secondlife, hairlineup, clipping, cplus, resurface, operators, tool, preferences  # noqa: E402
 
 if _reloading:
     import importlib
-    for _module in (properties, tabs, painting, fitting, moving, mending, straighten, goals, skirting, heeling, hairing,
-                    earring, hairrig, hairlanes, smoothing, squishing, connecting, gamefiles, facedata, facing, relaxing, resizing, refining, sizing, api, lineup,
-                    hairlineup, clipping, hairview, operators, tool, robust_transfer, cplus, resurface, preferences):
+    for _module in (tabs, painting, fitting, moving, relaxing, straighten, goals, hairing, robust_transfer, smoothing,
+                    earring, hairrig, hairlanes, hairview, properties, mending, skirting, heeling, connecting,
+                    squishing, gamefiles, facedata, facing, resizing, refining, sizing, sliders, bodyparts, api, lineup,
+                    secondlife, hairlineup, clipping, cplus, resurface, operators, tool, preferences):
         importlib.reload(_module)
 
 _modules = (properties, tabs, hairview, operators, tool, clipping, robust_transfer, cplus, resurface, preferences)

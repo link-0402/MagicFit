@@ -24,6 +24,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
+# SciPy, for Add Chain's distances along the mesh: put on the path by the test that compares them only (Hair
+# Weights' layer solve would take SciPy's solver in every test after).
+DEPS = os.path.join(ROOT, "deps")
 
 import hair  # noqa: E402
 import magic_fit  # noqa: E402
@@ -2668,6 +2671,105 @@ def test_delete_chain_unsynced():
           "delete chain: a bone extruded from it and not read back goes with it ({})".format(left))
 
 
+def test_lanes_low_poly_card():
+    # A lone low-poly card on the left: 30 cm long, 5 cm wide, two vertices across, its rows 5 or 7.5 cm apart, so
+    # no level band holds 3 vertices. Before, no band was measured and the card got no chain, while Detect proposed
+    # one; now it gets its chain, on the card, as Detect proposes.
+    model_rig = rig()
+    top = around(90.0, hair.CENTER[2] - 0.01)
+    for rows in (4, 6):
+        co, tris, _ranges = join([hair.strip(top, top - (0.0, 0.0, 0.30), 0.05, (0.0, 1.0, 0.0), rows=rows)])
+        found, short = hairlanes.detect(co, tris, model_rig)
+        chains, made, _short = hairlanes.plan(co, tris, model_rig, counts=counts(back=0, left=1, right=0, bangs=0))
+        describe_columns(chains)
+        # The card's surface, sampled every 5 mm down and 5 mm across.
+        down = np.linspace(0.0, 1.0, 61)[:, None, None]
+        across = np.linspace(-0.5, 0.5, 11)[None, :, None]
+        surface = (top + down * np.array((0.0, 0.0, -0.30)) + across * np.array((0.0, 0.05, 0.0))).reshape(-1, 3)
+        off = [float(nearest(np.vstack((chain.joints, chain.tip)), surface).max()) for chain in chains]
+        bones = [float(bone_lengths(chain.joints, chain.tip).min()) for chain in chains]
+        check(not short and made["left"] == len(chains) == 1 and found == {"left": 1}
+              and max(off, default=math.inf) <= 0.005 and min(bones, default=0.0) >= hairlanes.MIN_BONE,
+              "lanes low-poly card: rows {:.1f} cm apart get one left chain ({}, Detect {}), on the card (up to {} m "
+              "off), no bone under {:.2f} m ({})".format(30.0 / rows, made, found, np.round(off, 4).tolist(),
+                                                        hairlanes.MIN_BONE, np.round(bones, 4).tolist()))
+
+
+def test_lanes_detect_builds():
+    # Detect proposes no count the build makes no chain of: short hair, the cap and five strips 6 cm long and 1.5 cm
+    # wide around the head, which none of Bang Chains 1 to 6 builds a chain on, gets no Bang Chains (measured
+    # 2026-11-23: Detect proposed 3, and the build then made none).
+    model_rig = rig()
+    co, tris, _ranges = join([hair.cap()] + [side_strip(azimuth, 0.06, 0.015)
+                                             for azimuth in (130.0, -130.0, 60.0, -60.0, 0.0)])
+    measured = hairlanes.measure(co, tris, model_rig)
+    found, short = hairlanes.detect(co, tris, model_rig)
+    built = [hairlanes.plan(co, tris, model_rig, counts=counts(bangs=n))[1]["bangs"] for n in range(1, 7)]
+    check(measured is not None and short and not any(built) and found == {},
+          "lanes detect builds: short hair with no chain to run ({:d} hanging vertices; Bang Chains 1 to 6 build {}) "
+          "gets no count ({}, short {!s})".format(0 if measured is None else len(measured.index), built, found, short))
+
+
+def test_dijkstra_scipy():
+    # Add Chain's distances along the mesh: SciPy's Dijkstra (from deps/) and the Python one give the same distances,
+    # on a graph with several sources, nodes none reaches and an edge of length 0, and the same chains on the selection
+    # fixtures (a strip, two cards, stacked cards measured on from the upper one). Both are timed.
+    if not os.path.isdir(DEPS):
+        print("skip: SciPy isn't there, so there's no second Dijkstra to compare (put it in deps/)")
+        return
+    sys.path.insert(0, DEPS)
+    hairrig._graphs.clear()
+    try:
+        check(hairrig._graph_tools() is not None, "dijkstra: SciPy can be imported from deps/ ({})".format(DEPS))
+        rng = np.random.default_rng(11)
+        count = 3000
+        pairs = np.sort(rng.integers(0, 2500, (12000, 2)), axis=1)
+        edges = np.unique(pairs[pairs[:, 0] != pairs[:, 1]], axis=0)
+        lengths = rng.random(len(edges))
+        lengths[0] = 0.0
+        sources = np.array((0, 17, 1203))
+        results, times = {}, {}
+        for use_scipy in (True, False):
+            hairrig.USE_SCIPY = use_scipy
+            try:
+                started = time.perf_counter()
+                results[use_scipy] = hairrig._dijkstra(count, edges, lengths, sources)
+                times[use_scipy] = time.perf_counter() - started
+            finally:
+                hairrig.USE_SCIPY = True
+        (fast, fast_source), (slow, slow_source) = results[True], results[False]
+        reached = np.isfinite(slow)
+        apart = float(np.abs(fast[reached] - slow[reached]).max())
+        print("      dijkstra: {:d} nodes, {:d} edges: SciPy {:.4f} s, Python {:.4f} s, distances {:.1e} apart".format(
+            count, len(edges), times[True], times[False], apart))
+        check(np.array_equal(np.isfinite(fast), reached) and (~reached).sum() >= 500 and apart <= 1e-12
+              and np.array_equal(fast_source < 0, ~reached) and np.isin(fast_source[reached], sources).all(),
+              "dijkstra: the same distances, unreached nodes and sources ({:.1e} apart)".format(apart))
+        model_rig = rig()
+        strip = join([hair.strip((0.085, -0.035, 1.53), (0.09, -0.045, 1.28), 0.025, (0.0, 1.0, 0.0))])
+        cards = join([hair.strip((-0.03, 0.10, 1.52), (-0.03, 0.14, 1.20), 0.02, (1.0, 0.0, 0.0)),
+                      hair.strip((0.03, 0.10, 1.52), (0.03, 0.14, 1.20), 0.02, (1.0, 0.0, 0.0))])
+        stacked = join([hair.strip((0.085, -0.035, 1.53), (0.087, -0.040, 1.38), 0.025, (0.0, 1.0, 0.0)),
+                        hair.strip((0.087, -0.040, 1.375), (0.09, -0.045, 1.23), 0.025, (0.0, 1.0, 0.0))])
+        for name, (co, tris, ranges) in (("strip", strip), ("two cards", cards), ("stacked cards", stacked)):
+            plans = {}
+            for use_scipy in (True, False):
+                hairrig.USE_SCIPY = use_scipy
+                try:
+                    plans[use_scipy] = hairrig.plan_selection(co, tris, model_rig, np.concatenate(ranges))
+                finally:
+                    hairrig.USE_SCIPY = True
+            a, b = plans[True], plans[False]
+            check(a is not None and b is not None and a.kind == b.kind and a.joints.shape == b.joints.shape
+                  and np.allclose(a.joints, b.joints, rtol=0.0, atol=1e-9) and np.allclose(a.tip, b.tip, rtol=0.0, atol=1e-9),
+                  "dijkstra: {:s}: the same chain either way".format(name))
+    finally:
+        hairrig.USE_SCIPY = True
+        hairrig._graphs.clear()
+        if DEPS in sys.path:
+            sys.path.remove(DEPS)
+
+
 def main():
     magic_fit.register()
     try:
@@ -2697,7 +2799,9 @@ def main():
                      test_ramp_from_first_joint, test_short_chain_joints,
                      test_strand_below_root, test_cap_stays, test_bun_light, test_own_neck_weight, test_ramp_follows_edited_bone,
                      test_selection_chain, test_selection_two_cards, test_selection_stacked_cards, test_add_chain,
-                     test_add_chain_keeps_edits, test_delete_chain, test_delete_chain_unsynced):
+                     test_add_chain_keeps_edits, test_delete_chain, test_delete_chain_unsynced,
+                     test_lanes_low_poly_card, test_lanes_detect_builds,
+                     test_dijkstra_scipy):
             print("==", test.__name__)
             try:
                 test()

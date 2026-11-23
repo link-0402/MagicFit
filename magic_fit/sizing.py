@@ -840,12 +840,18 @@ class _Moves:
         self.area = _vertex_areas(co, tris) if len(tris) else np.ones(len(co))
         self.height = co[:, 2]
         self._deltas = {}
+        # The weights of the groups keys are limited to, read once: a devkit limits many keys to one group.
+        self._groups = {}
 
     def delta(self, name):
         if name not in self._deltas:
             block = self.blocks[name]
             delta = _key_positions(block) - _key_positions(block.relative_key)
-            weights = _group_weights(self.obj, block.vertex_group) if block.vertex_group else None
+            weights = None
+            if block.vertex_group:
+                if block.vertex_group not in self._groups:
+                    self._groups[block.vertex_group] = _group_weights(self.obj, block.vertex_group)
+                weights = self._groups[block.vertex_group]
             if weights is not None:
                 delta *= weights[:, None]
             self._deltas[name] = delta @ self.matrix[:3, :3].T

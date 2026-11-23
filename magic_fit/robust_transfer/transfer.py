@@ -335,7 +335,9 @@ def prepare_batch(batch, settings):
     return domain, offsets
 
 
-def solve_targets(targets, settings, fallback=None, partial=False):
+def solve_targets(targets, settings, fallback=None, partial=False, suggest_partial=True):
+    """Inpaint the targets' weights. ``suggest_partial``: whether the error about rejected loose parts suggests
+    Partial Reweight (Inpaint doesn't use it)."""
     across = (settings.seam_sync and settings.seam_sync_across_objects
               and settings.apply_to_selected and settings.virtual_merge)
     for batch in batches(targets, across, fallback):
@@ -349,8 +351,9 @@ def solve_targets(targets, settings, fallback=None, partial=False):
                 affected = [t['obj'].name for t, start, end in zip(batch, offsets, offsets[1:])
                             if np.any(domain.rejected[start:end])]
                 raise ValueError('No usable match for loose parts in ' + ', '.join(affected)
-                                 + '. They lie wholly in the Inpaint Mask. Shrink the Inpaint Mask, enable '
-                                 'Partial Reweight, or use Select Rejected Loose Parts.')
+                                 + '. They lie wholly in the Inpaint Mask. Shrink the Inpaint Mask, '
+                                 + ('enable Partial Reweight, or' if suggest_partial else 'or')
+                                 + ' use Select Rejected Loose Parts.')
             solved = weighttransfer.solve_inpainting(domain, skip_rejected=partial)
         except (RuntimeError, ValueError) as error:
             names = ', '.join(t['obj'].name for t in batch)
@@ -725,33 +728,28 @@ def target_deform_names(target, transferred_deform_names=()):
 
 
 def _set_normalized_values(values, movable, fixed):
-    """Return a locked-safe normalized deform vector, or None if impossible."""
-    result = np.asarray(values, dtype=np.float64).copy()
-    fixed_total = result[fixed].sum()
-    if fixed_total > 1 + WEIGHT_TOLERANCE:
-        return None
-    remaining = max(0.0, 1.0 - fixed_total)
-    candidate = result[movable]
-    total = candidate.sum()
-    if total <= WEIGHT_TOLERANCE:
-        if remaining > WEIGHT_TOLERANCE:
-            return None
-        result[movable] = 0
-        return result
-    candidate *= remaining / total
+    """Return locked-safe normalized deform rows (``values``: a row per vertex), and which rows could be
+    normalized (the others are left as they are)."""
+    result = np.array(values, dtype=np.float64)
+    fixed_total = result[:, fixed].sum(axis=1)
+    remaining = np.maximum(0.0, 1.0 - fixed_total)
+    candidate = result[:, movable]
+    total = candidate.sum(axis=1)
+    live = total > WEIGHT_TOLERANCE
+    candidate[live] *= (remaining[live] / total[live])[:, None]
     candidate[candidate < WRITE_THRESHOLD] = 0
-    total = candidate.sum()
-    if total <= WEIGHT_TOLERANCE:
-        if remaining > WEIGHT_TOLERANCE:
-            return None
-        result[movable] = 0
-        return result
-    candidate *= remaining / total
-    # Keep the persisted total stable despite floating-point rounding.
-    largest = int(np.argmax(candidate))
-    candidate[largest] += remaining - candidate.sum()
-    result[movable] = candidate
-    return result
+    total = candidate.sum(axis=1)
+    live &= total > WEIGHT_TOLERANCE
+    # Rows without movable weights left get none, which only works where the locked ones add up to 1.
+    candidate[~live] = 0
+    candidate[live] *= (remaining[live] / total[live])[:, None]
+    rows = np.flatnonzero(live)
+    if len(rows):
+        # Keep the persisted total stable despite floating-point rounding.
+        largest = np.argmax(candidate[rows], axis=1)
+        candidate[rows, largest] += remaining[rows] - candidate[rows].sum(axis=1)
+    result[:, movable] = candidate
+    return result, (fixed_total <= 1 + WEIGHT_TOLERANCE) & (live | (remaining <= WEIGHT_TOLERANCE))
 
 
 def normalize_target_deform_weights(target, transferred_deform_names):
@@ -768,13 +766,10 @@ def normalize_target_deform_weights(target, transferred_deform_names):
     movable = ~locked
     target['writable'].update(name for name, can_write in zip(names, movable) if can_write)
     values = np.column_stack([target['final'][name] for name in names])
-    failed = 0
-    for index in np.flatnonzero(target['write_vertices']):
-        normalized = _set_normalized_values(values[index], movable, locked)
-        if normalized is None:
-            failed += 1
-            continue
-        values[index] = normalized
+    rows = np.flatnonzero(target['write_vertices'])
+    normalized, done = _set_normalized_values(values[rows], movable, locked)
+    values[rows[done]] = normalized[done]
+    failed = int(np.count_nonzero(~done))
     for column, name in enumerate(names):
         target['final'][name] = values[:, column].astype(np.float32)
     return failed
@@ -1027,9 +1022,10 @@ def _holding_weights(vertices, triangles, pieces, others, names, sizes):
         # seams don't cut them).
         count = len(points)
         merge = weighttransfer.find_vertex_merge_map(points, weighttransfer.BRIDGE_WELD)
-        edges = merge[np.vstack((faces[:, [0, 1]], faces[:, [1, 2]]))]
+        edges = np.vstack((faces[:, [0, 1]], faces[:, [1, 2]]))
         unit = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
-        edges = np.vstack((edges, _layer_links(points, unit.astype(np.float64), edges)))
+        # The links join vertices; the graph joins welded clusters.
+        edges = merge[np.vstack((edges, _layer_links(points, unit.astype(np.float64), edges)))]
         graph = sparse.coo_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])),
                                   shape=(count, count)).tocsr()
         _parts, labels = weighttransfer._connected_components(graph)
@@ -1250,6 +1246,8 @@ def write_targets(targets):
     for target in targets:
         obj = target['obj']
         vertices = target['write_vertices']
+        # `new()` makes the new group active, which would switch the group Weight Paint shows.
+        active = obj.vertex_groups.active_index
         for name in sorted(target['writable']):
             w = target['final'][name]
             group = obj.vertex_groups.get(name)
@@ -1264,6 +1262,8 @@ def write_targets(targets):
             remove = np.flatnonzero(vertices & (w < WRITE_THRESHOLD)).tolist()
             if remove:
                 group.remove(remove)
+        if 0 <= active < len(obj.vertex_groups):
+            obj.vertex_groups.active_index = active
 
 
 def report_seams(operator, counts):

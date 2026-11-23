@@ -10,7 +10,7 @@ dist/
 *.zip
 !blender_repo/*.zip
 
-# Generated with the index; GitHub Pages builds its own copy
+# Generated with the index, for looking at locally; GitHub Pages serves the committed folder without it
 blender_repo/index.html
 
 .claude/

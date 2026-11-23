@@ -83,6 +83,13 @@ def main():
     if not wheels:
         sys.exit("blender_manifest.toml lists no wheels")
 
+    # Every wheel first: a wrong folder must leave deps/ as it was, or the tests can't import SciPy.
+    missing = [source for source in (os.path.join(source_dir, r.rsplit("/", 1)[-1]) for r in wheels)
+               if not os.path.isfile(source)]
+    if missing:
+        sys.exit("Missing wheel {:s}\nDownload it with robust-weight-transfer's scripts/install-dependencies.ps1 "
+                 "(the versions in its requirements.txt must match the manifest)".format(", ".join(missing)))
+
     shutil.rmtree(DEPS, ignore_errors=True)
     os.makedirs(DEPS)
     listed = set()
@@ -90,9 +97,6 @@ def main():
         name = relative.rsplit("/", 1)[-1]
         listed.add(name)
         source = os.path.join(source_dir, name)
-        if not os.path.isfile(source):
-            sys.exit("Missing wheel {:s}\nDownload it with robust-weight-transfer's scripts/install-dependencies.ps1 "
-                     "(the versions in its requirements.txt must match the manifest)".format(source))
         destination = os.path.join(PACKAGE, *relative.lstrip("./").split("/"))
         os.makedirs(os.path.dirname(destination), exist_ok=True)
         kept, removed = strip_wheel(source, destination)

@@ -103,10 +103,13 @@ class _Fit:
         self.names = names
         self.blocks = [keys.key_blocks[name] for name in names]
         self.base = _transform(rest_shape(body, {name: 0.0 for name in names}), matrix)
-        moves = []
+        moves, groups = [], {}
         for block in self.blocks:
             delta = _key_positions(block) - _key_positions(block.relative_key)
-            weights = _group_weights(body, block.vertex_group) if block.vertex_group else None
+            # A group several keys are limited to is read once.
+            if block.vertex_group and block.vertex_group not in groups:
+                groups[block.vertex_group] = _group_weights(body, block.vertex_group)
+            weights = groups.get(block.vertex_group)
             if weights is not None:
                 delta *= weights[:, None]
             moves.append(delta @ matrix[:3, :3].T)

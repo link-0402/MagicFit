@@ -112,6 +112,13 @@ def main():
     keys = sorted(set(runs) & set(refs)) if args.ref else sorted(runs)
     print("{:d} garments, {:d} garment sizes{:s}".format(len({k[0] for k in keys}), len(keys),
                                                          " in both runs" if args.ref else ""))
+    # A shard that died leaves its later garments without results, so they're missing here, not FAILED.
+    if args.ref:
+        for side, only in (("run", set(runs) - set(refs)), ("ref", set(refs) - set(runs))):
+            if only:
+                names = ", ".join("{:s} {:s}".format(*key) for key in sorted(only)[:5])
+                print("  {:d} only in the {:s}: {:s}{:s}".format(len(only), side, names,
+                                                               ", ..." if len(only) > 5 else ""))
     for tag, error in sorted(errors.items()):
         print("  FAILED {:s}: {:s}".format(tag, error))
     for tag, error in sorted(ref_errors.items()):
@@ -135,7 +142,8 @@ def main():
             print("{:<11s} {:>11s}  {:s}".format(metric[0], fmt(mine, metric[3]), metric[4]))
             continue
         theirs = total(metric, [refs[k][1] for k in keys])
-        ratio = "-" if not mine and not theirs else ("inf" if not theirs else "{:.3f}".format(mine / theirs))
+        ratio = ("-" if mine is None or theirs is None or (not mine and not theirs) else
+                 "inf" if not theirs else "{:.3f}".format(mine / theirs))
         verdicts = [worse(metric, value(metric, runs[k][1]), value(metric, refs[k][1])) for k in keys]
         print("{:<11s} {:>11s} {:>11s} {:>7s} {:>7d} {:>7d}  {:s}".format(
             metric[0], fmt(mine, metric[3]), fmt(theirs, metric[3]), ratio, verdicts.count(-1), verdicts.count(1),

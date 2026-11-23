@@ -1694,6 +1694,25 @@ class BlenderTests(TransferScene, unittest.TestCase):
         bpy.ops.object.mode_set(mode='OBJECT')
         self.assertFalse(any(v.select for v in target.data.vertices))
 
+    def test_inpaint_error_leaves_out_partial_reweight(self):
+        # A loose part wholly in the Inpaint Mask, far from the rest, can't be inpainted. Partial Reweight changes
+        # nothing for Inpaint, so the error doesn't suggest it.
+        self.source()
+        panel, panel_f = flat_grid(np.linspace(0, 1, 6), np.linspace(0, 1, 6))
+        far, far_f = flat_grid(np.linspace(0, 1, 6), np.linspace(5, 6, 6))
+        target = self.mesh('Target', np.vstack((panel, far)), np.vstack((panel_f, far_f + len(panel))))
+        count = len(panel) + len(far)
+        self.weights(target, ['A', 'B'], np.tile([0.25, 0.75], (count, 1)))
+        self.weights(target, ['Inpaint'], (np.arange(count) >= len(panel)).astype(float)[:, None])
+        target.magic_fit_transfer.inpaint_group = 'Inpaint'
+        self.select(target)
+        for partial in (False, True):
+            self.settings.partial_reweight = partial
+            with self.assertRaises(RuntimeError) as raised:
+                bpy.ops.magic_fit.inpaint_weights()
+            self.assertIn('No usable match for loose parts in Target', str(raised.exception))
+            self.assertNotIn('Partial Reweight', str(raised.exception))
+
     def test_inpaint_uses_the_rest_pose_like_the_transfer(self):
         self.source()
         self.settings.use_deformed_target = True
@@ -1826,6 +1845,17 @@ class BlenderTests(TransferScene, unittest.TestCase):
         obj.magic_fit_transfer.vertex_group = 'Mask'
         self.assertEqual(bpy.ops.magic_fit.transfer_weights(), {'FINISHED'})
         np.testing.assert_allclose(self.read(obj, ['C']), .25, atol=1e-6)
+
+    def test_transfer_keeps_the_active_group(self):
+        # The groups the transfer adds don't switch the group Weight Paint shows.
+        self.source()
+        obj = self.mesh('Target', self.v[:4], self.f[:2])
+        self.weights(obj, ['Mask', 'C'], np.tile([.5, .5], (4, 1)))
+        obj.vertex_groups.active_index = obj.vertex_groups['Mask'].index
+        self.select(obj)
+        self.assertEqual(bpy.ops.magic_fit.transfer_weights(), {'FINISHED'})
+        self.assertIn('B', obj.vertex_groups)
+        self.assertEqual(obj.vertex_groups.active.name, 'Mask')
 
     def test_max_groups_count_the_old_and_locked_weights(self):
         self.source()
@@ -2125,6 +2155,33 @@ class BlenderTests(TransferScene, unittest.TestCase):
         other_arm = (v[:, 1] > 0.16) & (v[:, 0] > 0.3)  # 4 to 18 cm from the ring in a straight line
         self.assertGreater(np.abs(held[near_arm] - loose[near_arm]).max(), 0.05)
         np.testing.assert_allclose(held[other_arm], loose[other_arm], atol=1e-6)
+
+    def test_split_seams_dont_join_other_parts_to_what_holds_a_rigid_piece(self):
+        # A strap with a split seam (as UV seams make them) holds a ring, and a second strap in the same mesh lies
+        # within the hold's reach without touching it: the ring moves as the first strap alone, with or without
+        # the second.
+        self.rigid_scene()
+        ys = np.linspace(0.05, 0.15, 4)
+        right, right_f = flat_grid(np.linspace(0.4, 0.45, 6), ys, 0.001)
+        # The half whose seam column comes last goes second, so its copies of the seam are the strap's last
+        # vertices: numbered as welded clusters, they would be the second strap's first ones.
+        left, left_f = flat_grid(np.linspace(0.35, 0.4, 6), ys, 0.001)
+        other, other_f = flat_grid(np.linspace(0.25, 0.32, 8), ys, 0.001)
+        self.settings.apply_to_selected = True
+        rigid = []
+        for parts in (((right, right_f), (left, left_f)), ((right, right_f), (left, left_f), (other, other_f))):
+            offsets = np.cumsum([0] + [len(v) for v, _f in parts])
+            strap = self.mesh('Strap', np.vstack([v for v, _f in parts]),
+                              np.vstack([f + offset for (_v, f), offset in zip(parts, offsets)]))
+            v, f = flat_grid(np.linspace(0.385, 0.405, 3), np.linspace(0.07, 0.13, 3), 0.0015)
+            ring = self.mesh('Ring', v, f)
+            ring.magic_fit_transfer.rigid = True
+            self.select(ring, strap)
+            self.assertEqual(bpy.ops.magic_fit.transfer_weights(), {'FINISHED'})
+            rigid.append(self.read(ring, self.RIGID_BONES)[0])
+            bpy.data.objects.remove(strap)
+            bpy.data.objects.remove(ring)
+        np.testing.assert_allclose(rigid[1], rigid[0], atol=1e-6)
 
     def test_rigid_weights_average_by_area_and_drop_what_rounds_away(self):
         values = np.array([[0.6, 0.399, 0.001, 0.5], [0.8, 0.199, 0.001, 0.5]])

@@ -470,18 +470,32 @@ def forget_original(obj):
             del obj[key]
 
 
-def apply_result(obj, r, keep_original=True):
-    """Swap the object's mesh for the rebuilt one; restore weights and shape keys."""
+def kept_by_others(obj, name):
+    """Whether another object (a linked duplicate rebuilt with `obj`) also keeps mesh `name` as its original."""
+    return any(o != obj and original_name(o) == name for o in bpy.data.objects)
+
+
+def apply_result(obj, r, keep_original=True, kept=None):
+    """Swap the object's mesh for the rebuilt one; restore weights and shape keys.
+    `kept` ({original mesh: its name before}, one per job): objects sharing a mesh (linked
+    duplicates) keep it once, and all point at it."""
     import bmesh
     old = obj.data
-    base_name = old.name
+    kept = {} if kept is None else kept
+    if old not in kept and kept_by_others(obj, old.name):
+        # the original, restored on this object while a linked duplicate still keeps it: kept already
+        suffix = " (original)"
+        kept[old] = old.name[:-len(suffix)] if old.name.endswith(suffix) else old.name
+    base_name = kept.get(old, old.name)
     prev = original_name(obj)
     has_prev = bool(prev) and bpy.data.meshes.get(prev) is not None
     new = create_mesh(r, base_name + " (rebuilt)")
     if keep_original and not has_prev:
         # keep the true original; rebuilding a rebuilt object discards the intermediate
-        old.use_fake_user = True
-        old.name = base_name + " (original)"
+        if old not in kept:
+            kept[old] = base_name
+            old.use_fake_user = True
+            old.name = base_name + " (original)"
         obj[ORIGINAL_KEYS[0]] = old.name
     obj.data = new
     if old.users == 0 and not old.use_fake_user:
@@ -538,8 +552,9 @@ EXPORT_VERTEX_LIMIT = 65535      # vertices per mesh in an MDL
 
 
 def export_vertex_estimate(obj):
-    """About how many vertices the game model gets from this mesh: the MDL exporter writes one vertex
-    per distinct (vertex, normal, tangent, UVs, colors) of its corners, like Instant Edit's exporter."""
+    """About how many vertices the game model gets from this object alone: the MDL exporter writes one
+    vertex per distinct (vertex, normal, tangent, UVs, colors) of its corners.  Instant Edit's exporter
+    also adds up the parts of one mesh and the vertices its shape keys move; neither is counted here."""
     me = obj.data
     nl = len(me.loops)
     if nl == 0:
@@ -1365,8 +1380,11 @@ def restore_original(obj):
     base_name = cur.name
     cur.name = base_name + " (rebuilt)"
     obj.data = orig
-    orig.use_fake_user = False
-    orig.name = base_name
+    if not kept_by_others(obj, name):   # the last of linked duplicates takes it back for good
+        orig.use_fake_user = False
+        # The name it had before the rebuild: a linked duplicate's rebuilt mesh may be named "<name>.001".
+        suffix = " (original)"
+        orig.name = name[:-len(suffix)] if name.endswith(suffix) else base_name
     forget_original(obj)
     if cur.users == 0:
         bpy.data.meshes.remove(cur)

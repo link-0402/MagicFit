@@ -16,7 +16,6 @@ Values are cleaned up the way Customize+ loads them: vectors clamped to +-512, a
 
 import base64
 import binascii
-import gzip
 import json
 import math
 import zlib
@@ -25,6 +24,7 @@ import zlib
 TEMPLATE_VERSION = 7
 ROOT_BONE = "n_root"
 LIMIT = 512.0
+MAX_SIZE = 4 << 20  # bytes of JSON at most; a template is a few kB
 
 
 class TemplateError(ValueError):
@@ -153,13 +153,16 @@ def _decode(text):
         raw = base64.b64decode(compact + "=" * (-len(compact) % 4), validate=True)
     except (binascii.Error, ValueError):
         raise TemplateError("Not a Customize+ template") from None
+    # gzip or zlib, unpacked only up to MAX_SIZE (a gzip bomb would fill the memory).
+    unpack = zlib.decompressobj(32 + zlib.MAX_WBITS)
     try:
-        data = gzip.decompress(raw)
-    except (OSError, EOFError, zlib.error):
-        try:
-            data = zlib.decompress(raw)
-        except zlib.error:
-            raise TemplateError("Not a Customize+ template") from None
+        data = unpack.decompress(raw, MAX_SIZE + 1)
+    except zlib.error:
+        raise TemplateError("Not a Customize+ template") from None
+    if len(data) > MAX_SIZE:
+        raise TemplateError("The template is too big")
+    if not unpack.eof:
+        raise TemplateError("Not a Customize+ template")
     if not data:
         raise TemplateError("The template is empty")
     try:
@@ -180,7 +183,7 @@ def parse(text):
         version, body = _decode(text)
     try:
         data = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nested deeper than Python goes
         raise TemplateError("The template is damaged") from None
 
     if isinstance(data, list):

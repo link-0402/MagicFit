@@ -108,10 +108,21 @@ if (-not $SkipUi) {
         ForEach-Object { [pscustomobject]@{ Name = $_; Ui = $true } }
 }
 if ($SkipFace) { $tests = $tests | Where-Object { $_.Name -notlike 'face_*' } }
-if ($Only.Count) { $tests = $tests | Where-Object { $Only -contains $_.Name } }
+$tests = @($tests)
+$missed = @($Only | Where-Object { $tests.Name -notcontains $_ })
+if ($Only.Count) { $tests = @($tests | Where-Object { $Only -contains $_.Name }) }
 
 Push-Location $root
 try {
+    # A mistyped name would otherwise pass as "All 0 tests passed."
+    if ($missed) {
+        "No test named $($missed -join ', ') (names go without test_; -SkipUi leaves out the UI tests, -SkipFace the face ones)."
+        exit 1
+    }
+    if (-not $tests.Count) {
+        'No tests to run.'
+        exit 1
+    }
     $failed = @()
     foreach ($t in $tests) {
         $blenderArgs = @('--factory-startup')

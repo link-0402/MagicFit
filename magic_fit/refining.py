@@ -26,12 +26,27 @@ MAX_LEVELS = 3
 ORIGIN = "magic_fit_cut_from"
 
 
-def faces_to_cut(co, tris, source, targets, body_tris, tolerance=CUT_TOLERANCE):
+def body_moves(source, targets, body_tris):
+    """The body's ``source`` shape as a surface (with triangles ``body_tris``) and its welded vertices in each of
+    ``targets`` (its other shapes, on the same vertices), as `faces_to_cut` takes them: read once for every mesh and
+    cut."""
+    surface = resizing._surface(np.asarray(source, dtype=np.float64), np.asarray(body_tris, dtype=np.int64))
+    weld, count = surface._weld, len(surface.co)
+    members = np.bincount(weld, minlength=count).astype(np.float64)
+    moved = []
+    for target in targets:
+        target = np.asarray(target, dtype=np.float64)
+        moved.append(np.stack([np.bincount(weld, weights=target[:, k], minlength=count) for k in range(3)], axis=1)
+                     / members[:, None])
+    return surface, moved
+
+
+def faces_to_cut(co, tris, source, targets, body_tris, tolerance=CUT_TOLERANCE, bodies=None):
     """Which of the triangles ``tris`` of clothing at ``co`` (world space, fitted to the body's ``source`` shape) would
     have to bend to follow the body to any of ``targets`` (its other shapes, on the same vertices, with triangles
     ``body_tris``): a mask. The body's move is taken at the spot of the body closest to each corner, edge middle and
     centre of a triangle; a triangle bends where the move of a middle differs from the average of its ends by more
-    than ``tolerance``."""
+    than ``tolerance``. ``bodies`` is what `body_moves` gives for them, when read already."""
     co = np.asarray(co, dtype=np.float64)
     tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
     if not len(tris) or not len(targets):
@@ -40,17 +55,15 @@ def faces_to_cut(co, tris, source, targets, body_tris, tolerance=CUT_TOLERANCE):
     middles = 0.5 * (corners + np.roll(corners, -1, axis=1))
     centres = corners.mean(axis=1)
     samples = np.concatenate([corners.reshape(-1, 3), middles.reshape(-1, 3), centres])
-    surface = resizing._surface(np.asarray(source, dtype=np.float64), np.asarray(body_tris, dtype=np.int64))
+    surface, moved_co = bodies if bodies is not None else body_moves(source, targets, body_tris)
     near = surface.nearest(samples)
     count = len(tris)
     reach = near.distance[6 * count:]
     close = near.found[6 * count:] & (np.abs(reach) < CUT_REACH)
     bends = np.zeros(count)
     here = np.einsum("ij,ijk->ik", near.bary, surface.co[near.corners])
-    for target in targets:
-        moved = resizing._surface(np.asarray(target, dtype=np.float64), np.asarray(body_tris, dtype=np.int64),
-                                  like=surface)
-        move = np.einsum("ij,ijk->ik", near.bary, moved.co[near.corners]) - here
+    for moved in moved_co:
+        move = np.einsum("ij,ijk->ik", near.bary, moved[near.corners]) - here
         at_corners = move[:3 * count].reshape(count, 3, 3)
         at_middles = move[3 * count:6 * count].reshape(count, 3, 3)
         at_centres = move[6 * count:]
@@ -61,19 +74,22 @@ def faces_to_cut(co, tris, source, targets, body_tris, tolerance=CUT_TOLERANCE):
     return close & (bends > tolerance)
 
 
-def refine(obj, shape_of, source, targets, body_tris, levels=1, tolerance=CUT_TOLERANCE):
+def refine(obj, shape_of, source, targets, body_tris, levels=1, tolerance=CUT_TOLERANCE, bodies=None):
     """Cut the faces of mesh ``obj`` that would have to bend to follow the body (see `faces_to_cut`), ``levels`` times
     over, looking again after each cut. ``shape_of(obj)`` gives the mesh's vertices in world space, fitted to the
-    body's ``source`` shape. Returns (faces cut, vertices added)."""
+    body's ``source`` shape. ``bodies`` is what `body_moves` gives for the body's shapes, read once for several
+    meshes. Returns (faces cut, vertices added)."""
     cut = added = 0
     # Resize's keys changed by hand stay so: once cut, that can't be told.
     resizing.note_edited_keys(obj)
+    if bodies is None:
+        bodies = body_moves(source, targets, body_tris)
     for _level in range(max(1, min(int(levels), MAX_LEVELS))):
         mesh = obj.data
         tris = resizing._tris(mesh)
         polygon = np.empty(len(mesh.loop_triangles), dtype=np.int64)
         mesh.loop_triangles.foreach_get("polygon_index", polygon)
-        bending = faces_to_cut(shape_of(obj), tris, source, targets, body_tris, tolerance)
+        bending = faces_to_cut(shape_of(obj), tris, source, targets, body_tris, tolerance, bodies)
         faces = np.unique(polygon[bending])
         if not len(faces):
             break
@@ -112,9 +128,13 @@ def subdivide(mesh, faces):
             face[origin] = face.index
         picked = [bm.faces[index] for index in faces if index < len(bm.faces)]
         edges = list({edge for face in picked for edge in face.edges})
+        cut = {face.index for face in picked}
+        beside = {other.index for edge in edges for other in edge.link_faces} - cut
         bmesh.ops.subdivide_edges(bm, edges=edges, cuts=1, use_grid_fill=True)
-        # The faces next to the cut ones got a corner more along each edge cut: triangles again.
-        split = [face for face in bm.faces if len(face.verts) > 3]
+        # The faces next to the cut ones got a corner more along each edge cut: triangles again. So does a cut face
+        # of 5 corners or more, which only got a corner on each edge (only triangles and quads are cut in four).
+        split = [face for face in bm.faces if (len(face.verts) > 3 and face[origin] in beside)
+                 or (len(face.verts) > 4 and face[origin] in cut)]
         if split:
             bmesh.ops.triangulate(bm, faces=split)
         bm.to_mesh(mesh)

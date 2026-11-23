@@ -181,6 +181,30 @@ def test_tools():
         run(bpy.ops.magic_fit.rebuild_uvs, "Rebuild UVs")
         check(mesh.uv_layers.get("Old UVs") is not None, "the Old UVs layer is kept")
 
+        # Transfer Texture: a texture saved next to the .blend is resampled onto the new UVs, as a copy.
+        folder = tempfile.mkdtemp()
+        source = bpy.data.images.new("shirt_d", 64, 64)
+        source.generated_color = (0.8, 0.2, 0.4, 1.0)
+        source.filepath_raw = os.path.join(folder, "shirt_d.png")
+        source.file_format = 'PNG'
+        source.save()
+        bpy.data.images.remove(source)
+        with open(os.path.join(folder, "shirt_d.png"), "rb") as f:
+            source_bytes = f.read()
+        settings.tex_image = bpy.data.images.load(os.path.join(folder, "shirt_d.png"))
+        run(bpy.ops.magic_fit.transfer_texture, "Transfer Texture")
+        moved = os.path.join(folder, "shirt_d_newuv.png")
+        check(os.path.isfile(moved), "Transfer Texture saves <name>_newuv.png next to the file")
+        with open(os.path.join(folder, "shirt_d.png"), "rb") as f:
+            check(f.read() == source_bytes, "the source file is unchanged")
+        if os.path.isfile(moved):
+            pixels = blender_io.read_image_file(moved)
+            filled = (np.abs(pixels[..., :3] - (0.8, 0.2, 0.4)) < 2 / 255).all(-1).mean()
+            check(pixels.shape[:2] == (64, 64) and filled > 0.2,
+                  "the copy holds the texture on the new islands ({:.0%} of it)".format(filled))
+        settings.tex_image = None
+        shutil.rmtree(folder, ignore_errors=True)
+
         settings.idx_width = settings.idx_height = 256
         run(bpy.ops.magic_fit.index_map, "Index Map Generator")
         check(any(image.size[0] == 256 for image in bpy.data.images), "the index map image is made")
@@ -563,6 +587,105 @@ def test_export_estimate_no_uv():
         p.use_smooth = True
     n = blender_io.export_vertex_estimate(obj)
     check(n == len(obj.data.vertices), "no UVs: {} vertices after export ({})".format(n, len(obj.data.vertices)))
+
+
+def test_export_estimate_report():
+    """The report says what its number is: per object, shape keys not counted (Instant Edit adds up the
+    parts of one mesh and the vertices its shape keys move)."""
+    text = operators.format_report({"export_vertices": [("Part A", 40000), ("Part B", 40000)]})
+    check("per object, without shape keys" in text, "the vertex estimate is per object ({!r})".format(text))
+
+
+def test_linked_duplicates():
+    """Two objects sharing one mesh (Alt D, an earring pair) rebuilt together keep that mesh once, and
+    Restore Original and Discard Original work on each of them."""
+    magic_fit.register()
+    try:
+        a = sphere()
+        a.name = a.data.name = "Shirt"
+        original = a.data
+        faces_before = len(original.polygons)
+        b = a.copy()
+        b.name = "Shirt Right"
+        b.location.x += 3.0
+        bpy.context.scene.collection.objects.link(b)
+        for obj in bpy.context.view_layer.objects:
+            obj.select_set(obj in (a, b))
+        run(bpy.ops.magic_fit.rebuild_mesh, "Rebuild Mesh on linked duplicates")
+        check(blender_io.original_name(a) == blender_io.original_name(b) == original.name,
+              "both keep the shared mesh as their original ({}, {})".format(
+                  blender_io.original_name(a), blender_io.original_name(b)))
+        check(a.data != b.data and len(a.data.polygons) != faces_before and len(b.data.polygons) != faces_before,
+              "each gets a rebuilt mesh of its own")
+        run(bpy.ops.magic_fit.restore_original, "Restore Original on both")
+        check(a.data == original and b.data == original, "both get the original back, shared again")
+        check(original.name == "Shirt", "under the name it had ({})".format(original.name))
+        left = [m.name for m in bpy.data.meshes if m.name.startswith("Shirt") and m != original]
+        check(not original.use_fake_user and not left, "and no rebuilt or kept mesh is left over ({})".format(left))
+
+        def select(*objs):
+            for obj in bpy.context.view_layer.objects:
+                obj.select_set(obj in objs)
+
+        # Restored on one of them, then rebuilt again: the other still keeps the same original.
+        select(a, b)
+        run(bpy.ops.magic_fit.rebuild_mesh, "Rebuild Mesh on linked duplicates again")
+        select(a)
+        run(bpy.ops.magic_fit.restore_original, "Restore Original on one of them")
+        run(bpy.ops.magic_fit.rebuild_mesh, "Rebuild Mesh on that one again")
+        check(bpy.data.meshes.get(blender_io.original_name(b)) == original
+              and bpy.data.meshes.get(blender_io.original_name(a)) == original,
+              "both still keep the original ({}, {})".format(blender_io.original_name(a), blender_io.original_name(b)))
+        select(a, b)
+        run(bpy.ops.magic_fit.restore_original, "Restore Original on both again")
+        check(a.data == original and b.data == original and original.name == "Shirt",
+              "both get the original back again, under its name ({})".format(original.name))
+
+        for obj in bpy.context.view_layer.objects:
+            obj.select_set(obj in (a, b))
+        run(bpy.ops.magic_fit.rebuild_mesh, "Rebuild Mesh on linked duplicates again")
+        a.select_set(False)
+        run(bpy.ops.magic_fit.discard_original, "Discard Original on one of them")
+        a.select_set(True)
+        b.select_set(False)
+        run(bpy.ops.magic_fit.restore_original, "Restore Original on the other")
+        check(a.data == original and len(original.polygons) == faces_before,
+              "the other one still gets the original back")
+    finally:
+        magic_fit.unregister()
+
+
+def test_zero_area_source_face():
+    """A source face with three distinct points on a line (a T-junction fill) has no normal: Normal Tolerance
+    doesn't count the new surface as turned against it."""
+    from magic_fit.resurface.core.geom import face_normals, norm, unique_edges
+    from magic_fit.resurface.pipeline import RebuildJob, RebuildSettings
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj)
+    n, step = 10, 0.005
+    verts = [(i * step, j * step, 0.0) for j in range(n + 1) for i in range(n + 1)]
+    verts.append((5.5 * step, 5 * step, 0.0))  # on the edge between grid points (5, 5) and (6, 5)
+    mid = len(verts) - 1
+    faces = []
+    for j in range(n):
+        for i in range(n):
+            a, b, c, d = j * (n + 1) + i, j * (n + 1) + i + 1, (j + 1) * (n + 1) + i + 1, (j + 1) * (n + 1) + i
+            if (i, j) == (5, 5):
+                faces += [(a, mid, d), (mid, b, c), (mid, c, d), (a, b, mid)]
+            else:
+                faces += [(a, b, c), (a, c, d)]
+    mesh = bpy.data.meshes.new("Sliver")
+    mesh.from_pydata(verts, [], faces)
+    obj = bpy.data.objects.new("Sliver", mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    job = RebuildJob([obj], RebuildSettings(smooth_normals=False))
+    job.run()
+    zero = np.nonzero(norm(face_normals(job.src.V, job.src.F)) == 0)[0]
+    check(len(zero) == 1, "the source keeps the zero-area face ({:d})".format(len(zero)))
+    if len(zero):
+        E, _ = unique_edges(job.rm.F)
+        dev = job.rm.normal_deviation(E, np.full(len(E), zero[0]))
+        check(float(dev.max()) == 0.0, "edges measured on it don't count as turned (largest {:.0f}°)".format(dev.max()))
 
 
 def test_rebuild_defaults():

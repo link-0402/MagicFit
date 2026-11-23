@@ -54,6 +54,12 @@ from mathutils.kdtree import KDTree
 
 from . import fitting, hairing
 from .hairing import HEAD, SCALP_HALF, STAND_MARGIN, HairError, components, unique_triangles, vertex_areas
+from .robust_transfer import dependencies
+
+# Distances along the mesh (`_dijkstra`) are measured by SciPy's Dijkstra when SciPy can be imported, else in
+# Python; False: always in Python.
+USE_SCIPY = True
+_graphs = []  # [(scipy.sparse, scipy.sparse.csgraph)] once imported, [None] when there's no SciPy
 
 # Add Chain roots the selection in each of its loose parts that comes within this (metres, beyond the hair's cap
 # depth, `hairing.HairRig.scalp_gap`) as near the scalp as the nearest one does (`plan_selection`).
@@ -168,9 +174,32 @@ class Lock:
         self.light = light
 
 
+def _graph_tools():
+    """(scipy.sparse, scipy.sparse.csgraph), or None when SciPy can't be used."""
+    if not USE_SCIPY:
+        return None
+    if not _graphs:
+        try:
+            dependencies.add_dll_directories()
+            from scipy import sparse
+            from scipy.sparse import csgraph
+            _graphs.append((sparse, csgraph))
+        except ImportError:
+            _graphs.append(None)
+    return _graphs[0]
+
+
 def _dijkstra(count, edges, lengths, sources):
-    """Distance along ``edges`` ((m, 2)) of ``lengths`` from the nearest of ``sources``, for each of
-    ``count`` nodes, and which source that is: (distances, sources); inf and -1 where none reaches."""
+    """Distance along ``edges`` ((m, 2), each pair once) of ``lengths`` from the nearest of ``sources``, for each
+    of ``count`` nodes, and which source that is: (distances, sources); inf and -1 where none reaches. Among
+    sources as near, which one is named may differ between SciPy and Python."""
+    tools = _graph_tools()
+    if tools is not None:
+        sparse, csgraph = tools
+        graph = sparse.csr_matrix((lengths, (edges[:, 0], edges[:, 1])), shape=(count, count))
+        dist, _previous, source = csgraph.dijkstra(graph, directed=False, indices=np.asarray(sources, dtype=np.int64),
+                                                   min_only=True, return_predecessors=True)
+        return dist, np.where(source < 0, -1, source).astype(np.int64)
     a = np.concatenate((edges[:, 0], edges[:, 1]))
     b = np.concatenate((edges[:, 1], edges[:, 0]))
     w = np.concatenate((lengths, lengths))
@@ -521,7 +550,7 @@ def plan_layout(points, tris, rig, *, cap=None, weld=None, max_bones=MAX_HAIR_BO
 def detect_counts(points, tris, rig, *, cap=None, weld=None, spacing=CHAIN_SPACING, ponytail=False):
     """The chain counts Detect proposes (`hairlanes.detect`, a chain per ``spacing`` metres, above 0, of each area's
     width; ``ponytail``: Hair Type Ponytail): ({name in AREAS: count, clamped to COUNT_RANGES}, short). An area
-    without a chain to run is left out. Short hair has one count, its chains around the whole head: "bangs"."""
+    without a chain to run is left out. Short hair has one count at most, its chains around the whole head: "bangs"."""
     if spacing <= 0.0:
         raise ValueError("The chain spacing must be above 0")
     # hairlanes imports this module.

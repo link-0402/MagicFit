@@ -32,6 +32,7 @@ from .template import Template
 MARK = "mf_cplus"            # custom property on the rig: its template, options and bust size (JSON)
 HELPER = "mf_cplus_helper"   # custom property on the rig's helper empties: the rig
 MODIFIER = "C+ Armature"
+SWITCHED = "mf_cplus_off"    # custom property on a mesh: {modifier: its Render toggle} of those it switched off (JSON)
 PREFIX = "C+ "                # names of the rig's constraints, actions and helpers
 BUST = PREFIX + "Bust"
 BUST_FRAME = PREFIX + "Bust Frame"
@@ -79,9 +80,28 @@ def skeleton(armature_data):
 
 
 def _same_rest(rig_data, armature_data):
-    if len(rig_data.bones) != len(armature_data.bones):
+    bones, others = armature_data.bones, rig_data.bones
+    if len(others) != len(bones):
         return False
-    for bone in armature_data.bones:
+    if [bone.name for bone in others] == [bone.name for bone in bones]:
+        # The same bones in the same order (the rig is a copy): read them all at once, the panel asks on every
+        # redraw (176 bones: 0.4 ms, one at a time 4 ms).
+        parents = [[bone.parent.name if bone.parent else None for bone in group] for group in (others, bones)]
+        if parents[0] != parents[1]:
+            return False
+        try:
+            deform = np.empty((2, len(bones)), bool)
+            others.foreach_get("use_deform", deform[0])
+            bones.foreach_get("use_deform", deform[1])
+            rest = np.empty((2, len(bones) * 16), np.float32)
+            others.foreach_get("matrix_local", rest[0])
+            bones.foreach_get("matrix_local", rest[1])
+        except (TypeError, RuntimeError):
+            pass
+        else:
+            return bool(np.array_equal(deform[0], deform[1])
+                        and np.allclose(rest[0].astype(np.float64), rest[1].astype(np.float64), atol=1e-6))
+    for bone in bones:
         other = rig_data.bones.get(bone.name)
         if other is None or (other.parent.name if other.parent else None) != (bone.parent.name if bone.parent else None):
             return False
@@ -404,13 +424,26 @@ def is_on(armature):
     return any(modifier.show_viewport for _obj, modifier in _followers(rig))
 
 
+def _switched(obj):
+    """{name: Render toggle the user had} of the Armature modifiers of ``obj`` that Customize+ switched off."""
+    return json.loads(obj[SWITCHED]) if SWITCHED in obj else {}
+
+
+def _set_switched(obj, switched):
+    if switched:
+        obj[SWITCHED] = json.dumps(switched)
+    elif SWITCHED in obj:
+        del obj[SWITCHED]
+
+
 def connect(armature, rig):
     """Switch every mesh that follows ``armature`` over to ``rig``. Returns how many."""
     count = 0
     for obj, modifier, copy in list(_pairs(armature, rig)):
         modifiers = obj.modifiers
+        switched = _switched(obj)
         if copy is None:
-            if not modifier.show_viewport:
+            if not modifier.show_viewport and modifier.name not in switched:
                 continue  # switched off by the user
             index = modifiers.find(modifier.name)
             copy = modifiers.new(MODIFIER, 'ARMATURE')
@@ -418,12 +451,16 @@ def connect(armature, rig):
                          "use_multi_modifier", "vertex_group", "invert_vertex_group", "show_in_editmode",
                          "show_on_cage", "show_render"):
                 setattr(copy, prop, getattr(modifier, prop))
+            # One whose copy was deleted (or applied) while on is still off: the user's Render toggle is recorded.
+            copy.show_render = switched.get(modifier.name, copy.show_render)
             copy.show_expanded = False
             _move(obj, modifiers.find(copy.name), index + 1)
         copy.object = rig
         copy.show_viewport = True
         modifier.show_viewport = False
         modifier.show_render = False
+        switched[modifier.name] = copy.show_render
+        _set_switched(obj, switched)
         count += 1
     return count
 
@@ -433,19 +470,33 @@ def disconnect(armature):
     rig = rig_of(armature)
     count = 0
     for obj, modifier, copy in list(_pairs(armature, rig)):
+        switched = _switched(obj)
         if copy is None:
-            continue
-        modifier.show_viewport = True
-        modifier.show_render = copy.show_render
-        obj.modifiers.remove(copy)
+            if modifier.name not in switched:
+                continue
+            # Its copy was deleted while on: switch it back on all the same.
+            modifier.show_viewport = True
+            modifier.show_render = switched.pop(modifier.name)
+        else:
+            modifier.show_viewport = True
+            modifier.show_render = copy.show_render
+            obj.modifiers.remove(copy)
+            switched.pop(modifier.name, None)
+        _set_switched(obj, switched)
         count += 1
     if rig is not None:
         # Copies whose own modifier was deleted meanwhile become that modifier again.
         for obj, copy in list(_followers(rig)):
+            _set_switched(obj, {name: render for name, render in _switched(obj).items() if name in obj.modifiers})
             copy.object = armature
             copy.name = "Armature"
             copy.show_viewport = True
             count += 1
+    # A modifier renamed or deleted while on leaves its old name behind: forgotten, or a later modifier of that
+    # name that the user switched off would be taken for one Customize+ switched off.
+    for obj in bpy.data.objects:
+        if SWITCHED in obj and obj.library is None and obj.override_library is None:
+            _set_switched(obj, {name: render for name, render in _switched(obj).items() if name in obj.modifiers})
     return count
 
 
@@ -480,7 +531,8 @@ def missing_meshes(armature):
     rig = rig_of(armature)
     if rig is None:
         return []
-    return [obj.name for obj, modifier, copy in _pairs(armature, rig) if copy is None and modifier.show_viewport]
+    return [obj.name for obj, modifier, copy in _pairs(armature, rig)
+            if copy is None and (modifier.show_viewport or modifier.name in _switched(obj))]
 
 
 def followers(armature):

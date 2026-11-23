@@ -68,6 +68,15 @@ if (-not $BlenderPath) {
     $default = 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe'
     $BlenderPath = if (Test-Path $default) { $default } else { (Get-Command blender).Source }
 }
+# A run again into the same folder replaces the earlier results, which summarize would otherwise mix in. A run
+# of some tags only (-Only) would leave a whole earlier run with those tags alone: refused.
+$stale = @(Get-ChildItem (Join-Path $Out '*.json') -File)
+if ($stale) {
+    if (-not (Test-Path (Join-Path $Out 'run.json'))) { throw "$Out holds .json files but no run.json: pick another -Out." }
+    if ($Only.Count) { throw "$Out holds an earlier run, which -Only would replace with these tags alone: pick another -Out." }
+    $stale | Remove-Item
+    Write-Host ('Removed {0} results of the earlier run in {1}' -f ($stale.Count - 1), $Out)
+}
 $python = Get-ChildItem (Split-Path -Parent $BlenderPath) -Recurse -Filter python.exe |
     Where-Object { $_.FullName -match '\\python\\bin\\' } | Select-Object -First 1
 
@@ -78,21 +87,28 @@ $dirty = (& git -C $Checkout status --porcelain) 2>$null
    started = (Get-Date -Format o) } | ConvertTo-Json | ForEach-Object {
     [IO.File]::WriteAllText((Join-Path $Out 'run.json'), $_) }
 
-$env:BLENDER_USER_RESOURCES = Join-Path $Data 'profile'
-New-Item -ItemType Directory -Force $env:BLENDER_USER_RESOURCES | Out-Null
+$benchProfile = Join-Path $Data 'profile'
+New-Item -ItemType Directory -Force $benchProfile | Out-Null
 $quote = { param($s) '"' + $s + '"' }
 $started = Get-Date
 $processes = @()
-for ($i = 0; $i -lt $Shards; $i++) {
-    $arguments = @('-b', '--factory-startup', '--python', (& $quote (Join-Path $here 'bench.py')), '--',
-                   (& $quote $Data), (& $quote $Out), '--checkout', (& $quote $Checkout), '--targets', $Targets,
-                   '--round-trip', $RoundTrip, '--shard', "$i/$Shards")
-    if ($Only.Count) { $arguments += @('--only', ($Only -join ',')) }
-    if ($PerVertex) { $arguments += '--pv' }
-    $process = Start-Process -FilePath $BlenderPath -ArgumentList $arguments -NoNewWindow -PassThru `
-        -RedirectStandardOutput (Join-Path $Out "shard$i.log") -RedirectStandardError (Join-Path $Out "shard$i.err")
-    $null = $process.Handle  # keeps ExitCode readable once it exits
-    $processes += $process
+# Only the shards get the bench profile: a Blender started later from this session keeps yours.
+$userResources = $env:BLENDER_USER_RESOURCES
+$env:BLENDER_USER_RESOURCES = $benchProfile
+try {
+    for ($i = 0; $i -lt $Shards; $i++) {
+        $arguments = @('-b', '--factory-startup', '--python', (& $quote (Join-Path $here 'bench.py')), '--',
+                       (& $quote $Data), (& $quote $Out), '--checkout', (& $quote $Checkout), '--targets', $Targets,
+                       '--round-trip', $RoundTrip, '--shard', "$i/$Shards")
+        if ($Only.Count) { $arguments += @('--only', ($Only -join ',')) }
+        if ($PerVertex) { $arguments += '--pv' }
+        $process = Start-Process -FilePath $BlenderPath -ArgumentList $arguments -NoNewWindow -PassThru `
+            -RedirectStandardOutput (Join-Path $Out "shard$i.log") -RedirectStandardError (Join-Path $Out "shard$i.err")
+        $null = $process.Handle  # keeps ExitCode readable once it exits
+        $processes += $process
+    }
+} finally {
+    $env:BLENDER_USER_RESOURCES = $userResources
 }
 $processes | Wait-Process
 $failed = @($processes | Where-Object { $_.ExitCode -ne 0 }).Count

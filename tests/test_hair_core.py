@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import time
 import traceback
 
 import bpy
@@ -1088,7 +1089,7 @@ def test_nothing_hangs():
     data = json.loads(armature.get(hairrig.RIG_PROPERTY, "{}"))
     check(data == {"race": 'c0201', "version": 2, "chains": []},
           "nothing hangs: the rig property lists no chains ({})".format(data))
-    check("No hair hangs from the head: no chains built" in reports,
+    check("The hair is too short or lies too flat for chains: no chains built" in reports,
           "nothing hangs: says so")
     custom = hair.by_name(obj)
     # A ponytail joined to the cap later: the rig without chains has no bones to keep, so it is built again.
@@ -1494,6 +1495,55 @@ def test_deleted_chain_survives_joining_part():
               len(kept), len(rig_chains(armature))))
 
 
+def looped_bone_weights(obj, names):
+    """`hairing.bone_weights` as it read the weights before 2026-11-23: vertex by vertex, group by group."""
+    column = {group.index: names.index(group.name) for group in obj.vertex_groups if group.name in names}
+    weights = np.zeros((len(obj.data.vertices), len(names)))
+    for vert in obj.data.vertices:
+        for elem in vert.groups:
+            k = column.get(elem.group)
+            if k is not None and elem.weight > 0.0:
+                weights[vert.index, k] += elem.weight
+    total = weights.sum(1)
+    has = total > 1e-6
+    weights[has] /= total[has, None]
+    return weights, has
+
+
+def test_bone_weights():
+    # The weights of the hair's other parts (held to by the brush and Hair Weights), read through the deform layer:
+    # the same as read vertex by vertex, on a part of 60,000 vertices in 8 groups (groups of other bones, weights of
+    # 0 and vertices in no group among them), and on one with no groups. Both reads are timed.
+    hair.clear_scene()
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=244, y_subdivisions=244)
+    obj = bpy.context.object
+    count = len(obj.data.vertices)
+    names = ["j_a", "j_b", "j_c", "j_d", "j_e"]
+    rng = np.random.default_rng(7)
+    for name in ("j_c", "Other", "j_a", "j_b", "Mask", "j_e", "j_d", "j_unused"):
+        group = obj.vertex_groups.new(name=name)
+        picked = np.flatnonzero(rng.random(count) < 0.4)
+        levels = rng.integers(0, 8, len(picked))
+        for level in range(8):
+            # Weights of 0 too: they are in the group but count for nothing.
+            group.add(picked[levels == level].tolist(), level / 7.0, 'REPLACE')
+    started = time.perf_counter()
+    weights, has = hairing.bone_weights(obj, names)
+    took = time.perf_counter() - started
+    started = time.perf_counter()
+    expected, expected_has = looped_bone_weights(obj, names)
+    looped = time.perf_counter() - started
+    print("      bone_weights: {:.3f} s for {:d} vertices (vertex by vertex {:.3f} s)".format(took, count, looped))
+    check(np.array_equal(weights, expected) and np.array_equal(has, expected_has) and has.any() and not has.all(),
+          "bone weights: the same as read vertex by vertex ({:d} of {:d} vertices weighted)".format(
+              int(has.sum()), count))
+    bpy.ops.mesh.primitive_plane_add()
+    bare = bpy.context.object
+    weights, has = hairing.bone_weights(bare, names)
+    check(weights.shape == (len(bare.data.vertices), len(names)) and not weights.any() and not has.any(),
+          "bone weights: a mesh with no vertex groups has none")
+
+
 def test_add_chain_on_another_part():
     # The hair's other part has its own skeleton already: a chain added on this part goes on that armature.
     hair.clear_scene()
@@ -1527,7 +1577,7 @@ def main():
                      test_custom_other_race_parts, test_custom_parts_thick_cap,
                      test_add_chain_kept_by_hair_weights, test_add_chain_without_armature, test_add_chain_refusals,
                      test_delete_chain_kept_by_hair_weights, test_deleted_chain_survives_joining_part,
-                     test_add_chain_on_another_part):
+                     test_add_chain_on_another_part, test_bone_weights):
             print("==", test.__name__)
             try:
                 test()

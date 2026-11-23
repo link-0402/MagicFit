@@ -19,6 +19,7 @@ from . import (api, connecting, earring, facedata, facing, fitting, goals, hairi
                squishing, straighten, tabs)
 from .cplus import rig as cplus_rig
 from .properties import COMING_MODES, SQUISH_PRESETS, sync_sizes
+from .robust_transfer import dependencies
 
 # Cap on dabs per mouse event, so a fast flick can't stall the viewport.
 MAX_DABS_PER_EVENT = 64
@@ -270,9 +271,23 @@ def face_reference(operator, context):
         return None
     finally:
         wm.progress_end()
-    operator.report({'INFO'}, "Read the game's faces from the game ({:.1f} s), once per game update".format(
-        time.perf_counter() - started))
+    if facedata.read_failed is not None:
+        operator.report({'WARNING'}, "Couldn't read the game's faces again ({:s}): using the ones saved for game "
+                                     "version {:s}".format(*facedata.read_failed))
+    else:
+        operator.report({'INFO'}, "Read the game's faces from the game ({:.1f} s), once per game update".format(
+            time.perf_counter() - started))
+        report_unread_faces(operator, reference)
     return reference
+
+
+def report_unread_faces(operator, reference):
+    """Warn through ``operator`` about the faces ``reference`` lacks because their files couldn't be read."""
+    if not reference.unread:
+        return
+    names = sorted(path.rsplit("/", 1)[-1] for path in reference.unread)
+    operator.report({'WARNING'}, "{:d} of the game's faces couldn't be read and are left out: {:s}{:s} ({:s})".format(
+        len(names), ", ".join(names[:3]), "..." if len(names) > 3 else "", next(iter(reference.unread.values()))))
 
 
 SHAPE_MATCH = ("No name like c0801f0002 among the meshes, so the face was matched by its shape: {:s}. The race is "
@@ -731,9 +746,15 @@ def check_lineup_ready(context):
         return "Select the model to line up, its meshes or armature"
     state = secondlife.import_state(meshes)
     if state == 'MIXED':
+        if all(secondlife.is_prim(mesh) for mesh in meshes):
+            return "Only root prims are selected: select the Second Life export's pieces"
         return "Line up the Second Life pieces on their own, without other meshes"
     if state == 'IMPORT' and not secondlife.body_setting():
         return "Set the Second Life Body in Magic Fit's preferences to line up Second Life pieces"
+    # Placing the pieces on the Second Life body needs SciPy and robust-laplacian, as Weight Transfer does.
+    missing = dependencies.problem() if state == 'IMPORT' else None
+    if missing is not None:
+        return missing
     posed = next((armature for armature in armatures if lineup.is_posed(armature)), None)
     if posed is not None:
         return "'{:s}' is posed: clear its pose first".format(posed.name)
@@ -894,16 +915,27 @@ def check_squish_ready(context):
     return None
 
 
+def _bones_posed(pose_bones):
+    """Whether any of ``pose_bones`` is moved off its rest pose."""
+    rest = np.identity(4)
+    try:
+        # All at once (about 100 times faster on a body's 176 bones than one at a time, read on every redraw).
+        bases = np.empty(len(pose_bones) * 16, dtype=np.float32)
+        pose_bones.foreach_get("matrix_basis", bases)
+    except (TypeError, RuntimeError):
+        return any(not np.allclose(np.array(bone.matrix_basis), rest, atol=1e-6) for bone in pose_bones)
+    return not np.allclose(bases.reshape(-1, 16), rest.reshape(16), atol=1e-6)
+
+
 def posed_armature(obj):
     """Name of an armature that bends ``obj`` out of its rest pose, or None."""
-    rest = np.identity(4)
     for mod in obj.modifiers:
         arm = mod.object if mod.type == 'ARMATURE' and mod.show_viewport else None
         if arm is None or arm.type != 'ARMATURE' or arm.data.pose_position != 'POSE' or arm.pose is None:
             continue
         if cplus_rig.is_rig(arm):
             return arm.name  # Customize+ bends it through constraints
-        if any(not np.allclose(np.array(bone.matrix_basis), rest, atol=1e-6) for bone in arm.pose.bones):
+        if _bones_posed(arm.pose.bones):
             return arm.name
     return None
 
@@ -2490,13 +2522,19 @@ class MAGIC_FIT_OT_hair_weights(bpy.types.Operator):
         return True
 
     def execute(self, context):
+        return MAGIC_FIT_OT_hair_weights.give(self, context, self.skeleton, self.rebuild)
+
+    def give(self, context, skeleton, rebuild):
+        """Hair Weights with hair skeleton ``skeleton`` (-1: the one in the settings) and Rebuild Chains
+        ``rebuild``. ``self`` is the operator that reports and cancels: this button, or Try Another EST Entry
+        (`MAGIC_FIT_OT_pick_hair_skeleton`), which calls it as ``MAGIC_FIT_OT_hair_weights.give(self, ...)``."""
         settings = context.scene.magic_fit
         targets = hair_targets(context, settings)
         reference = hairing.Reference.get()
         race = settings.hair_race
         # Own Skeleton: chains built from the hair's shape on its armature, kept as the user edits them.
         # Rebuild Chains picks it (once it worked), whatever the mode was.
-        custom = self.skeleton < 0 and (self.rebuild or settings.hair_skeleton_mode == 'CUSTOM')
+        custom = skeleton < 0 and (rebuild or settings.hair_skeleton_mode == 'CUSTOM')
         armature = next((found for found in map(hairing.weighted_armature, targets) if found is not None), None)
         # One hair has one EST entry: parts of it weighted before (on its armature, or in its collection
         # while this part has none yet) are matched along, and lend it their armature.
@@ -2510,7 +2548,7 @@ class MAGIC_FIT_OT_hair_weights(bpy.types.Operator):
             return {'CANCELLED'}
         offset = hairing.armature_offset(armature, reference.rig(race, 0))
         matches = None
-        best = not custom and self.skeleton < 0 and settings.hair_skeleton_mode != 'PICK'
+        best = not custom and skeleton < 0 and settings.hair_skeleton_mode != 'PICK'
         # A picked skeleton still gets the best matches, for the panel to suggest, unless the hair has them.
         matching = not custom and (best or any(target.magic_fit_hair.race != race or not target.magic_fit_hair.matches
                                                for target in targets))
@@ -2535,14 +2573,12 @@ class MAGIC_FIT_OT_hair_weights(bpy.types.Operator):
                     return {'CANCELLED'}
         if custom:
             number = 0
-        elif self.skeleton >= 0:
-            number = self.skeleton
+        elif skeleton >= 0:
+            number = skeleton
             if number and not reference.has_skeleton(race, number):
                 self.report({'ERROR'}, "{:s} has no hair skeleton {:s}".format(
                     hairing.RACE_NAMES[race], hairing.skeleton_label(number)))
                 return {'CANCELLED'}
-            settings.hair_skeleton_mode = 'PICK'
-            settings.hair_skeleton = number
         elif not best:
             number = settings.hair_skeleton
         else:
@@ -2583,7 +2619,7 @@ class MAGIC_FIT_OT_hair_weights(bpy.types.Operator):
                 stored = armature.magic_fit_hair_rig.cap_depth
                 unreached = [obj for obj, rest in zip(targets, rests) if obj in joining and hairrig.hangs(
                     rest.co, rig, cap=stored if stored >= 0.0 else hairing.cap_depth(rest.co, rest.tris, rig))]
-            if custom and (self.rebuild or again or not have):
+            if custom and (rebuild or again or not have):
                 # Built over the whole hair, its other parts too, as the matching sees it.
                 points, tris = joined_rests(whole)
                 # How far the hair's cap lies off the head, measured over the whole hair; the rig state keeps it.
@@ -2591,7 +2627,7 @@ class MAGIC_FIT_OT_hair_weights(bpy.types.Operator):
                 counts = hair_chain_counts(settings)
                 plans, made, short = hairrig.plan_layout(points, tris, rig, cap=cap, spacing=settings.hair_chain_spacing,
                                                          ponytail=settings.hair_type == 'PONYTAIL', counts=counts)
-                if again and not self.rebuild:
+                if again and not rebuild:
                     # Built again only because a part joined: the chains the user picked kinds for keep them.
                     plans = hairrig.keep_kinds(armature, plans)
                 built = hairrig.build_armature_rig(context, armature, plans, race, cap_depth=cap)
@@ -2613,12 +2649,16 @@ class MAGIC_FIT_OT_hair_weights(bpy.types.Operator):
                 bpy.data.objects.remove(armature)
                 bpy.data.armatures.remove(data)
             return {'CANCELLED'}
+        if not custom and skeleton >= 0:
+            # Kept picked, now that nothing cancels any more (a cancelled run leaves no undo step).
+            settings.hair_skeleton_mode = 'PICK'
+            settings.hair_skeleton = number
         if custom:
             # The hair's own skeleton as it is now on the armature (`sync_rig` read the user's edits back).
             rig = hairrig.custom_rig(armature, race, reference)
         # The chains changed under the weights of the hair's other parts with its own skeleton: rebuilt on
         # request, or built anew and not the same as before (a part joining the hair may add none).
-        rebuilt = custom and built is not None and (self.rebuild or armature.magic_fit_hair_rig.bones_hash != before)
+        rebuilt = custom and built is not None and (rebuild or armature.magic_fit_hair_rig.bones_hash != before)
         for obj in targets:
             if straighten.deforming_armature(obj) is None:
                 hairing.add_armature_modifier(obj, armature)
@@ -2670,9 +2710,10 @@ class MAGIC_FIT_OT_hair_weights(bpy.types.Operator):
             bone_count = sum(len([name for name in chain.bones.split(",") if name]) for chain in chains)
             if built is not None and not len(chains):
                 if not any(getattr(settings, AREA_SETTINGS[area]) for area in hair_count_areas(settings, short)):
-                    self.report({'INFO'}, "Every chain count is 0: no chains built")
+                    self.report({'INFO'}, "Short hair uses only Bang Chains, which is 0: no chains built" if short
+                                else "Every chain count is 0: no chains built")
                 else:
-                    self.report({'INFO'}, "No hair hangs from the head: no chains built")
+                    self.report({'INFO'}, "The hair is too short or lies too flat for chains: no chains built")
             elif built is not None:
                 self.report({'INFO'}, "Built {:s} with {:s} for the hair".format(
                     hairrig.counted(len(chains), "chain"), hairrig.counted(bone_count, "bone")))
@@ -2779,7 +2820,8 @@ class MAGIC_FIT_OT_detect_hair_chains(bpy.types.Operator):
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
         if not found:
-            self.report({'INFO'}, "No hair hangs from the head: the chain counts stay as they are")
+            self.report({'INFO'}, "The hair is too short or lies too flat for chains: the chain counts stay as they "
+                                  "are")
             return {'FINISHED'}
         for area, count in found.items():
             setattr(settings, AREA_SETTINGS[area], count)
@@ -2848,6 +2890,9 @@ class MAGIC_FIT_OT_add_hair_chain(bpy.types.Operator):
             # The hair's other parts lend theirs, as for Hair Weights.
             parts = hairing.hair_parts(context, meshes, None, race)
             armature = hairing.weighted_armature(parts[0]) if parts else None
+        if armature is not None:
+            # A rig keeps the race it was built for, as Delete Chain does, whatever the Race setting is now.
+            race = armature.magic_fit_hair_rig.race or race
         rig = reference.rig(race, 0).moved(hairing.armature_offset(armature, reference.rig(race, 0)))
         points, tris = joined_rests(straighten.rest_geometry(context, meshes, ('INDEXED',) * len(meshes)))
         stored = armature.magic_fit_hair_rig.cap_depth if armature is not None else -1.0
@@ -2989,10 +3034,12 @@ class MAGIC_FIT_OT_pick_hair_skeleton(bpy.types.Operator):
         settings.hair_skeleton_mode = 'PICK'
         if not self.apply:
             return {'FINISHED'}
-        if not bpy.ops.magic_fit.hair_weights.poll():
-            self.report({'ERROR'}, check_hair_weights_ready(context) or "Hair Weights can't run here")
+        problem = check_hair_weights_ready(context)
+        if problem is not None:
+            self.report({'ERROR'}, problem)
             return {'CANCELLED'}
-        return bpy.ops.magic_fit.hair_weights(skeleton=number)
+        # Run here, not as a nested operator: its reports and errors are this one's.
+        return MAGIC_FIT_OT_hair_weights.give(self, context, number, False)
 
 
 _PART_WORDS = (
@@ -3033,6 +3080,13 @@ class MAGIC_FIT_OT_earring_weights(bpy.types.Operator):
         armature = next((found for found in map(hairing.weighted_armature, targets) if found is not None), None)
         rig = rig.moved(hairing.armature_offset(armature, rig))
         rests = straighten.rest_geometry(context, targets, ('INDEXED',) * len(targets))
+        # Worked out before anything changes: the split needs no bones, only the rig, which the armature's offset
+        # placed. The meshes are one pair of earrings: their length, and the joints between their pieces, are
+        # found across all of them.
+        split = earring.earring_weights(np.concatenate([rig.local(rest.co) for rest in rests]), rig.lobes, count,
+                                        earring.object_parts(rests), settings.earring_use_joints,
+                                        np.concatenate([np.full(len(rest.co), earring.is_rigid(obj))
+                                                        for obj, rest in zip(targets, rests)]))
         new = armature is None
         if new:
             collection = targets[0].users_collection[0] if targets[0].users_collection else context.scene.collection
@@ -3052,12 +3106,6 @@ class MAGIC_FIT_OT_earring_weights(bpy.types.Operator):
             if straighten.deforming_armature(obj) is None:
                 hairing.add_armature_modifier(obj, armature)
         params = earring.stroke_params(settings)
-        # The meshes are one pair of earrings: their length, and the joints between their pieces, are found
-        # across all of them.
-        split = earring.earring_weights(np.concatenate([rig.local(rest.co) for rest in rests]), rig.lobes, count,
-                                        earring.object_parts(rests), settings.earring_use_joints,
-                                        np.concatenate([np.full(len(rest.co), earring.is_rigid(obj))
-                                                        for obj, rest in zip(targets, rests)]))
         starts = np.cumsum([0] + [len(rest.co) for rest in rests]).tolist()
         changed = 0
         removed = []
@@ -3607,8 +3655,13 @@ class MAGIC_FIT_OT_read_game_faces(bpy.types.Operator):
         finally:
             wm.progress_end()
         count = sum(len(reference.faces(race)) for race in reference.races)
-        self.report({'INFO'}, "Read {:d} of the game's faces from the game in {:.1f} s".format(
-            count, time.perf_counter() - started))
+        if facedata.read_failed is not None:
+            self.report({'WARNING'}, "Couldn't read the game's faces again ({:s}): using the ones saved for game "
+                                     "version {:s}".format(*facedata.read_failed))
+        else:
+            self.report({'INFO'}, "Read {:d} of the game's faces from the game in {:.1f} s".format(
+                count, time.perf_counter() - started))
+            report_unread_faces(self, reference)
         if reference.textools:
             self.report({'WARNING'}, "{:d} of the files the faces were read from are TexTools mods in the game's "
                                      "files, so the faces read from them are the mods' (the face tools say which): "
@@ -3662,6 +3715,11 @@ class MAGIC_FIT_OT_face_pose(bpy.types.Operator):
         face = reference.face(race, number)
         skeleton = face.skeleton
         pose_bones = armature.pose.bones
+        # Looked up before the bones change: a cancelled pose leaves no undo step to bring theirs back.
+        deformations = skeleton.deformations(self.pose) if self.pose != 'REST' else None
+        if self.pose != 'REST' and not deformations:
+            self.report({'WARNING'}, "{:s} has no such animation".format(facing.face_title(race, number)))
+            return {'CANCELLED'}
         # Every pose starts from the rest pose of the face bones, so they don't add up.
         for name in skeleton.face_bones():
             bone = pose_bones.get(name)
@@ -3669,10 +3727,6 @@ class MAGIC_FIT_OT_face_pose(bpy.types.Operator):
                 bone.matrix_basis = Matrix.Identity(4)
         if self.pose == 'REST':
             return {'FINISHED'}
-        deformations = skeleton.deformations(self.pose)
-        if not deformations:
-            self.report({'WARNING'}, "{:s} has no such animation".format(facing.face_title(race, number)))
-            return {'CANCELLED'}
         context.view_layer.update()
         bases = facing.pose_bases(armature, deformations, facing.armature_offset(armature, skeleton))
         for name, basis in bases.items():
@@ -3896,7 +3950,16 @@ class MAGIC_FIT_OT_resize_detect_from(bpy.types.Operator):
                 body.name, size.name, fit, loose))
             return {'FINISHED'}
         was = _mm(reading.fits[reading.shows]) if reading.shows is not None else None
-        failed = api.set_from_size(body, size, reading.settings)
+        # The size keys Resize shows on the clothing fit the body as it was: off first, or the next Resize would
+        # take them for the clothing's own shape.
+        if edit:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        try:
+            failed = api.set_from_size(body, size, reading.settings, meshes=resize_targets(context),
+                                       job=api.Job(settings))
+        finally:
+            if edit:
+                bpy.ops.object.mode_set(mode='EDIT')
         if failed:
             self.report({'ERROR'}, "Couldn't switch '{:s}' to {:s}: {:s} can't be set (is the devkit's script "
                                    "running?)".format(body.name, size.name, ", ".join(failed)))
@@ -4083,6 +4146,7 @@ class MAGIC_FIT_OT_resize_subdivide(bpy.types.Operator):
                 targets = [obj for obj in targets if not part(obj)]
             cut = added = meshes = 0
             skin = []
+            moves = refining.body_moves(source, [bodies.target for bodies in shapes], body_tris)
             for obj in targets:
                 shape = resizing.from_shape(obj, from_print)[0]
                 # Skin follows the body's surface exactly, whatever its faces.
@@ -4091,7 +4155,7 @@ class MAGIC_FIT_OT_resize_subdivide(bpy.types.Operator):
                     continue
                 faces, vertices = refining.refine(
                     obj, lambda mesh_obj: resizing.from_shape(mesh_obj, from_print)[0], source,
-                    [bodies.target for bodies in shapes], body_tris, self.levels, self.tolerance)
+                    [bodies.target for bodies in shapes], body_tris, self.levels, self.tolerance, bodies=moves)
                 if faces:
                     meshes += 1
                     cut += faces

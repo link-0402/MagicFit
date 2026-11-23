@@ -4,6 +4,7 @@ Run from the repository root:
     blender -b --factory-startup --python tests/test_resize_core.py
 """
 
+import math
 import os
 import sys
 import traceback
@@ -1077,6 +1078,13 @@ def test_subdivide_for_sizes():
     sheet, sheet_quads = resize.grid(sheet_steps, sheet_steps, lambda x, z: np.full_like(x, -0.002))
     sheet_tris = np.concatenate([sheet_quads[:, [0, 1, 2]], sheet_quads[:, [0, 2, 3]]])
     bending = refining.faces_to_cut(sheet, sheet_tris, flat, [bumped], body_tris)
+    # The body's shapes read once for every mesh and cut, as each read anew.
+    surface, moved_co = refining.body_moves(flat, [bumped], body_tris)
+    anew = resizing._surface(bumped, np.asarray(body_tris, dtype=np.int64), like=surface)
+    check(np.array_equal(moved_co[0], anew.co)
+          and np.array_equal(refining.faces_to_cut(sheet, sheet_tris, flat, [bumped], body_tris,
+                                                   bodies=(surface, moved_co)), bending),
+          "subdivide: the body's shapes read once move it as when read anew")
     centres = sheet[sheet_tris].mean(axis=1)
     over = np.abs(centres[:, [0, 2]]).max(axis=1) < 0.0075
     check(bending[over].all() and not bending[np.abs(centres[:, [0, 2]]).max(axis=1) > 0.02].any(),
@@ -1113,6 +1121,37 @@ def test_subdivide_for_sizes():
           "subdivide: custom normals kept, on the new corners too ({:.1e} off)".format(
               np.abs(normals - tilted[0]).max()))
     check(mesh.attributes.get(refining.ORIGIN) is None, "subdivide: leaves no attribute of its own behind")
+    bpy.data.objects.remove(obj)
+
+
+def test_subdivide_quads():
+    # A sheet of 7 x 7 quads cut at its middle face: that face in four quads, the four beside it, which got a corner
+    # more, in triangles, and the others as they were.
+    steps = np.arange(8) * 0.01
+    co, quads = resize.grid(steps, steps, lambda x, z: np.zeros_like(x))
+    obj = resize.mesh_object("Quad Sheet", co, quads)
+    middle = int(np.argmin(np.linalg.norm(co[quads].mean(axis=1) - (0.035, 0.0, 0.035), axis=1)))
+    added = refining.subdivide(obj.data, [middle])
+    corners = [len(polygon.vertices) for polygon in obj.data.polygons]
+    check(added == 5 and len(corners) == 60 and corners.count(4) == 48 and corners.count(3) == 12,
+          "subdivide quads: only the faces beside the cut one turn into triangles ({:d} vertices added, {:d} quads, "
+          "{:d} triangles, {:d} faces)".format(added, corners.count(4), corners.count(3), len(corners)))
+    bpy.data.objects.remove(obj)
+    # A face of five corners can't be cut in four: it and the triangles beside it end up in triangles, as before
+    # 2026-11-23 (left one face, it would only grow a corner per edge each time it is cut).
+    ring = [(0.02 * math.cos(2.0 * math.pi * k / 5), 0.0, 0.02 * math.sin(2.0 * math.pi * k / 5)) for k in range(5)]
+    tips = [(0.04 * math.cos(2.0 * math.pi * (k + 0.5) / 5), 0.0, 0.04 * math.sin(2.0 * math.pi * (k + 0.5) / 5))
+            for k in range(5)]
+    mesh = bpy.data.meshes.new("Pentagon")
+    mesh.from_pydata(ring + tips, [], [tuple(range(5))] + [(k, 5 + k, (k + 1) % 5) for k in range(5)])
+    mesh.update()
+    obj = bpy.data.objects.new("Pentagon", mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    added = refining.subdivide(obj.data, [0])
+    corners = [len(polygon.vertices) for polygon in obj.data.polygons]
+    check(added == 5 and set(corners) == {3},
+          "subdivide quads: a cut face of five corners ends up in triangles ({:d} vertices added, corners {})".format(
+              added, sorted(set(corners))))
     bpy.data.objects.remove(obj)
 
 
@@ -1773,6 +1812,115 @@ def test_reused_keys():
           "edited: the other meshes' keys were made again, as at first")
 
 
+def test_fresh_keys_follow_neighbours():
+    # Bridge Creases blends each point's crease-free share over the points around it, of every mesh: a key made
+    # alone is made again with the meshes lying close to it. Without it, Keep Close and skin, the others don't count.
+    body, garments = resize.build()
+    suit, bridge = garments["Suit"], garments["Bridge"]
+    settings = reset_settings()
+    settings.resize_from_object = body
+    settings.resize_use_keys = True
+    settings.resize_to_key = "Small"
+    settings.resize_keep_close = False
+    for amount in (resizing.BRIDGE_RADIUS, 0.0):
+        settings.resize_bridge = amount
+        for obj in (suit, bridge):
+            resizing.remove_resized_keys(obj)
+        api.resize_meshes([suit], [None], api.Job(settings), ["Sized"])
+        runs, _notes = api.resize_meshes([suit, bridge], [None], api.Job(settings), ["Sized"])
+        together = resize.positions(suit, "Sized")
+        for obj in (suit, bridge):
+            resizing.remove_resized_keys(obj)
+        api.resize_meshes([suit, bridge], [None], api.Job(settings), ["Sized"])
+        check((runs[0].made, runs[0].kept) == ((2, 0) if amount else (1, 1))
+              and np.abs(together - resize.positions(suit, "Sized")).max() < 1e-6,
+              "fresh with others: the suit's key made alone is {:s} with the bridge sheet, Bridge Creases {:g} "
+              "({:d} made, {:d} kept), as made with it from the start".format(
+                  "made again" if amount else "kept", amount, runs[0].made, runs[0].kept))
+    # Only meshes within Bridge Creases' reach count: one far off, resized along, leaves the suit's key as it is.
+    settings.resize_bridge = resizing.BRIDGE_RADIUS
+    for obj in (suit, bridge):
+        resizing.remove_resized_keys(obj)
+    far = bridge.copy()
+    far.data = bridge.data.copy()
+    far.name = "Far"
+    far.location.x += 5.0
+    bpy.context.scene.collection.objects.link(far)
+    bpy.context.view_layer.update()
+    api.resize_meshes([suit], [None], api.Job(settings), ["Sized"])
+    runs, _notes = api.resize_meshes([suit, far], [None], api.Job(settings), ["Sized"])
+    check((runs[0].made, runs[0].kept) == (1, 1),
+          "fresh with others: a mesh 5 m off leaves the suit's key as it is ({:d} made, {:d} kept)".format(
+              runs[0].made, runs[0].kept))
+    bpy.data.objects.remove(far)
+
+
+def test_fresh_keys_follow_matching():
+    # What matches the bodies besides their shapes counts too: the body's triangles, the UV maps matching two bodies
+    # and the parts their groups tell for a match by shape.
+    body, garments = resize.build()
+    suit = garments["Suit"]
+    settings = reset_settings()
+    settings.resize_use_keys = True
+    settings.resize_to_key = "Small"
+
+    def made():
+        return api.resize_meshes([suit], [None], api.Job(settings), ["Sized"])[0][0].made
+
+    def remade(how, change):
+        first, again = made(), made()
+        change()
+        check((first, again, made()) == (1, 0, 1), "fresh, {:s}: made, kept, made again once changed".format(how))
+        resizing.remove_resized_keys(suit)
+
+    coarse = resize.coarse_body()
+    settings.resize_from_object = coarse
+    settings.resize_to_object = body
+
+    def shift_uvs():
+        layer = body.data.uv_layers.active
+        uv = np.empty(len(layer.data) * 2, dtype=np.float32)
+        layer.data.foreach_get("uv", uv)
+        layer.data.foreach_set("uv", uv + np.float32(0.0001))
+    remade("by UV map, the To body's UV map moved", shift_uvs)
+
+    plain = resize.coarse_body("Plain Body", uv=None)
+    co = resize.positions(plain)
+    hand = co[:, 0] < -0.152
+    thigh = (co[:, 2] < -0.13) & (np.abs(co[:, 0]) > 0.02) & (np.abs(co[:, 0]) < 0.1)
+    add_group(plain, "Spine", ~hand)
+    add_group(plain, "LeftHand", hand)
+    add_group(plain, "LeftThigh", thigh & (co[:, 0] < 0.0))
+    add_group(plain, "RightThigh", thigh & (co[:, 0] > 0.0))
+    settings.resize_from_object = plain
+    settings.resize_match = 'SHAPE'
+
+    def rename_hand():
+        plain.vertex_groups["LeftHand"].name = "Rest"
+    remade("by shape, the From body's hand group renamed", rename_hand)
+    # Auto goes by shape for a body without a UV map.
+    settings.property_unset("resize_match")
+
+    def name_hand():
+        plain.vertex_groups["Rest"].name = "LeftHand"
+    remade("by shape on Auto, the From body's hand group named again", name_hand)
+
+    settings.resize_from_object = body
+    settings.resize_to_object = None
+
+    def turn_triangles():
+        import bmesh
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(body.data)
+            bmesh.ops.triangulate(bm, faces=bm.faces[:], quad_method='ALTERNATE')
+            bm.to_mesh(body.data)
+        finally:
+            bm.free()
+        body.data.update()
+    remade("vertex by vertex, the body's quads split the other way", turn_triangles)
+
+
 def test_resize_collection():
     body, garments = resize.devkit_body()
     part = resize.devkit_part(body)
@@ -2248,6 +2396,44 @@ def test_read_from_size():
     select_only(meshes)
     check(bpy.ops.magic_fit.resize() == {'FINISHED'} and skin.data.shape_keys.key_blocks.get("Small") is not None,
           "resize: from a size the skin disagrees with, still resized")
+
+
+def test_set_from_size_then_resize():
+    # Resized from Large to Small, which the clothing shows, then switched to the size its skin was made on: the next
+    # resize starts from the clothing's own shape, as after Remove Resized Keys, not from the Small it showed.
+    body, garments = resize.devkit_body()
+    state = bpy.context.scene.ya_devkit_props.mannequin_state
+    settings = reset_settings()
+    settings.resize_from_object = body
+    skin = skin_copy(body, sizing.size_values(body, {"chest_size": 1, "rue": 1}))
+    meshes = list(garments.values()) + [skin]
+    suit = garments["Suit"]
+    own = resizing.rest_shape(suit)
+    settings.resize_use_sizes = True
+    bpy.ops.magic_fit.resize_pick(setting="chest_size", option=2)
+    select_only(meshes)
+    bpy.ops.magic_fit.resize()
+    shown = resizing.rest_shape(suit)
+    reading = api.read_from_size(meshes)
+    failed = api.set_from_size(body, reading.size, reading.settings, meshes=meshes)
+    check(not failed and state.chest_size == "1" and state.rue and np.abs(shown - own).max() > 0.001
+          and np.abs(resizing.rest_shape(suit) - own).max() < 1e-6,
+          "from size: switched to Medium Rue, the clothing shows its own shape again")
+    # Rue/Follow, following the Rue key, sometimes read it before its driver set it: evaluated again, as by the next
+    # redraw.
+    body.data.shape_keys.update_tag()
+    bpy.context.view_layer.update()
+    select_only(meshes)
+    bpy.ops.magic_fit.resize()
+    chained = resizing.rest_shape(suit)
+    bpy.ops.magic_fit.remove_resized_keys()
+    bpy.ops.magic_fit.resize()
+    fresh = resizing.rest_shape(suit)
+    check(np.abs(chained - fresh).max() < 1e-6, "from size: then resized as after Remove Resized Keys ({:.3f} mm "
+          "off)".format(1000 * np.abs(chained - fresh).max()))
+    for prop in ("chest_size", "leg_size", "rue", "buff", "lavabod", "alt_hips"):
+        state.property_unset(prop)
+    bpy.context.view_layer.update()
 
 
 def test_remove_resized_keys():

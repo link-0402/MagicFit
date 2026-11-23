@@ -41,7 +41,12 @@ size). `bench.py` sets the meshes up with the checkout's own `api._Sizes`, as th
 parts, Keep Close's edges), and moves them with `resizing.ShapeChange`. So the measured checkout must keep
 those.
 
-`summarize.py RUN [--ref REF] [--rows] [--worst K]` prints the same from saved runs. `--rows` lists every
+A run into an `-Out` folder that already holds a run replaces it: the earlier results are removed first. With
+`-Only` such a folder is refused (it would leave only those tags of a whole run), and so is a folder with
+`.json` files but no `run.json`.
+
+`summarize.py RUN [--ref REF] [--rows] [--worst K]` prints the same from saved runs, and with `--ref` how many
+garment sizes are in only one of the two runs. `--rows` lists every
 garment and size, and `--worst` lists the worst vertices with their positions.
 
 ## Metrics

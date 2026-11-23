@@ -9,9 +9,13 @@
     repository is added under Preferences > Get Extensions > Repositories.
 
     The repository in blender_repo/ is committed, so the README's
-    raw.githubusercontent.com link installs it; the release workflow builds its
-    own copy for GitHub Pages. Check a repository with
+    raw.githubusercontent.com link installs it; the release workflow publishes
+    that same committed copy on GitHub Pages. Check a repository with
     tools/verify-blender-repository.ps1.
+
+    Blender packages magic_fit/ as it is on disk, so the script refuses to run
+    while anything in it is uncommitted or untracked: commit the version bump
+    first, then generate the repository and commit blender_repo/.
 
 .PARAMETER RepositoryPath
     Folder for the repository. Defaults to blender_repo\ in the repository root.
@@ -33,6 +37,14 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'extension-package.ps1')
 
 $RepositoryRoot = Split-Path -Parent $PSScriptRoot
+# The release must hold what the commit holds: an untracked module or an unsaved edit would ship untested.
+$Uncommitted = @(& git -C $RepositoryRoot status --porcelain --untracked-files=all -- magic_fit)
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not read git status of $RepositoryRoot (exit code $LASTEXITCODE)."
+}
+if ($Uncommitted) {
+    throw ("magic_fit/ has changes that aren't committed; commit or remove them first:`n  " + ($Uncommitted -join "`n  "))
+}
 if ([string]::IsNullOrWhiteSpace($RepositoryPath)) {
     $RepositoryPath = Join-Path $RepositoryRoot 'blender_repo'
 }

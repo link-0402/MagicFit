@@ -190,6 +190,9 @@ class Job:
         self.body = body
         self.rigid_size = settings["rigid_size"]
         self.keep_close = settings["keep_close"]
+        # Read for the keys' freshness only (api._Sizes from 2026-11-23 on): one body, its shapes vertex by vertex.
+        self.to_body, self.sized, self.match = None, body, 'AUTO'
+        self.bridge = settings["bridge"]
 
     def source_values(self):
         return {}

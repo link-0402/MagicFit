@@ -255,6 +255,7 @@ class Remesher:
         slot_e = fe.ravel()
         slot_f = np.repeat(np.arange(len(F)), 3)
         ok = host[slot_e] >= 0
+        ok[ok] = norm(SN[host[slot_e[ok]]]) > 0.5     # a zero-area source face has no normal (0) to compare with
         cos_e = np.ones(len(E))
         dots = np.abs(np.einsum("ij,ij->i", FN[slot_f[ok]], SN[host[slot_e[ok]]]))
         np.minimum.at(cos_e, slot_e[ok], dots)

@@ -21,7 +21,7 @@ were made.
 
 The data is read again when the game's version (ffxivgame.ver) or DATA_VERSION changes, or when the index
 entries of the files it was read from do (TexTools installs and removes mods by pointing them elsewhere). The
-files read from mods TexTools installed are listed.
+files read from mods TexTools installed are listed, and so are the faces whose files couldn't be read (left out).
 """
 
 import contextlib
@@ -398,19 +398,26 @@ def _build(index, progress):
     parts = []  # (face row, kind: 0 skin, 1 other part of the skin's kind of material, 2 other, attributes, v, t)
     co_all, normal_all, tris_all, wb_all, wv_all = [], [], [], [], []
     skeletons = {}
+    unread = []  # (model path, the error) of the faces whose files couldn't be read
     for f, (race, number, skel) in enumerate(faces):
         progress(0.9 * f / len(faces))
-        if (race, skel) not in skeletons:
-            found = skeleton(index, race, skel)
-            if found is None:
-                continue
-            names, parents, local, face_names = found
-            skeletons[(race, skel)] = (names, parents, local, face_poses(index, race, skel, names, face_names))
-        names, parents, local, _poses = skeletons[(race, skel)]
-        rest = model_matrices(parents, local)
-        eyes = {side: TO_BLENDER @ rest[names.index("j_f_eye_" + side)][:3, 3]
-                for side in "lr" if "j_f_eye_" + side in names}
-        model = model_parts(index.read(MODEL_PATH.format(race, number)))
+        try:
+            if (race, skel) not in skeletons:
+                found = skeleton(index, race, skel)
+                if found is None:
+                    continue
+                names, parents, local, face_names = found
+                skeletons[(race, skel)] = (names, parents, local, face_poses(index, race, skel, names, face_names))
+            names, parents, local, _poses = skeletons[(race, skel)]
+            rest = model_matrices(parents, local)
+            eyes = {side: TO_BLENDER @ rest[names.index("j_f_eye_" + side)][:3, 3]
+                    for side in "lr" if "j_f_eye_" + side in names}
+            model = model_parts(index.read(MODEL_PATH.format(race, number)))
+        except OSError:  # a file locked or gone for the moment: nothing is left out for that, the read fails
+            raise
+        except Exception as error:  # a mod in the game's files the readers can't read: the other faces still do
+            unread.append((MODEL_PATH.format(race, number), error))
+            continue
         skin = next((part for part in model if part.name.startswith("0.0 ")), None)
         if skin is None:
             continue
@@ -434,6 +441,8 @@ def _build(index, progress):
             tris_all.append(part.tris.astype(np.uint16))
             wb_all.append(wb)
             wv_all.append(part.weight_values)
+    if unread and not face_rows:
+        raise unread[0][1]
     progress(0.95)
     s_race, s_id, s_start, s_count = [], [], [], []
     sb_bone, sb_parent, sb_local, sb_rest = [], [], [], []
@@ -464,6 +473,10 @@ def _build(index, progress):
     entries = [-1 if index.used[path] is None else index.used[path] for path in files]
     textools = [path for path in files if index.from_textools(path)]
     progress(1.0)
+    # Only when there are any: data saved without them is the same as read.
+    unread_data = dict(unread_faces=np.array([path for path, _error in unread], dtype=str),
+                       unread_errors=np.array(["{:s}: {:s}".format(type(error).__name__, str(error))
+                                               for _path, error in unread], dtype=str)) if unread else {}
     return dict(
         races=np.array(races),
         bone_names=np.array(bone_names),
@@ -488,6 +501,7 @@ def _build(index, progress):
         pt_bone=np.array(pt_bone, dtype=np.int64), pt_delta=np.array(pt_delta, dtype=np.float32),
         game_files=np.array(files, dtype=str), game_entries=np.array(entries, dtype=np.int64),
         textools_files=np.array(textools, dtype=str),
+        **unread_data,
     )
 
 
@@ -569,7 +583,7 @@ def _entries(root, files):
     try:
         with gamefiles.Index(gamefiles.sqpack_folder(root), "chara") as index:
             return tuple(-1 if packed is None else packed for packed in map(index.entry, files))
-    except (OSError, struct.error):
+    except (OSError, struct.error, ValueError):
         return None
 
 
@@ -607,10 +621,19 @@ def problem():
     return _problems[setting]
 
 
+# When the last load() couldn't read the faces from the game again and used the saved ones instead: (why, the
+# game version they were saved for), else None.
+read_failed = None
+
+
 def load(progress=None, again=False):
     """The face data: the saved data when it's for the game found, else read from the game (a few seconds;
     ``progress`` is called with the share done) and saved. ``again`` reads it from the game in any case.
-    Raises FaceDataError when the game isn't found and nothing usable is saved, or its files can't be read."""
+    Raises FaceDataError when the game isn't found and nothing usable is saved, or its files can't be read.
+    When reading fails but faces of this DATA_VERSION are saved (for an earlier game version), those are used,
+    and `read_failed` says so."""
+    global read_failed
+    read_failed = None
     path = data_path()
     root, setting = game_folder()
     if not again:
@@ -629,11 +652,21 @@ def load(progress=None, again=False):
         if data is not None:
             print("Magic Fit: the game's faces couldn't be read again from {:s} ({:s}), the saved ones are used".format(
                 root, str(error)))
+            read_failed = ("{:s}: {:s}".format(type(error).__name__, str(error)), versions[1])
             return data
         if isinstance(error, FaceDataError):
             raise
         raise FaceDataError("The game's faces couldn't be read from '{:s}' ({:s}: {:s})".format(
             root, type(error).__name__, str(error))) from error
+    if "unread_faces" in data:
+        # Some faces couldn't be read: saved faces that have more of them, all read, are not replaced by these.
+        versions = _saved_versions(path)
+        saved = _saved(path) if versions is not None and versions[0] == DATA_VERSION else None
+        if saved is not None and "unread_faces" not in saved and len(saved["face_id"]) > len(data["face_id"]):
+            read_failed = ("{:d} face(s) couldn't be read, {:s}".format(
+                len(data["unread_faces"]), str(data["unread_errors"][0])), versions[1])
+            print("Magic Fit: {:s}: the saved faces are used".format(read_failed[0]))
+            return saved
     try:
         _save(data, path, gamefiles.game_version(root))
     except OSError as error:
@@ -645,5 +678,7 @@ def load(progress=None, again=False):
 
 def clear_cache():
     """Look for the game folder again (the setting changed)."""
+    global read_failed
     _found.clear()
     _problems.clear()
+    read_failed = None

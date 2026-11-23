@@ -385,8 +385,10 @@ def earring_weights(local, lobes, count=MAX_BONES, parts=None, use_joints=True, 
             contact = on_ear[chosen]
             pinned[chosen[contact]] = True
             # The bones turn about the lobe, not the contact: the head's share fades out down the hanging, and
-            # the weights go by height alone (no joints), so the links stay together where they touch.
-            below = np.maximum(heights[chosen] - heights[chosen[contact]].max(), 0.0)
+            # the weights go by height alone (no joints), so the links stay together where they touch. A hanging
+            # on the ear on the other side (a chain draped across) fades out from this side's top.
+            top = heights[chosen[contact]].max() if contact.any() else heights[chosen].min()
+            below = np.maximum(heights[chosen] - top, 0.0)
             length = float(below.max())
             free = below / length if length > MIN_LENGTH else np.zeros(len(chosen))
             upper, lower, share = _by_depth(below, count)
@@ -451,11 +453,26 @@ def missing_bones(armature_object, count, letter='AUTO'):
     return [name for name in names if bones.get(name) is None]
 
 
+def brush_meshes(context, obj):
+    """The meshes the brush on ``obj`` works its earring weights out with, as the Earring Weights button does
+    (one pair of earrings): ``obj`` first, then the other selected meshes its armature deforms, each mesh data
+    once."""
+    armature = hairing.weighted_armature(obj)
+    meshes = [obj]
+    seen = {obj.data.as_pointer()}
+    for other in context.selected_objects:
+        if other.type != 'MESH' or other.data.as_pointer() in seen or hairing.weighted_armature(other) != armature:
+            continue
+        seen.add(other.data.as_pointer())
+        meshes.append(other)
+    return meshes
+
+
 def build_stroke(context, obj, settings):
     """A stroke that blends ``obj``'s weights toward its earring weights (with the settings' race, bones per
-    side and joints), or with a bone picked for the brush, toward that bone; ``obj`` must have an armature with
-    the earring bones (the Earring Weights button gives it them). Raises `EarringError` when it can't be set
-    up."""
+    side and joints, worked out with the other `brush_meshes`), or with a bone picked for the brush, toward that
+    bone; ``obj`` must have an armature with the earring bones (the Earring Weights button gives it them).
+    Raises `EarringError` when it can't be set up."""
     modifier = straighten.deforming_armature(obj)
     if modifier is None:
         raise EarringError("Earrings need an Armature modifier: give them Earring Weights first")
@@ -467,14 +484,17 @@ def build_stroke(context, obj, settings):
             modifier.object.name))
     rig = EarringRig.for_race(key)
     rig = rig.moved(hairing.armature_offset(modifier.object, rig))
-    rest, = straighten.rest_geometry(context, (obj,), ('INDEXED',))
-    local = rig.local(rest.co)
+    meshes = [obj] if letter != 'AUTO' else brush_meshes(context, obj)
+    rests = straighten.rest_geometry(context, meshes, ('INDEXED',) * len(meshes))
+    rest = rests[0]
     if letter != 'AUTO':
-        weights = one_bone(local, letter.lower())
+        weights = one_bone(rig.local(rest.co), letter.lower())
     else:
-        split = earring_weights(local, rig.lobes, count, object_parts([rest]), settings.earring_use_joints,
-                                np.full(len(local), is_rigid(obj)))
-        weights = (split.names, split.weights)
+        split = earring_weights(np.concatenate([rig.local(other.co) for other in rests]), rig.lobes, count,
+                                object_parts(rests), settings.earring_use_joints,
+                                np.concatenate([np.full(len(other.co), is_rigid(mesh))
+                                                for mesh, other in zip(meshes, rests)]))
+        weights = (split.names, split.weights[:len(rest.co)])
     return hairing.HairStroke(obj, rest.co, rest.tris, rig, weights=weights, **stroke_params(settings))
 
 

@@ -466,6 +466,79 @@ def test_saved_data_rules():
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def test_read_again_fails():
+    """When the faces can't be read from the game again, the ones saved for an earlier game version are used, and
+    that can be told."""
+    real_path, real_folder, real_build = facedata.data_path, facedata.game_folder, facedata.build
+    folder = tempfile.mkdtemp(prefix="mf-face-")
+    path = os.path.join(folder, facedata.FILE_NAME)
+    root = gamefiles.find_game()
+    data = {"x": np.arange(10), "face_id": np.arange(3), "game_files": np.array([facedata.EST_PATH]),
+            "game_entries": np.array([-1])}
+
+    def fail(_root, _progress=None):
+        raise NotImplementedError("rotation quantization 2")
+
+    try:
+        facedata.data_path = lambda: path
+        facedata.game_folder = lambda: (root, "")
+        facedata.clear_cache()
+        facedata._save(data, path, "2000.01.01.0000.0000")
+        facedata.build = fail
+        result = facedata.load()
+        failed = facedata.read_failed
+        check(np.array_equal(result["x"], data["x"]) and failed is not None and "quantization" in failed[0]
+              and failed[1] == "2000.01.01.0000.0000",
+              "read again fails: the saved faces are used, and why and which game version they're for is kept ({!r})".format(
+                  failed))
+        facedata.build = lambda _root, _progress=None: data
+        facedata.load()
+        check(facedata.read_failed is None, "read again fails: once read, that's no longer said")
+        # A read that leaves faces out doesn't replace saved faces that have more of them, all read.
+        partial = dict(data, face_id=np.arange(2), unread_faces=np.array(["chara/face.mdl"]),
+                       unread_errors=np.array(["NotImplementedError: rotation quantization 2"]))
+        facedata.build = lambda _root, _progress=None: partial
+        result = facedata.load(again=True)
+        failed = facedata.read_failed
+        check(len(result["face_id"]) == 3 and len(facedata._saved(path)["face_id"]) == 3 and failed is not None
+              and failed[0].startswith("1 face(s) couldn't be read") and "quantization" in failed[0],
+              "faces left out: the saved faces, which have them all, are kept and used ({!r})".format(failed))
+        os.remove(path)
+        result = facedata.load(again=True)
+        check(len(result["face_id"]) == 2 and "unread_faces" in facedata._saved(path) and facedata.read_failed is None,
+              "faces left out: with nothing better saved, what could be read is saved and used")
+    finally:
+        facedata.data_path, facedata.game_folder, facedata.build = real_path, real_folder, real_build
+        facedata.clear_cache()
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_unreadable_face():
+    """A face whose files the readers can't read (a mod in the game's files) is left out and listed; the other
+    faces are still read."""
+    root = gamefiles.find_game()
+    real_poses = facedata.face_poses
+
+    def poses(index, race, number, names, face_names):
+        if race == "c0801":
+            raise NotImplementedError("rotation quantization 2")
+        return real_poses(index, race, number, names, face_names)
+
+    try:
+        facedata.face_poses = poses
+        reference = facing.Reference(facedata.build(root))
+    finally:
+        facedata.face_poses = real_poses
+    unread = reference.unread
+    check(not reference.faces("c0801") and len(reference.faces("c0201")) >= 4,
+          "unreadable face: Miqo'te's faces are left out, the others read")
+    check(unread and all("/c0801/" in path and "NotImplementedError" in why for path, why in unread.items())
+          and facedata.MODEL_PATH.format("c0801", 1) in unread,
+          "unreadable face: the faces left out are listed with why ({:d})".format(len(unread)))
+    check(not facing.Reference(facedata.saved_data() or facedata.load()).unread,
+          "unreadable face: none listed when every face is read")
+
+
 def test_textools():
     """Files TexTools installed as mods into the game's files are told from the game's own, by the .dat file their
     index entry points into, and the face tools warn about faces read from them."""
@@ -1113,7 +1186,8 @@ def test_readiness():
 def main():
     magic_fit.register()
     try:
-        for test in (test_reference, test_game_data, test_saved_data_rules, test_textools, test_first_use, test_features, test_closure_box, test_face_weights, test_shut_eyes, test_small_eyes,
+        for test in (test_reference, test_game_data, test_saved_data_rules, test_read_again_fails, test_unreadable_face,
+                     test_textools, test_first_use, test_features, test_closure_box, test_face_weights, test_shut_eyes, test_small_eyes,
                      test_blink_peak, test_turned_eyes, test_neck, test_moved_face,
                      test_repairs, test_repairs_need_features, test_body_selected, test_masks, test_snap_lashes,
                      test_detect, test_lashes_alone, test_left_out, test_brush, test_readiness, test_mouth,

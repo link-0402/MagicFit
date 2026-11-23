@@ -468,6 +468,70 @@ def test_group_limit():
     check(all(not len(each) for each in dust), "group limit: no weight smaller than a byte's worth is left")
 
 
+class PerVertexStroke(smoothing.SmoothStroke):
+    """`smoothing.SmoothStroke` with the per-vertex `goals.GoalStroke._blend` and `painting.WeightEdit._write`
+    in place of `_blend_all`, as Current Group still blends."""
+
+    def _blend_all(self, verts, nodes, factors):
+        removals = {}
+        for vert, node, factor in zip(verts.tolist(), nodes.tolist(), factors.tolist()):
+            goal = self.smoothed_weights[node]
+            if goal is None:
+                continue
+            if not self.accumulate:
+                if factor <= self.coverage.get(vert, 0.0) + smoothing.MIN_CHANGE:
+                    continue
+                self.coverage[vert] = factor
+            self._read(vert)
+            weights = self._blend(vert, node, self.current[vert] if self.accumulate else self.start[vert],
+                                  goal, factor)
+            if weights is not None:
+                self._write(vert, weights, removals)
+        self._remove(removals)
+
+
+def test_blend_all_matches_per_vertex():
+    # 14 groups, so "10" sorts before "2" when weights tie, with values from a small set (ties), zero-weight
+    # memberships and locked groups, at several group limits, with and without Accumulate.
+    names = tuple("g{:d}".format(k) for k in range(14))
+    values = (0.0, 0.0, 0.0, 0.1, 0.1, 0.2, 0.25, 0.3, 1e-5)
+
+    def run(cls, seed, lock, accumulate, max_groups):
+        rng = np.random.default_rng(seed)
+        _rig, sheet, _owner = smooth.build(weights=lambda part, co: {name: rng.choice(values, size=len(co))
+                                                                     for name in names},
+                                           armature=False, groups=names)
+        sheet.vertex_groups["g3"].add(list(range(0, len(sheet.data.vertices), 7)), 0.0, 'REPLACE')
+        for name in lock:
+            sheet.vertex_groups[name].lock_weight = True
+        smoothing.clear_cache()
+        stroke = cls(sheet, smooth.rest_co(sheet), accumulate=accumulate, max_groups=max_groups)
+        count = len(sheet.data.vertices)
+        for _ in range(4):
+            stroke.apply(rng.choice(count, size=count // 2, replace=False),
+                         rng.choice((0.0, 0.3, 0.5, 1.0), size=count // 2))
+        table = np.full((count, len(sheet.vertex_groups)), -1.0)  # -1: not in the group
+        for vert in sheet.data.vertices:
+            for elem in vert.groups:
+                table[vert.index, elem.group] = elem.weight
+        return table
+
+    memberships, worst = 0, 0.0
+    for seed in range(2):
+        for lock in ((), ("g10",), ("g2", "g11")):
+            for accumulate in (False, True):
+                for max_groups in (1, 3, 8):
+                    arrays = run(smoothing.SmoothStroke, seed, lock, accumulate, max_groups)
+                    loop = run(PerVertexStroke, seed, lock, accumulate, max_groups)
+                    memberships += int(np.count_nonzero((arrays < 0) != (loop < 0)))
+                    both = (arrays >= 0) & (loop >= 0)
+                    worst = max(worst, float(np.abs(arrays - loop)[both].max(initial=0.0)))
+    smoothing.clear_cache()
+    check(memberships == 0 and worst <= 1e-6,
+          "all groups: the array blend gives the per-vertex blend's weights ({:d} memberships differ, {:.1e})".format(
+              memberships, worst))
+
+
 def test_no_armature():
     _rig, sheet, _owner = smooth.build(armature=False, groups=smooth.BONES + ("Mask",))
     group = sheet.vertex_groups["Mask"]

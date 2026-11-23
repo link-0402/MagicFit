@@ -71,7 +71,7 @@ def format_report(rep):
         lines.append(f"'{name}': about {n:,} vertices after export, over the game's limit of "
                      f"{blender_io.EXPORT_VERTEX_LIMIT:,} per mesh")
     if counts and not over:
-        lines.append(f"About {max(n for _, n in counts):,} vertices after export")
+        lines.append(f"About {max(n for _, n in counts):,} vertices after export (per object, without shape keys)")
     return "\n".join(lines)
 
 
@@ -264,7 +264,7 @@ class MAGIC_FIT_OT_discard_original(Operator):
             if not name:
                 continue
             me = bpy.data.meshes.get(name)
-            if me is not None:
+            if me is not None and not blender_io.kept_by_others(o, name):
                 me.use_fake_user = False
                 if me.users == 0:
                     bpy.data.meshes.remove(me)

@@ -10,8 +10,10 @@
   bones' collection (`hairrig.CHAIN_COLLECTION`) soloed, so Blender draws only the chain bones, and so is an
   armature that becomes current while it's on (from a timer, never from the draw callback). What In Front and
   the collections' solo were before is kept by armature (its session uid, so a renamed one counts), at
-  runtime, and comes back when the toggle goes off. Files are saved with them as they were before, and an
-  undo or redo that brings back In Front or the solo from while the toggle was on is put right.
+  runtime, and comes back when the toggle goes off. Files are saved with them as they were before (also when
+  the save fails, the armatures are shown again), and an undo or redo that brings back the view of while the
+  toggle was on (In Front with the chain bones' collection soloed alone) is put right; In Front or a solo the
+  user set since stays.
 - While it's on, an overlay tints every shown mesh the current armature deforms that has its own skeleton
   (`overlay_meshes`) by the chain that moves it (`chain_colors`): each chain in its kind's colour, every second
   chain of a kind darker, the chain picked in the list at full strength and the others faded. Weight on j_kao,
@@ -32,10 +34,7 @@
 
 import time
 from contextlib import contextmanager
-from itertools import chain as flatten
-from operator import itemgetter
 
-import bmesh
 import bpy
 import gpu
 import numpy as np
@@ -201,6 +200,17 @@ def _show_view(armature_object):
     _set_view(armature_object, True, solos)
 
 
+def _shows_chains(armature_object):
+    """Whether ``armature_object`` shows what `_show_view` gives it: In Front, with its chain bones' collection
+    the only one soloed when it has one."""
+    if not armature_object.show_in_front:
+        return False
+    collections = armature_object.data.collections_all
+    if collections.get(hairrig.CHAIN_COLLECTION) is None:
+        return True
+    return all(collection.is_solo == (collection.name == hairrig.CHAIN_COLLECTION) for collection in collections)
+
+
 def _draw_in_front(armature_object):
     """Show ``armature_object``'s chains (`_show_view`), keeping what it showed the first time."""
     uid = armature_object.session_uid
@@ -290,22 +300,7 @@ def chain_weights(obj, rig_state):
     ((vertices, chains)): the sum of the vertex's weights on the chain's bones (``obj.vertex_groups``)."""
     chains = len(rig_state.chains)
     count = len(obj.data.vertices)
-    bm = bmesh.new()
-    try:
-        bm.from_mesh(obj.data)
-        layer = bm.verts.layers.deform.active
-        if layer is None:
-            return np.zeros((count, chains))
-        # Python reads each vertex's groups fastest as two lists, its group indices and its weights.
-        deform = list(map(itemgetter(layer), bm.verts))
-        groups = [vert.keys() for vert in deform]
-        values = [vert.values() for vert in deform]
-    finally:
-        bm.free()
-    sizes = np.fromiter(map(len, groups), dtype=np.int64, count=count)
-    total = int(sizes.sum())
-    groups = np.fromiter(flatten.from_iterable(groups), dtype=np.int64, count=total)
-    values = np.fromiter(flatten.from_iterable(values), dtype=np.float64, count=total)
+    sizes, groups, values = hairing.deform_weights(obj)
     # Each vertex group's chain; groups of no chain go to a column past the chains, dropped at the end.
     column = np.full(max(len(obj.vertex_groups), int(groups.max(initial=-1)) + 1), chains, dtype=np.int64)
     for c, chain in enumerate(rig_state.chains):
@@ -314,7 +309,8 @@ def chain_weights(obj, rig_state):
             if group is not None:
                 column[group.index] = c
     cells = np.repeat(np.arange(count) * (chains + 1), sizes) + column[groups]
-    weights = np.bincount(cells, values, minlength=count * (chains + 1)).reshape(count, chains + 1)
+    # (Floats also with no weights at all: bincount gives integers then.)
+    weights = np.bincount(cells, values, minlength=count * (chains + 1)).astype(np.float64).reshape(count, chains + 1)
     return weights[:, :chains]
 
 
@@ -794,11 +790,19 @@ def _on_load(_dummy=None):
 @persistent
 def _on_undo_redo(_scene=None, _depsgraph=None):
     # An undo step keeps In Front and the solo state as they were then: while on, the shown armatures stay
-    # shown; while off, they keep what off gave back (else a file saved after it keeps them on).
+    # shown; while off, those it brought back to what Show Chains showed get what off gave back (else a file
+    # saved after it keeps them on), and the others keep what the user set since.
     if _showing(bpy.context.window_manager):
         _show_again()
     else:
-        _give_back(_restored)
+        back = {uid: kept for uid, kept in _restored.items()
+                if (obj := _armature(uid)) is not None and _shows_chains(obj)}
+        _give_back(back)
+        for uid in back:
+            # Without a chain bones' collection, what Show Chains showed is In Front alone, which the user may
+            # turn on too: put right this once, theirs from then on.
+            if _armature(uid).data.collections_all.get(hairrig.CHAIN_COLLECTION) is None:
+                del _restored[uid]
     # The meshes and armatures may have changed in any way.
     for tints in _tints.values():
         for tint in tints.values():
@@ -813,6 +817,8 @@ _HANDLERS = (
     (bpy.app.handlers.frame_change_post, _on_depsgraph_update),
     (bpy.app.handlers.save_pre, _on_save_pre),
     (bpy.app.handlers.save_post, _on_save_post),
+    # A save that fails (a read-only file, a missing folder) runs save_pre but not save_post.
+    (bpy.app.handlers.save_post_fail, _on_save_post),
     (bpy.app.handlers.load_post, _on_load),
     (bpy.app.handlers.undo_post, _on_undo_redo),
     (bpy.app.handlers.redo_post, _on_undo_redo),

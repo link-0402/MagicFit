@@ -760,6 +760,9 @@ class Reference:
         self._arrays = {key: d[key] for key in ("co", "normal", "tris", "w_bone", "w_value")}
         # The game files read from mods TexTools installed into the game's files (none in data saved without).
         self.textools = {str(path) for path in d["textools_files"]} if "textools_files" in d else set()
+        # {model path: why} of the faces left out because their files couldn't be read (none in data saved without).
+        self.unread = ({str(path): str(why) for path, why in zip(d["unread_faces"], d["unread_errors"])}
+                       if "unread_faces" in d else {})
 
     def faces(self, race):
         """The game's face numbers of ``race``, ascending."""

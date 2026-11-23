@@ -451,6 +451,27 @@ def steps():
     check(undone == had and sorted(bone.name for bone in armature.data.bones) == bones_before and obj.mode == 'EDIT',
           "add chain: one undo takes it away ({:d} chains, {:s}, bones {} -> {})".format(
               undone, obj.mode, len(bones_before), sorted(set(b.name for b in armature.data.bones) ^ set(bones_before))))
+    # Deleted in Edit Mode (the − button), brought back by one undo: the bones, the chain list and Edit Mode.
+    armature.magic_fit_hair_rig.active = 0
+    first = [name for name in armature.magic_fit_hair_rig.chains[0].bones.split(",") if name]
+    with env.override(sidebar):
+        result = bpy.ops.magic_fit.delete_hair_chain('EXEC_DEFAULT', True)
+    yield 0.4
+    obj = bpy.data.objects["Hair"]
+    armature = hairing.weighted_armature(obj)
+    left = len(armature.magic_fit_hair_rig.chains)
+    check(result == {'FINISHED'} and left == had - 1 and first[0] not in armature.data.bones and obj.mode == 'EDIT',
+          "delete chain in Edit Mode: one chain less, still in Edit Mode ({:d} -> {:d}, {:s})".format(had, left, obj.mode))
+    with env.override():
+        bpy.ops.ed.undo()
+    yield 0.4
+    # Looked up again: the undo freed the references read before it.
+    obj = bpy.data.objects["Hair"]
+    armature = hairing.weighted_armature(obj)
+    undone = len(armature.magic_fit_hair_rig.chains)
+    check(undone == had and sorted(bone.name for bone in armature.data.bones) == bones_before and obj.mode == 'EDIT',
+          "delete chain in Edit Mode: one undo brings it back ({:d} chains, {:s}, bones {} -> {})".format(
+              undone, obj.mode, len(bones_before), sorted(set(b.name for b in armature.data.bones) ^ set(bones_before))))
     with env.override():
         bpy.ops.object.mode_set(mode='OBJECT')
     yield 0.2

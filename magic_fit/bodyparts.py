@@ -104,7 +104,7 @@ def find_substitutes(meshes, job, names, changed, scene=None, usable=None):
         if place is not None and key is not None:
             groups.setdefault((place, key, attributes(obj)), []).append(obj)
     body = job.body
-    from_print = resizing.fingerprint(resizing._transform(resizing.rest_shape(body, job.source_values()),
+    from_print = resizing.fingerprint(resizing._transform(resizing.rest_shape(body, job.source_values(), {}),
                                                           body.matrix_world))
     now = {name: value for name, value in sizing.now_values(job.sized, sorted(names)).items() if value is not None}
     body_now = sizing.size_values(job.sized, now)
@@ -116,7 +116,7 @@ def find_substitutes(meshes, job, names, changed, scene=None, usable=None):
             surfaces[part] = None
             try:
                 values = sizing.size_values(part, now, body_now)
-                co = resizing._transform(resizing.rest_shape(part, values), part.matrix_world)
+                co = resizing._transform(resizing.rest_shape(part, values, {}), part.matrix_world)
             except resizing.ResizeError:
                 return None
             tris = resizing._tris(part.data)

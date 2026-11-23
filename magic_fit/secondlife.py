@@ -95,12 +95,14 @@ def _small(obj):
 
 def _is_root(obj, prims):
     """Whether ``obj`` is an export's root prim: small, away from every larger piece (each export's root sits
-    at the origin, so two imports' roots share a spot)."""
+    at the origin, so two imports' roots share a spot). Without larger pieces (earrings, nails), away from every
+    other piece: an export's pieces share a spot."""
     if not _small(obj):
         return False
     here = obj.matrix_world.translation
-    return all((other.matrix_world.translation - here).length > SAME_SPOT for other in prims
-               if other != obj and not _small(other))
+    others = ([other for other in prims if other != obj and not _small(other)] or
+              [other for other in prims if other != obj])
+    return all((other.matrix_world.translation - here).length > SAME_SPOT for other in others)
 
 
 def import_state(meshes):
@@ -367,24 +369,29 @@ def place(points, body_points, body_normals, seed=0):
     middle = (points.min(axis=0) + points.max(axis=0)) / 2.0
     centred = points - middle
     half = (centred.max(axis=0) - centred.min(axis=0)) / 2.0
-    low, high = body_points.min(axis=0) - half, body_points.max(axis=0) + half
-    axes = [np.arange(low[k], high[k] + 1e-9, GRID_STEP) for k in range(3)]
-    grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
-    # Only centres from which the piece can touch the body.
-    reach, _nearest = tree.query(grid, workers=-1)
-    grid = grid[reach <= np.linalg.norm(half) + GRID_STEP]
+    if np.max(2.0 * half - (body_points.max(axis=0) - body_points.min(axis=0))) > 2.0 * MAX_OUTSIDE:
+        # Wherever it goes it reaches farther than MAX_OUTSIDE past the body (a floor or backdrop), and the grid
+        # grows with its size (a 10 m floor: about 50 million points): try the body's middle only.
+        starts = [(body_points.min(axis=0) + body_points.max(axis=0)) / 2.0]
+    else:
+        low, high = body_points.min(axis=0) - half, body_points.max(axis=0) + half
+        axes = [np.arange(low[k], high[k] + 1e-9, GRID_STEP) for k in range(3)]
+        grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+        # Only centres from which the piece can touch the body.
+        reach, _nearest = tree.query(grid, workers=-1)
+        grid = grid[reach <= np.linalg.norm(half) + GRID_STEP]
 
-    coarse = centred[rng.choice(len(centred), min(COARSE_SAMPLES, len(centred)), replace=False)]
-    # Gaps past CAP cost the same, so the coarse search needn't look farther.
-    gaps, _normals = _gaps(tree, (grid[:, None, :] + coarse[None]).reshape(-1, 3), body_points, body_normals,
-                           reach=SKIN_GAP + CAP)
-    order = np.argsort(_costs(gaps.reshape(len(grid), len(coarse))))
-    starts = []
-    for index in order:
-        if all(np.linalg.norm(grid[index] - other) > 1.5 * GRID_STEP for other in starts):
-            starts.append(grid[index])
-            if len(starts) == CANDIDATES:
-                break
+        coarse = centred[rng.choice(len(centred), min(COARSE_SAMPLES, len(centred)), replace=False)]
+        # Gaps past CAP cost the same, so the coarse search needn't look farther.
+        gaps, _normals = _gaps(tree, (grid[:, None, :] + coarse[None]).reshape(-1, 3), body_points, body_normals,
+                               reach=SKIN_GAP + CAP)
+        order = np.argsort(_costs(gaps.reshape(len(grid), len(coarse))))
+        starts = []
+        for index in order:
+            if all(np.linalg.norm(grid[index] - other) > 1.5 * GRID_STEP for other in starts):
+                starts.append(grid[index])
+                if len(starts) == CANDIDATES:
+                    break
 
     fine = centred[rng.choice(len(centred), min(FINE_SAMPLES, len(centred)), replace=False)]
     results = []
@@ -564,12 +571,20 @@ def line_up(context, meshes, body, stretch, fit):
     it, then that body lined up with ``body`` and the pieces along with it (`lineup.plan`). Root prims stay as
     they are. Returns a SecondLifeResult; raises SecondLifeError or lineup.LineUpError, leaving the pieces as
     they were."""
+    from .robust_transfer import dependencies
+    problem = dependencies.problem()  # placing pieces needs SciPy, evening sides robust-laplacian too
+    if problem is not None:
+        raise SecondLifeError(problem)
     pieces, roots = split_import(meshes)
     saved = []
     for obj in pieces:
         co = np.empty(len(obj.data.vertices) * 3)
         obj.data.vertices.foreach_get("co", co)
-        saved.append((obj, obj.matrix_world.copy(), co))
+        saved.append((obj, obj.matrix_world.copy(), co, obj.data))
+        if obj.data.users > 1:
+            # Its own mesh, so baking doesn't move the others using it (before loading the body, which removes
+            # what was added since).
+            obj.data = obj.data.copy()
     try:
         with loaded_body(body_setting()) as loaded:
             for obj in pieces:
@@ -599,7 +614,11 @@ def line_up(context, meshes, body, stretch, fit):
                                  fit=fit)
             lineup.write_meshes(result)
     except Exception:
-        for obj, matrix, co in saved:
+        for obj, matrix, co, mesh in saved:
+            if obj.data != mesh:
+                copy = obj.data
+                obj.data = mesh
+                bpy.data.meshes.remove(copy)
             obj.vertex_groups.clear()
             obj.data.vertices.foreach_set("co", co)
             obj.data.update()

@@ -154,6 +154,7 @@ class RebuildJob:
         unchanged = []
         new_objs = []
         smooth_objs = []
+        kept = {}                         # original meshes kept so far: linked duplicates share one
         self.modified = True
         for obj, r, d in zip(self.objects, results, g["datas"]):
             if r is None:
@@ -163,7 +164,7 @@ class RebuildJob:
             if smooth:
                 r.normals = None      # replaced right below
                 smooth_objs.append(obj)
-            blender_io.apply_result(obj, r, keep_original=s.keep_original)
+            blender_io.apply_result(obj, r, keep_original=s.keep_original, kept=kept)
             written.append((obj.name, len(r.positions), len(r.faces)))
             new_objs.append(obj)
         self.report["written"] = written

@@ -69,6 +69,8 @@ jobs:
           python tools/check_install.py "$env:RUNNER_TEMP\site\MagicFit.zip" $blender --skip-face
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  # Pages serves the committed release, the same zip as the README's raw link: a build of main between
+  # releases would carry the release's version number with other code in it.
   build:
     runs-on: ubuntu-latest
     steps:
@@ -83,24 +85,10 @@ jobs:
       - name: Set up GitHub Pages
         uses: actions/configure-pages@v5
 
-      - name: Install Blender ${{ env.BLENDER_VERSION }}
-        run: |
-          curl --fail --location --retry 3 --silent --show-error \
-            "https://download.blender.org/release/${BLENDER_RELEASE}/blender-${BLENDER_VERSION}-linux-x64.tar.xz" \
-            --output /tmp/blender.tar.xz
-          tar -xJf /tmp/blender.tar.xz --directory /tmp
-          echo "/tmp/blender-${BLENDER_VERSION}-linux-x64" >> "$GITHUB_PATH"
-
-      - name: Build package and repository index
-        shell: pwsh
-        run: |
-          ./tools/generate-blender-repository.ps1 -RepositoryPath ./site
-          ./tools/verify-blender-repository.ps1 -RepositoryPath ./site
-
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: ./site
+          path: ./blender_repo
 
   deploy:
     needs: [build, test]
