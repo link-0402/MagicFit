@@ -4022,6 +4022,8 @@ class MAGIC_FIT_OT_resize(bpy.types.Operator):
             bpy.ops.object.mode_set(mode='OBJECT')
             bpy.ops.ed.undo_push(message="Leave Edit Mode")
         left = ". Left Edit Mode, so that Ctrl+Z takes it back" if edit else ""
+        # (A run that fails has left it too: the step is there.)
+        back = ". Left Edit Mode: Ctrl+Z goes back into it" if edit else ""
         window_manager = context.window_manager
         window_manager.progress_begin(0, 100)
         from_note = None
@@ -4038,12 +4040,12 @@ class MAGIC_FIT_OT_resize(bpy.types.Operator):
                 except Exception:  # noqa: BLE001 - only a hint: the keys are made already
                     pass
         except resizing.ResizeError as error:
-            self.report({'ERROR'}, str(error))
+            self.report({'ERROR'}, str(error) + back)
             return {'CANCELLED'}
         finally:
             window_manager.progress_end()
         if all(not run.made and not run.kept for run in runs):
-            self.report({'ERROR'}, "The From and To shapes are the same")
+            self.report({'ERROR'}, "The From and To shapes are the same" + back)
             return {'CANCELLED'}
         if from_note is not None:
             self.report({'WARNING'}, from_note)
