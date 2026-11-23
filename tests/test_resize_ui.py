@@ -156,6 +156,36 @@ def steps():
     check(bridge_keys() == [("Basis", 1.0), ("Small", 0.0), ("Rue", 1.0)]
           and bpy.data.objects["Bridge"].active_shape_key.name == "Rue" and bpy.context.mode == 'OBJECT',
           "edit mode: redo brings the key back ({}, {})".format(bridge_keys(), bpy.context.mode))
+
+    # Remove Keys from Edit Mode leaves it too: one undo brings the keys back as they were, shown and Resize's.
+    def bridge_state():
+        bridge = bpy.data.objects["Bridge"]
+        if bridge.mode == 'EDIT':
+            bridge.update_from_editmode()
+        return bridge_keys(), sorted(resizing.resized_keys(bridge))
+
+    with env.override():
+        bpy.ops.object.mode_set('EXEC_DEFAULT', True, mode='EDIT')
+    yield 0.3
+    had = bridge_state()
+    with env.override(sidebar):
+        result = bpy.ops.magic_fit.remove_resized_keys('EXEC_DEFAULT', True)
+    yield 0.5
+    check(result == {'FINISHED'} and bridge_state() == ([("Basis", 1.0)], []) and bpy.context.mode == 'OBJECT',
+          "remove keys: gone, and left Edit Mode ({}, {})".format(bridge_state(), bpy.context.mode))
+    with env.override():
+        bpy.ops.ed.undo()
+    yield 0.5
+    check(bridge_state() == had and had[1] == ["Rue", "Small"] and bpy.context.mode == 'OBJECT',
+          "remove keys: one undo brings them back as they were ({} vs {}, {})".format(
+              bridge_state(), had, bpy.context.mode))
+    with env.override():
+        bpy.ops.ed.undo()
+    yield 0.5
+    check(bridge_state() == had and bpy.context.mode == 'EDIT_MESH',
+          "remove keys: another goes back into Edit Mode ({}, {})".format(bridge_state(), bpy.context.mode))
+    with env.override():
+        bpy.ops.object.mode_set(mode='OBJECT')
     yield 0.2
 
     # --- Another body without a UV map (another game's), matched by shape.

@@ -585,6 +585,19 @@ def check_fit_ready(context):
     return None
 
 
+def leave_edit_mode(context):
+    """Leave Edit Mode for good, as an undo step of its own; returns whether it was on. For an operator that changes
+    what an undo step made in Edit Mode doesn't hold (which shape keys there are and their values, other objects,
+    settings): back in Edit Mode at its end, Ctrl+Z would leave those changed. As it is, one undo takes back just
+    what the operator did, and a second goes back into Edit Mode. (Coming back into Edit Mode inside the operator
+    was tried: the undo then left Edit Mode and kept the changes.)"""
+    if context.mode != 'EDIT_MESH':
+        return False
+    bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.ops.ed.undo_push(message="Leave Edit Mode")
+    return True
+
+
 def resize_targets(context):
     """The meshes Resize works on: those in Edit Mode, else the selected ones; each mesh data once, and
     never the From or To body."""
@@ -3951,13 +3964,9 @@ class MAGIC_FIT_OT_resize_detect_from(bpy.types.Operator):
             return {'FINISHED'}
         was = _mm(reading.fits[reading.shows]) if reading.shows is not None else None
         # The size keys Resize shows on the clothing fit the body as it was: off first, or the next Resize would
-        # take them for the clothing's own shape. Edit Mode is left for good: an undo step made in it holds the
-        # edited meshes alone, and Ctrl+Z would leave the body and the keys switched. Leaving it is a step of its
-        # own, as if done by hand first: one undo then takes back just the switch, and what else changed while in
-        # Edit Mode (settings) stays.
-        if edit:
-            bpy.ops.object.mode_set(mode='OBJECT')
-            bpy.ops.ed.undo_push(message="Leave Edit Mode")
+        # take them for the clothing's own shape. Edit Mode is left for good (see leave_edit_mode): Ctrl+Z would
+        # leave the body and the keys switched.
+        leave_edit_mode(context)
         failed = api.set_from_size(body, size, reading.settings, meshes=resize_targets(context),
                                    job=api.Job(settings))
         if failed:
@@ -4013,15 +4022,10 @@ class MAGIC_FIT_OT_resize(bpy.types.Operator):
                 return {'CANCELLED'}
         started = time.perf_counter()
         # Shape keys can only be added outside Edit Mode, and a body in Edit Mode too (edited along with
-        # the meshes) only shows its latest shape and UV map outside it. Edit Mode is left for good: an undo
-        # step made in it holds the edited meshes alone, so Ctrl+Z would leave the new keys on a mesh that had
-        # keys already, shown. Leaving it is a step of its own, as if done by hand first: one undo then takes
-        # back just the resize. (Coming back into Edit Mode here, the undo left it and kept the keys.)
-        edit = context.mode == 'EDIT_MESH'
-        if edit:
-            bpy.ops.object.mode_set(mode='OBJECT')
-            bpy.ops.ed.undo_push(message="Leave Edit Mode")
-        left = ". Left Edit Mode, so that Ctrl+Z takes it back" if edit else ""
+        # the meshes) only shows its latest shape and UV map outside it. Edit Mode is left for good (see
+        # leave_edit_mode): Ctrl+Z would leave the new keys on a mesh that had keys already, shown.
+        edit = leave_edit_mode(context)
+        left =". Left Edit Mode, so that Ctrl+Z takes it back" if edit else ""
         # (A run that fails has left it too: the step is there.)
         back = ". Left Edit Mode: Ctrl+Z goes back into it" if edit else ""
         window_manager = context.window_manager
@@ -4198,25 +4202,25 @@ class MAGIC_FIT_OT_remove_resized_keys(bpy.types.Operator):
 
     def execute(self, context):
         targets = resize_targets(context)
-        edit = context.mode == 'EDIT_MESH'
-        if edit:
-            bpy.ops.object.mode_set(mode='OBJECT')
-        try:
-            removed = edited = meshes = 0
+        # (Looked up before Edit Mode is left: with nothing to remove, it stays. Written back first: after an undo
+        # in Edit Mode a mesh lists the keys of before it until then.)
+        if context.mode == 'EDIT_MESH':
             for obj in targets:
-                count, changed = resizing.remove_resized_keys(obj)
-                if count:
-                    removed += count
-                    edited += changed
-                    meshes += 1
-        finally:
-            if edit:
-                bpy.ops.object.mode_set(mode='EDIT')
-        if not removed:
+                obj.update_from_editmode()
+        if not any(resizing.resized_keys(obj) for obj in targets):
             self.report({'INFO'}, "The selected meshes have no keys Auto Resize made")
             return {'FINISHED'}
-        self.report({'INFO'}, "Removed {:d} key(s) from {:d} mesh(es){:s}".format(
-            removed, meshes, ", {:d} of them changed by hand".format(edited) if edited else ""))
+        edit = leave_edit_mode(context)
+        removed = edited = meshes = 0
+        for obj in targets:
+            count, changed = resizing.remove_resized_keys(obj)
+            if count:
+                removed += count
+                edited += changed
+                meshes += 1
+        self.report({'INFO'}, "Removed {:d} key(s) from {:d} mesh(es){:s}{:s}".format(
+            removed, meshes, ", {:d} of them changed by hand".format(edited) if edited else "",
+            ". Left Edit Mode, so that Ctrl+Z brings them back" if edit else ""))
         return {'FINISHED'}
 
 
@@ -4662,13 +4666,11 @@ class _SquishKeyChange(_SquishKeys):
         if not objects:
             self.report({'WARNING'}, "No Squish key on the body or the clothing")
             return {'CANCELLED'}
-        editing = context.mode == 'EDIT_MESH'
-        if editing:
-            try:
-                bpy.ops.object.mode_set(mode='OBJECT')
-            except RuntimeError as error:
-                self.report({'WARNING'}, "Couldn't leave Edit Mode: {}".format(error))
-                return {'CANCELLED'}
+        try:
+            editing = leave_edit_mode(context)
+        except RuntimeError as error:
+            self.report({'WARNING'}, "Couldn't leave Edit Mode: {}".format(error))
+            return {'CANCELLED'}
         for obj in objects:
             keys = obj.data.shape_keys
             squish = keys.key_blocks[SQUISH_KEY]
@@ -4700,10 +4702,8 @@ class _SquishKeyChange(_SquishKeys):
                 obj.data.vertices.foreach_set("co", basis)
                 obj.data.update()
         if editing:
-            try:
-                bpy.ops.object.mode_set(mode='EDIT')
-            except RuntimeError as error:
-                self.report({'WARNING'}, "Done, but couldn't edit them again: {}".format(error))
+            self.report({'INFO'}, "{:s} the squish. Left Edit Mode, so that Ctrl+Z brings it back".format(
+                "Applied" if apply else "Removed"))
         return {'FINISHED'}
 
 

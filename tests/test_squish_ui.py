@@ -11,6 +11,7 @@ import os
 import sys
 import traceback
 
+import bmesh
 import bpy
 import numpy as np
 from bpy_extras import view3d_utils
@@ -282,7 +283,7 @@ def test_apply_value(env):
         key_names(top), key_names(body)))
     expected = (basis + out) / 2.0
     check(np.abs(local_co(top) - expected).max() < 1e-6, "the mesh is what was shown, half way out")
-    check(top.mode == 'EDIT', "back in Edit Mode")
+    check(top.mode == 'OBJECT', "left Edit Mode, so that undo can bring the keys back")
 
 
 def test_apply_later_key(env):
@@ -331,6 +332,62 @@ def test_remove(env):
     check(key_names(top) == [] and key_names(body) == [], "no shape keys left ({}, {})".format(
         key_names(top), key_names(body)))
     check(np.array_equal(local_co(top), basis), "the mesh is back at Basis")
+
+
+def test_apply_remove_undo(env):
+    # Apply and Remove Squish from Edit Mode leave it, so that one undo brings the keys back as they were. (An undo
+    # step made in Edit Mode holds the edited meshes alone: back in Edit Mode, the keys stayed gone and the mesh
+    # ended up squished either way.)
+    def shown():
+        result = {}
+        for name in ("Body", "Top"):
+            obj = bpy.data.objects[name]
+            keys = obj.data.shape_keys
+            result[name] = ([] if keys is None else [(key.name, round(key.value, 3)) for key in keys.key_blocks],
+                            [np.round(local_co(obj, key), 6).tolist() for key in key_names(obj)])
+        return result
+
+    for label, operator in (("apply", bpy.ops.magic_fit.squish_apply), ("remove", bpy.ops.magic_fit.squish_remove)):
+        clear_scene()
+        body, top = torso_and_top()
+        select_only(top)
+        bpy.context.scene.squish_brush.body = body
+        with env.override():
+            bpy.ops.ed.undo_push(message="Before Set Up")
+            bpy.ops.magic_fit.squish_setup('EXEC_DEFAULT', True)
+        yield 0.3
+        # A squish made in Edit Mode: the top's first vertex 3 mm up, in its Squish key.
+        with env.override():
+            bpy.ops.mesh.select_all('EXEC_DEFAULT', True, action='DESELECT')
+            mesh = bmesh.from_edit_mesh(bpy.data.objects["Top"].data)
+            mesh.verts.ensure_lookup_table()
+            mesh.verts[0].select = True
+            bmesh.update_edit_mesh(bpy.data.objects["Top"].data)
+            bpy.ops.transform.translate('EXEC_DEFAULT', True, value=(0.0, 0.0, 0.003))
+        yield 0.3
+        had = shown()
+        check([name for name, _value in had["Top"][0]] == ["Basis", "Squish"]
+              and abs(had["Top"][1][1][0][2] - had["Top"][1][0][0][2] - 0.003) < 1e-5,
+              "{}: a squish made in Edit Mode first".format(label))
+        with env.override():
+            result = operator('EXEC_DEFAULT', True)
+        yield 0.4
+        check(result == {'FINISHED'} and bpy.context.mode == 'OBJECT' and shown()["Top"][0] == [],
+              "{}: the keys are gone, and it left Edit Mode ({}, {})".format(
+                  label, bpy.context.mode, shown()["Top"][0]))
+        with env.override():
+            bpy.ops.ed.undo()
+        yield 0.4
+        check(shown() == had and bpy.context.mode == 'OBJECT',
+              "{}: one undo brings the keys back as they were ({}, {})".format(
+                  label, bpy.context.mode, {name: keys for name, (keys, _co) in shown().items()}))
+        with env.override():
+            bpy.ops.ed.undo()
+        yield 0.4
+        check(shown() == had and bpy.context.mode == 'EDIT_MESH',
+              "{}: another goes back into Edit Mode ({})".format(label, bpy.context.mode))
+        with env.override():
+            bpy.ops.object.mode_set(mode='OBJECT')
 
 
 def test_not_ready(env):
@@ -650,7 +707,8 @@ def steps():
     env.event('ESC', 'RELEASE', middle)
     yield 0.3
     for test in (test_setup, test_setup_shows_key, test_no_faces, test_restrictions, test_presets, test_hidden_body,
-                 test_frozen_basis, test_apply_value, test_apply_later_key, test_apply_hidden, test_remove, test_not_ready, test_stroke,
+                 test_frozen_basis, test_apply_value, test_apply_later_key, test_apply_hidden, test_remove,
+                 test_apply_remove_undo, test_not_ready, test_stroke,
                  test_posed_stroke, test_mirror_stroke, test_selected_only_stroke, test_transforms_stroke):
         print("--", test.__name__)
         try:
