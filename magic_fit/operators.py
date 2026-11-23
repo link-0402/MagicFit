@@ -4013,10 +4013,15 @@ class MAGIC_FIT_OT_resize(bpy.types.Operator):
                 return {'CANCELLED'}
         started = time.perf_counter()
         # Shape keys can only be added outside Edit Mode, and a body in Edit Mode too (edited along with
-        # the meshes) only shows its latest shape and UV map outside it.
+        # the meshes) only shows its latest shape and UV map outside it. Edit Mode is left for good: an undo
+        # step made in it holds the edited meshes alone, so Ctrl+Z would leave the new keys on a mesh that had
+        # keys already, shown. Leaving it is a step of its own, as if done by hand first: one undo then takes
+        # back just the resize. (Coming back into Edit Mode here, the undo left it and kept the keys.)
         edit = context.mode == 'EDIT_MESH'
         if edit:
             bpy.ops.object.mode_set(mode='OBJECT')
+            bpy.ops.ed.undo_push(message="Leave Edit Mode")
+        left = ". Left Edit Mode, so that Ctrl+Z takes it back" if edit else ""
         window_manager = context.window_manager
         window_manager.progress_begin(0, 100)
         from_note = None
@@ -4037,8 +4042,6 @@ class MAGIC_FIT_OT_resize(bpy.types.Operator):
             return {'CANCELLED'}
         finally:
             window_manager.progress_end()
-            if edit:
-                bpy.ops.object.mode_set(mode='EDIT')
         if all(not run.made and not run.kept for run in runs):
             self.report({'ERROR'}, "The From and To shapes are the same")
             return {'CANCELLED'}
@@ -4059,11 +4062,11 @@ class MAGIC_FIT_OT_resize(bpy.types.Operator):
             rigid += ", {:d} skin mesh(es) following the body".format(len(runs[0].skin))
         if len(runs) > 1:
             if not made:
-                self.report({'INFO'}, "All {:d} sizes were made from these shapes already: kept ({:s})".format(
-                    len(runs), ", ".join(names)))
+                self.report({'INFO'}, "All {:d} sizes were made from these shapes already: kept ({:s}){:s}".format(
+                    len(runs), ", ".join(names), left))
             else:
-                self.report({'INFO'}, "Made {:d} of {:d} sizes on {:d} mesh(es){:s}{:s} in {:.1f} s: {:s}".format(
-                    len(made), len(runs), len(targets), rigid, kept_note, elapsed, ", ".join(names)))
+                self.report({'INFO'}, "Made {:d} of {:d} sizes on {:d} mesh(es){:s}{:s} in {:.1f} s: {:s}{:s}".format(
+                    len(made), len(runs), len(targets), rigid, kept_note, elapsed, ", ".join(names), left))
             return {'FINISHED'}
 
         run = runs[0]
@@ -4080,8 +4083,8 @@ class MAGIC_FIT_OT_resize(bpy.types.Operator):
         hint = "; to fit against it, " + " and ".join(needed) if needed else ""
         key_name = next(iter(run.keys.values()), names[0])
         if not run.made:
-            self.report({'INFO'}, "Shape key '{:s}' was made from these shapes already: shown{:s}".format(
-                key_name, hint))
+            self.report({'INFO'}, "Shape key '{:s}' was made from these shapes already: shown{:s}{:s}".format(
+                key_name, hint, left))
             return {'FINISHED'}
         match = run.match
         how = ""
@@ -4090,8 +4093,8 @@ class MAGIC_FIT_OT_resize(bpy.types.Operator):
         elif match is not None:
             how = ", bodies matched by shape: {:.0f}% matched, {:.1f}% folded".format(
                 100.0 * match.matched_share, 100.0 * match.folded)
-        self.report({'INFO'}, "Added shape key '{:s}' to {:d} mesh(es){:s}{:s} in {:.1f} s ({:d} steps{:s}){:s}".format(
-            key_name, run.made, rigid, kept_note, elapsed, run.steps, how, hint))
+        self.report({'INFO'}, "Added shape key '{:s}' to {:d} mesh(es){:s}{:s} in {:.1f} s ({:d} steps{:s}){:s}{:s}"
+                    .format(key_name, run.made, rigid, kept_note, elapsed, run.steps, how, hint, left))
         if match is not None and match.spread > resizing.SHAPE_DIFFERENT:
             self.report({'WARNING'}, "'{:s}' and '{:s}' differ by {:.0f} cm in places: check there (often the chest) "
                                      "for creases, and move details tied to the skin, like piercings, by hand".format(

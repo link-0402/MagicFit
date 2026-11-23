@@ -1318,8 +1318,8 @@ def test_operator_edit_mode_and_drivers():
     bpy.ops.object.mode_set(mode='EDIT')
     check(operators.resize_targets(bpy.context) == [garments["Suit"]], "edit mode: resizes the meshes in Edit Mode")
     check(bpy.ops.magic_fit.resize() == {'FINISHED'}, "edit mode: finishes")
-    check(bpy.context.object.mode == 'EDIT', "edit mode: back in Edit Mode")
-    bpy.ops.object.mode_set(mode='OBJECT')
+    # (Resized and back in Edit Mode, undo left the key on a mesh that had keys: see test_resize_ui.)
+    check(bpy.context.object.mode == 'OBJECT', "edit mode: left Edit Mode, so that undo can take the key off")
     check(suit.data.shape_keys.key_blocks.get("Small") is not None, "edit mode: the key was added")
     _block, stuck = resizing.add_resized_key(suit, "Again", resize.positions(suit, "Basis"))
     check(stuck == ["Held"] and suit.data.shape_keys.key_blocks["Held"].value == 1.0,

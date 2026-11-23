@@ -112,12 +112,12 @@ def steps():
     yield 0.4
     check(keys_of(bpy.data.objects["Suit"]) == ["Basis", "Small"], "redo: the key is back")
 
-    # --- Edit Mode: resize the mesh being edited, and stay in Edit Mode.
+    # --- Edit Mode: resize the mesh being edited. It leaves Edit Mode, so that undo can take the key off again.
     for obj in bpy.context.view_layer.objects:
         obj.select_set(obj.name == "Bridge")
     bpy.context.view_layer.objects.active = bpy.data.objects["Bridge"]
     with env.override():
-        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.object.mode_set('EXEC_DEFAULT', True, mode='EDIT')
     yield 0.3
     # Undo reloads the scene: look its settings up again.
     bpy.context.scene.body_fit_brush.resize_key_name = "Rue"
@@ -125,13 +125,37 @@ def steps():
         result = bpy.ops.magic_fit.resize('EXEC_DEFAULT', True)
     yield 0.5
     bridge = bpy.data.objects["Bridge"]
-    check(result == {'FINISHED'} and bpy.context.object.mode == 'EDIT', "edit mode: resized, still in Edit Mode")
+    check(result == {'FINISHED'} and bpy.context.mode == 'OBJECT', "edit mode: resized, and left Edit Mode ({})".format(
+        bpy.context.mode))
     blocks = bridge.data.shape_keys.key_blocks
     check(keys_of(bridge) == ["Basis", "Small", "Rue"] and bridge.active_shape_key.name == "Rue"
           and blocks["Small"].value == 0.0, "edit mode: the new key is active, so Body Fit works on it")
     env.screenshot("resize_03_edit_mode.png")
+
+    def bridge_keys():
+        blocks = bpy.data.objects["Bridge"].data.shape_keys.key_blocks
+        return [(block.name, round(block.value, 4)) for block in blocks]
+
+    # Undo takes the key off again and shows the one before. (An undo step made in Edit Mode holds the edited
+    # meshes alone, not which keys there are nor their values: resized and back in Edit Mode, the key stayed.)
     with env.override():
-        bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.ed.undo()
+    yield 0.5
+    check(bridge_keys() == [("Basis", 1.0), ("Small", 1.0)] and bpy.context.mode == 'OBJECT',
+          "edit mode: one undo takes the new key off and shows the one before ({}, {})".format(
+              bridge_keys(), bpy.context.mode))
+    with env.override():
+        bpy.ops.ed.undo()
+    yield 0.5
+    check(bridge_keys() == [("Basis", 1.0), ("Small", 1.0)] and bpy.context.mode == 'EDIT_MESH',
+          "edit mode: another goes back into Edit Mode ({}, {})".format(bridge_keys(), bpy.context.mode))
+    for _ in range(2):
+        with env.override():
+            bpy.ops.ed.redo()
+        yield 0.5
+    check(bridge_keys() == [("Basis", 1.0), ("Small", 0.0), ("Rue", 1.0)]
+          and bpy.data.objects["Bridge"].active_shape_key.name == "Rue" and bpy.context.mode == 'OBJECT',
+          "edit mode: redo brings the key back ({}, {})".format(bridge_keys(), bpy.context.mode))
     yield 0.2
 
     # --- Another body without a UV map (another game's), matched by shape.
