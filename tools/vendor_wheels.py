@@ -15,6 +15,7 @@ Run from the repository root, with any Python 3.11 or newer (Blender's own works
     python tools/vendor_wheels.py [folder with the downloaded wheels]
 """
 
+import hashlib
 import os
 import re
 import shutil
@@ -26,6 +27,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PACKAGE = os.path.join(ROOT, "magic_fit")
 DEPS = os.path.join(ROOT, "deps")
 DEFAULT_SOURCE = os.path.join(os.path.dirname(ROOT), "robust-weight-transfer", "wheels")
+
+# sha256 of each downloaded wheel (as robust-weight-transfer's scripts/install-dependencies.ps1 fetches it, before
+# stripping): a wheel by the same name but other contents is refused. A new version in the manifest needs its line.
+WHEEL_SHA256 = {
+    "robust_laplacian-1.0.0-cp313-cp313-win_amd64.whl":
+        "1720bab4b83943956f8bd6cc7722a699529d3c498e8ae3d820b0f0592c445812",
+    "scipy-1.18.1-cp313-cp313-win_amd64.whl": "559ed65f60c1af5a03f3912605a1b5114f522c7c32fb23c3376ae8f03219fe28",
+}
 
 # The same files scripts/bundle-addon.ps1 of robust-weight-transfer leaves out of wheels.
 _UNUSED_SUFFIXES = re.compile(r"\.(py[co]|whl|lib|a|exp|pdb|h|hpp|c|cpp|pxd|pxi|pyx|pyi)$", re.IGNORECASE)
@@ -76,6 +85,32 @@ def strip_wheel(source, destination):
     return kept, removed
 
 
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def check_sources(source_dir, wheels):
+    """Exit with what's wrong unless every wheel of ``wheels`` (manifest paths) is in ``source_dir`` with its pinned
+    sha256. Reads only."""
+    sources = [os.path.join(source_dir, r.rsplit("/", 1)[-1]) for r in wheels]
+    missing = [source for source in sources if not os.path.isfile(source)]
+    if missing:
+        sys.exit("Missing wheel {:s}\nDownload it with robust-weight-transfer's scripts/install-dependencies.ps1 "
+                 "(the versions in its requirements.txt must match the manifest)".format(", ".join(missing)))
+    unpinned = [source for source in sources if os.path.basename(source) not in WHEEL_SHA256]
+    if unpinned:
+        sys.exit("No sha256 pinned for {:s}: add it to WHEEL_SHA256 in tools/vendor_wheels.py".format(
+            ", ".join(unpinned)))
+    changed = [source for source in sources if _sha256(source) != WHEEL_SHA256[os.path.basename(source)]]
+    if changed:
+        sys.exit("Wheel {:s} isn't the one pinned in WHEEL_SHA256 (sha256 differs): download it again".format(
+            ", ".join(changed)))
+
+
 def main():
     source_dir = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_SOURCE
     with open(os.path.join(PACKAGE, "blender_manifest.toml"), "rb") as f:
@@ -83,12 +118,8 @@ def main():
     if not wheels:
         sys.exit("blender_manifest.toml lists no wheels")
 
-    # Every wheel first: a wrong folder must leave deps/ as it was, or the tests can't import SciPy.
-    missing = [source for source in (os.path.join(source_dir, r.rsplit("/", 1)[-1]) for r in wheels)
-               if not os.path.isfile(source)]
-    if missing:
-        sys.exit("Missing wheel {:s}\nDownload it with robust-weight-transfer's scripts/install-dependencies.ps1 "
-                 "(the versions in its requirements.txt must match the manifest)".format(", ".join(missing)))
+    # Every wheel first: a wrong folder or a wrong wheel must leave deps/ as it was, or the tests can't import SciPy.
+    check_sources(source_dir, wheels)
 
     shutil.rmtree(DEPS, ignore_errors=True)
     os.makedirs(DEPS)

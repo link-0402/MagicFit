@@ -60,7 +60,9 @@ Each area is then cut into lanes side by side, a chain down each (`plan_area`, a
   toward their neighbors.
 - The check: a joint or tip farther than CHECK_REACH from its lane's hair moves onto the hair it follows: on its
   row (ROW_REACH) within FOLLOW + ROW_REACH across of it, else at any level within FOLLOW (lifted); the whole lane's
-  hair only when neither holds any.
+  hair only when neither holds any. One within CHECK_MARGIN beyond CHECK_REACH moves only next to a moving one
+  (through a run of such points), decided for the chain before any moves; of equally near vertices, the one nearest
+  the middle (|X|).
 - Bone length (`_spaced`): after the check no bone is shorter than MIN_BONE. A joint closer than that to the joint
   above it, or to the tip, goes (two joints the check put on one vertex, two rows of hair measured from the scalp
   on one spot); a chain left with one joint gets its second halfway from the root to the tip, and one whose root
@@ -154,7 +156,11 @@ MIN_AREA = 0.0015
 # The check: a joint or tip farther than CHECK_REACH (metres) from its lane's hair moves onto the nearest of its
 # lane's vertices within ROW_REACH of its level and FOLLOW + ROW_REACH across of it, or when that row holds none, the
 # nearest within FOLLOW across at any level (lifted); onto the whole lane's hair the same way when neither has any.
+# One no farther than CHECK_REACH + CHECK_MARGIN moves only next to a moving one (through a run of such points): a
+# chain whose middle lies about CHECK_REACH from its hair (a gap between mirrored strands) doesn't zig-zag with how
+# its rows meet the vertex rows.
 CHECK_REACH = 0.03
+CHECK_MARGIN = 0.002
 ROW_REACH = 0.02
 # No bone is shorter than this (metres, a level step): a joint closer than it to the joint above, or to the tip,
 # goes (`_spaced`). The check can put two joints on one vertex, and on hair measured from the scalp two rows can lie
@@ -430,14 +436,26 @@ def _reached(seed, s, low, high, links):
     return inside & np.isin(piece, piece[seed & inside])
 
 
+def _checked(gaps):
+    """Which of a chain's joints and tip (joints then tip, each ``gaps`` from its lane's hair) the check moves: those
+    farther than CHECK_REACH + CHECK_MARGIN, and those farther than CHECK_REACH in a run of such points next to one
+    of them."""
+    move = gaps > CHECK_REACH + CHECK_MARGIN
+    over = gaps > CHECK_REACH
+    for i in range(1, len(gaps)):
+        move[i] |= over[i] and move[i - 1]
+    for i in range(len(gaps) - 2, -1, -1):
+        move[i] |= over[i] and move[i + 1]
+    return move
+
+
 def _onto(point, level, place, xyz, levels, across):
-    """The check (CHECK_REACH, ROW_REACH) of a joint or tip ``point`` at ``level`` and ``place`` across against its
-    lane's hair ``xyz`` with ``levels`` and places ``across``: (where it goes, 0 when it stays, 1 when it moved on
-    its row, 2 when it was lifted off it). It keeps to the hair it follows: on its row within FOLLOW + ROW_REACH
-    across of it, else at any level within FOLLOW, else the whole lane's hair as the same two steps."""
+    """Where the check (ROW_REACH) moves a joint or tip ``point`` at ``level`` and ``place`` across onto its lane's
+    hair ``xyz`` with ``levels`` and places ``across``: (the vertex, 1 when on its row, 2 when lifted off it). It
+    keeps to the hair it follows: on its row within FOLLOW + ROW_REACH across of it, else at any level within
+    FOLLOW, else the whole lane's hair as the same two steps; the nearest vertex there, of equally near ones the
+    nearest the middle (|X|)."""
     gap = np.linalg.norm(xyz - point, axis=1)
-    if gap.min() <= CHECK_REACH:
-        return point, 0
     off = np.abs(across - place)
     on_row = np.abs(levels - level) <= ROW_REACH
     # Keeping a joint on its row comes first, so the row step reaches farther across: the hair beside a hole the
@@ -447,9 +465,9 @@ def _onto(point, level, place, xyz, levels, across):
         row, near = on_row, np.ones(len(xyz), dtype=bool)
     if row.any():
         row = np.flatnonzero(row)
-        return xyz[row[np.argmin(gap[row])]].copy(), 1
+        return xyz[row[np.lexsort((np.abs(xyz[row, 0]), gap[row]))[0]]].copy(), 1
     near = np.flatnonzero(near)
-    return xyz[near[np.argmin(gap[near])]].copy(), 2
+    return xyz[near[np.lexsort((np.abs(xyz[near, 0]), gap[near]))[0]]].copy(), 2
 
 
 def _spaced(line, state):
@@ -638,8 +656,11 @@ def _chain(xyz, weight, u, s, rows, top, links=None):
     if float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum()) < least:
         return None
     state = np.zeros(len(line), dtype=np.int64)
+    # Decided for the whole chain before any point moves: a point just past CHECK_REACH moves only with a neighbor.
+    move = _checked(np.array([float(np.linalg.norm(xyz - point, axis=1).min()) for point in line]))
     for i, level in enumerate(levels + [tip_level]):
-        line[i], state[i] = _onto(line[i], level, across[i], xyz, s, u)
+        if move[i]:
+            line[i], state[i] = _onto(line[i], level, across[i], xyz, s, u)
     line, state = _spaced(line, state)
     if line is None:
         return None

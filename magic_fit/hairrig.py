@@ -490,20 +490,28 @@ def plan_selection(points, tris, rig, selected, *, cap=None, bones=0, weld=None)
     roots = np.concatenate(roots)
     distance, _source = _dijkstra(count, edges, lengths, roots)
     # The other parts are measured on from the measured selected hair nearest them, as if joined there, the
-    # nearest part first.
+    # nearest part first. Each pending vertex keeps its nearest measured one so far, so each measured vertex goes
+    # into a KD tree once: the one of the vertices measured since the last part joined.
+    nearest = {}
+    fresh = nodes[np.isfinite(distance[nodes])]
     while pending:
-        reached = nodes[np.isfinite(distance[nodes])]
-        tree = KDTree(len(reached))
-        for k, node in enumerate(reached.tolist()):
-            tree.insert(rest[node], k)
+        tree = KDTree(len(fresh))
+        for node in fresh.tolist():
+            tree.insert(rest[node], node)
         tree.balance()
-        apart, k, a, b = min((found[2], k, node, int(reached[found[1]]))
-                             for k, group in enumerate(pending) for node in group.tolist()
-                             for found in [tree.find(rest[node])])
+        for group in pending:
+            for node in group.tolist():
+                _co, b, apart = tree.find(rest[node])
+                if node not in nearest or apart < nearest[node][0]:
+                    nearest[node] = (apart, b)
+        apart, k, a, b = min((nearest[node][0], k, node, nearest[node][1])
+                             for k, group in enumerate(pending) for node in group.tolist())
         edges = np.vstack((edges, [[a, b]]))
         lengths = np.append(lengths, apart)
         pending.pop(k)
+        measured = np.isfinite(distance[nodes])
         distance, _source = _dijkstra(count, edges, lengths, roots)
+        fresh = nodes[np.isfinite(distance[nodes]) & ~measured]
     root = np.average(rest[roots], axis=0, weights=weight[roots])
     # The roots' span around the head's vertical axis.
     axis_y = rig.by_name[HEAD].head[1]

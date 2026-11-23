@@ -4610,6 +4610,11 @@ class MAGIC_FIT_OT_squish_setup(_SquishKeys, bpy.types.Operator):
             if problem is None and not obj.visible_get(view_layer=context.view_layer):
                 # Edit Mode leaves out what isn't shown, and strokes would then ask for Set Up again and again.
                 problem = "'{:s}' is hidden: show it first".format(obj.name)
+            if problem is None and (not (obj.is_editable and obj.data.is_editable)
+                                    or obj.override_library is not None or obj.data.override_library is not None):
+                # Checked before anything changes: Edit Mode would refuse it (a library override too, though it
+                # counts as editable) after the keys were added, and a cancelled run leaves no undo step.
+                problem = "'{:s}' is linked from a library: make it local first".format(obj.name)
             if problem is not None:
                 self.report({'WARNING'}, problem)
                 return {'CANCELLED'}

@@ -546,6 +546,90 @@ def test_invert_goal_is_basis():
     check(np.array_equal(stroke.goal, np.concatenate((body[0], cloth[0]))), "erasing aims at Basis")
 
 
+def test_setup_cancel_changes_nothing():
+    # Set Up Squish on clothing linked from a library: Edit Mode can't edit it, so it cancels, and as a cancelled
+    # run leaves no undo step, before it changes any key, the selection or the active object.
+    import shutil
+    import tempfile
+
+    import bpy
+
+    import magic_fit
+
+    co, tris = tube()
+    mesh = bpy.data.meshes.new("SquishLinkedCloth")
+    mesh.from_pydata(co.tolist(), [], tris.tolist())
+    cloth = bpy.data.objects.new("SquishLinkedCloth", mesh)
+    path = os.path.join(tempfile.mkdtemp(), "squish_linked.blend")
+    bpy.data.libraries.write(path, {cloth})
+    bpy.data.objects.remove(cloth)
+    bpy.data.meshes.remove(mesh)
+    with bpy.data.libraries.load(path, link=True) as (_source, linked):
+        linked.objects = ["SquishLinkedCloth"]
+    cloth = linked.objects[0]
+    scene = bpy.context.scene
+    co, tris = torso()
+    made = []
+    for name in ("SquishBody", "SquishOther"):
+        data = bpy.data.meshes.new(name)
+        data.from_pydata(co.tolist(), [], tris.tolist())
+        made.append(bpy.data.objects.new(name, data))
+    body, other = made
+    magic_fit.register()
+    try:
+        for obj in (cloth, body, other):
+            scene.collection.objects.link(obj)
+        for obj in bpy.context.view_layer.objects:
+            obj.select_set(obj == cloth)
+        bpy.context.view_layer.objects.active = other
+        scene.squish_brush.body = body
+
+        def state():
+            keys = {obj.name: None if obj.data.shape_keys is None else
+                    [(key.name, key.value, key.mute) for key in obj.data.shape_keys.key_blocks]
+                    for obj in (cloth, body, other)}
+            return (bpy.context.mode, sorted(obj.name for obj in bpy.context.selected_objects),
+                    bpy.context.view_layer.objects.active.name, keys,
+                    [obj.active_shape_key_index for obj in (cloth, body, other)])
+
+        before = state()
+        result = bpy.ops.magic_fit.squish_setup()
+        after = state()
+        check(result == {'CANCELLED'}, "set up: linked clothing cancels ({})".format(result))
+        check(after == before, "set up: a cancelled run leaves the scene as it was ({} -> {})".format(before, after))
+        # A library override counts as editable, but Edit Mode refuses it all the same.
+        override = cloth.override_create(remap_local_usages=True)
+        override.data = override.data.override_create(remap_local_usages=True)
+        for obj in bpy.context.view_layer.objects:
+            obj.select_set(obj == override)
+        result = bpy.ops.magic_fit.squish_setup()
+        check(result == {'CANCELLED'} and override.data.shape_keys is None and body.data.shape_keys is None
+              and bpy.context.mode == 'OBJECT' and bpy.context.selected_objects == [override],
+              "set up: a library override cancels and nothing changes ({}, editable {}/{})".format(
+                  result, override.is_editable, override.data.is_editable))
+        # Local clothing still sets up.
+        for obj in bpy.context.view_layer.objects:
+            obj.select_set(obj == other)
+        result = bpy.ops.magic_fit.squish_setup()
+        check(result == {'FINISHED'} and bpy.context.mode == 'EDIT_MESH' and
+              all(obj.data.shape_keys is not None and "Squish" in obj.data.shape_keys.key_blocks for obj in made),
+              "set up: local clothing sets up ({}, {})".format(result, bpy.context.mode))
+    finally:
+        if bpy.context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        scene.squish_brush.body = None
+        magic_fit.unregister()
+        library = cloth.library
+        overrides = [obj for obj in bpy.data.objects if obj.override_library is not None]
+        for obj in (cloth, body, other, *overrides):
+            data = obj.data
+            bpy.data.objects.remove(obj)
+            if data.users == 0 and data.library is None:
+                bpy.data.meshes.remove(data)
+        bpy.data.libraries.remove(library)
+        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+
 def main():
     tests = [value for name, value in globals().items() if name.startswith("test_")]
     for test in tests:

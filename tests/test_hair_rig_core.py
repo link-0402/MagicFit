@@ -802,6 +802,40 @@ def test_lanes_check_keeps_rows():
           "its row ({:.4f} m)".format(lane.moved, lane.lifted, abs(float(joint[2] - center[2]))))
 
 
+def test_lanes_check_mirrored_gap():
+    # One lane over two mirrored strands behind the head, 2 cm wide and 30 cm long, centered at x = +-4 cm: the
+    # chain runs down the gap between them, about CHECK_REACH from both inner columns. It stays straight; when the
+    # +X strand is the -X one mirrored vertex for vertex (its vertices weigh the same as their twins), on x = 0.
+    # Before, the check decided joint by joint: on the strands as made (their quads split the same way, so they weigh
+    # a little differently) joint 1 moved onto the -X strand while its neighbors stayed in the gap (audit hair-5, a 3
+    # cm zig-zag, measured 0.029 m sideways), and on the mirrored ones every joint and the tip moved onto the -X strand,
+    # the first of the two equally near (x -0.03).
+    model_rig = rig()
+    y, top = model_rig.by_name[hairing.HEAD].head[1] + 0.15, 1.47
+    minus, made = (join([sheet(tops, tops - (0.0, 0.0, 0.30), rows=30)])[:2]
+                   for tops in (np.array(((-0.05, y, top), (-0.03, y, top))),
+                                np.array(((0.03, y, top), (0.05, y, top)))))
+    for name, mirrored, plus in (("as made", False, made),
+                                 ("mirrored", True, (minus[0] * (-1.0, 1.0, 1.0), minus[1][:, ::-1]))):
+        co, tris = together(minus, plus)
+        _measured, _label, lanes = back_lanes(co, tris, 1, model_rig)
+        describe_lane_plan(lanes)
+        if len(lanes) != 1:
+            check(False, "lanes check mirrored gap: {:s}: one lane ({:d})".format(name, len(lanes)))
+            continue
+        line = lane_line(lanes[0])
+        # How far each joint between the root and the tip lies sideways off the line through its two neighbors.
+        t = (line[1:-1, 2] - line[:-2, 2]) / np.where(line[2:, 2] != line[:-2, 2], line[2:, 2] - line[:-2, 2], 1.0)
+        on = line[:-2] + t[:, None] * (line[2:] - line[:-2])
+        sideways = np.linalg.norm((line[1:-1] - on)[:, :2], axis=1)
+        x = float(np.abs(line[:, 0]).max())
+        print("      x {}, sideways {}".format(np.round(line[:, 0], 4).tolist(), np.round(sideways, 4).tolist()))
+        check((sideways <= 0.005).all() and (x <= 0.001 or not mirrored),
+              "lanes check mirrored gap: {:s}: no joint more than 5 mm sideways off its neighbors' line ({}){:s}".format(
+                  name, np.round(sideways, 4).tolist(), ", the chain within 1 mm of x = 0 ({:.4f} m)".format(x)
+                  if mirrored else ""))
+
+
 def test_lanes_short_followed_hair():
     # One lane over two strips behind the head: a wide one 8 cm long, which the chain follows, and a narrow one 12 cm
     # across running on to 30 cm, which sets the area's rows. The wide strip ends just above the second row, so with
@@ -2779,6 +2813,7 @@ def main():
                      test_lanes_nothing_hangs, test_lanes_count_and_order, test_lanes_never_cross,
                      test_lanes_rows_shared, test_lanes_mirrored, test_lanes_u_bottom, test_lanes_fan_and_narrow,
                      test_lanes_clumps, test_lanes_start_at_scalp_edge, test_lanes_bun, test_lanes_check_keeps_rows,
+                     test_lanes_check_mirrored_gap,
                      test_lanes_short_followed_hair, test_lanes_joints_on_one_spot, test_lanes_bone_length,
                      test_lanes_sweeping_hair, test_lanes_separate_strand,
                      test_lanes_sweep_to_end, test_lanes_coarse_strands_apart, test_lanes_card_behind,

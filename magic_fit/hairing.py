@@ -1534,6 +1534,31 @@ class HairStroke(goals.GoalStroke):
             return None
         return [(1.0, {key: share / total for key, share in result.items()})]
 
+    def _goal_arrays(self, groups, params):
+        # `_goal` for all of ``groups`` at once.
+        rows = self.goal_weights[groups]
+        rows = np.where(rows > SHARE_EPSILON, rows, 0.0)
+        width = len(self.groups)
+        names, targets = [], []
+        for column, name in enumerate(self.goal_names):
+            key = self.column_group[column]
+            if key < 0:
+                key = self._key(name)
+                if isinstance(key, str):
+                    names.append(key)
+                    key = width + len(names) - 1
+            elif key in self.locked:
+                key = None
+            targets.append(-1 if key is None else key)
+        goal = np.zeros((len(groups), width + len(names)))
+        for column, key in enumerate(targets):
+            if key >= 0:
+                goal[:, key] += rows[:, column]
+        total = goal.sum(axis=1)
+        aimed = total > 1e-12
+        goal = np.divide(goal, total[:, None], out=np.zeros_like(goal), where=aimed[:, None])
+        return goal, names
+
     def _group_created(self, group, name):
         if name in self.goal_names:
             self.column_group[self.goal_names.index(name)] = group
