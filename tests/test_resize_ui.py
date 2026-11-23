@@ -258,6 +258,8 @@ def steps():
     edited = corner()
     check(abs(edited[2] - start[2] - 0.003) < 1e-4, "detect: a vertex moved in Edit Mode first ({} -> {})".format(
         start, edited))
+    # A setting changed while in Edit Mode stays too: leaving Edit Mode is an undo step of its own.
+    bpy.context.scene.body_fit_brush.resize_key_name = "Kept"
     with env.override(sidebar):
         check(bpy.ops.magic_fit.resize_detect_from.poll(), "detect: ready in Edit Mode")
         result = bpy.ops.magic_fit.resize_detect_from('EXEC_DEFAULT', True)
@@ -271,21 +273,27 @@ def steps():
     with env.override():
         bpy.ops.ed.undo()
     yield 0.5
+    name = bpy.context.scene.body_fit_brush.resize_key_name
+    check(shown() == before and bpy.context.mode == 'OBJECT' and corner() == edited and name == "Kept",
+          "detect: one undo puts the body and the key back and nothing else ({}, {}, {}, {!r})".format(
+              shown(), bpy.context.mode, corner(), name))
+    with env.override():
+        bpy.ops.ed.undo()
+    yield 0.5
     check(shown() == before and bpy.context.mode == 'EDIT_MESH' and corner() == edited,
-          "detect: one undo puts the body and the key back, in Edit Mode again with the edit ({}, {}, {})".format(
+          "detect: another undo goes back into Edit Mode, with the edit ({}, {}, {})".format(
               shown(), bpy.context.mode, corner()))
     with env.override():
         bpy.ops.ed.undo()
     yield 0.5
     check(bpy.context.mode == 'EDIT_MESH' and corner() == start and shown() == before,
-          "detect: another undo takes the edit back ({}, {})".format(bpy.context.mode, corner()))
-    with env.override():
-        bpy.ops.ed.redo()
-    yield 0.5
-    with env.override():
-        bpy.ops.ed.redo()
-    yield 0.5
-    check(shown() == after, "detect: redo switches them again ({})".format(shown()))
+          "detect: a third takes the edit back ({}, {})".format(bpy.context.mode, corner()))
+    for _ in range(3):
+        with env.override():
+            bpy.ops.ed.redo()
+        yield 0.5
+    check(shown() == after and bpy.context.mode == 'OBJECT' and corner() == edited,
+          "detect: redo switches them again ({}, {})".format(shown(), bpy.context.mode))
 
 
 def run():
