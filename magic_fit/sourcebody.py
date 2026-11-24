@@ -5,7 +5,8 @@
 An outfit made for a base body (VRChat's) shares that body's rig: the same bones, at the same places at rest. A
 listed body file matches a model when every main bone of the model is a bone and a vertex group of the file's
 body, and the joints fall on the model's once the body is turned about the vertical axis and moved sideways
-(`match`), with no scaling and no change in height. Line Up then lines the outfit up together with that body,
+(`match`), with no scaling and no change in height. The head's bone is left out of both: outfits of one base
+put that joint in different places. Line Up then lines the outfit up together with that body,
 carries the clothes from it to the FFXIV body with Resize's by-shape field and eases them (`fit`).
 """
 
@@ -73,9 +74,10 @@ def _rig_key(armature):
 
 
 def model_joints(armature, whole=True):
-    """Bone name -> world rest head of the main bones of the parts of ``armature``, fingers aside; None without
-    joints to compare: no armature, bones at one spot, or (with ``whole``) a rig without both thighs and both
-    upper arms, a top's or a bottom's (without it, a rig too short of either to line up by)."""
+    """Bone name -> world rest head of the main bones of the parts of ``armature``, fingers and the head aside
+    (an outfit's head joint says nothing about the body it was made for); None without joints to compare: no
+    armature, bones at one spot, or (with ``whole``) a rig without both thighs and both upper arms, a top's or a
+    bottom's (without it, a rig too short of either to line up by)."""
     if armature is None:
         return None
     key = (_rig_key(armature), whole)
@@ -98,7 +100,7 @@ def _model_joints(armature, whole):
     parts = lineup.armature_rig(armature, rig=rig)[2]
     if not lineup.spread_out(parts):
         return None
-    return {main[part]: parts[part] for part in main if part not in lineup.DIGIT_PARTS}
+    return {main[part]: parts[part] for part in main if part not in lineup.DIGIT_PARTS and part != lineup.HEAD}
 
 
 def match(joints, found):

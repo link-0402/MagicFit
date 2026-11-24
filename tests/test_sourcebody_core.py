@@ -111,6 +111,7 @@ def test_model_joints():
     check(joints is not None and {"Hips", "Leg_L", "Knee_R", "Arm_L", "Elbow_R", "Wrist_L", "Neck"} <= set(joints) and
           "Thigh Jiggle_L" not in joints, "model: the main bones of its parts, without jiggle bones ({})".format(
               sorted(joints) if joints else None))
+    check("Head" in scene["vrc_armature"].data.bones and "Head" not in joints, "model: without the head's bone")
     head = scene["vrc_armature"].matrix_world @ scene["vrc_armature"].data.bones["Knee_L"].head_local
     check(np.abs(joints["Knee_L"] - np.array(head)).max() < 1e-6, "model: each at its bone's rest head, in world space")
     check(sourcebody.model_joints(None) is None, "model: no armature, no joints")
@@ -286,6 +287,18 @@ def test_place():
     heeled = fixture.build_on_base(lift=0.12, name="Heeled")
     check(sourcebody.match(sourcebody.model_joints(heeled[1]), found) is None,
           "place: an outfit made on a base 12 cm higher doesn't match this file")
+    # Outfits of one base put the head's joint in different places: 2.5 cm off, it neither stops the match nor
+    # pulls the body aside. Any other joint that far off means another rig.
+    for key, matches in (("head", True), ("neck", False)):
+        moved = dict(fixture.base_joints())
+        moved[key] = moved[key] + np.array((0.0, -0.025, 0.005))
+        rig = fixture.armature_object("Moved " + key, moved, fixture.VRC_BONES,
+                                      fixture.bone_list(moved, fixture.VRC_BONES))
+        result = sourcebody.match(sourcebody.model_joints(rig), found)
+        check((result is not None and result.worst < 1e-5) if matches else result is None,
+              "place: a rig with its {:s} joint 2.5 cm off {:s} ({:s})".format(
+                  key, "matches where it stands" if matches else "doesn't match",
+                  mm(result.worst) + " off" if result else "none"))
     numbered = fixture.build()["anon_armature"]
     check(sourcebody.model_joints(numbered) is None, "place: a model without named bones of its own has nothing to match")
 
