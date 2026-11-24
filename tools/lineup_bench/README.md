@@ -52,7 +52,9 @@ coincident vertices welded and Line Up's scale taken out:
 | share over 5 mm inside | The share of those points lying over 5 mm under the skin |
 
 The measures are written out in `metrics.py`, apart from the add-on's own, so the two check each other
-(`tests/test_easing_core.py` compares them).
+(`tests/test_easing_core.py` compares them). They take "3 mm long as made" at the size the model was imported
+at, as the limits were set. The add-on's own check takes it at Line Up's scale, so on a model whose scale
+isn't 1 the two count slightly different edges.
 
 ## Limits
 

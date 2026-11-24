@@ -12,7 +12,9 @@ closed:
 - Every vertex is held where Line Up put it. Near the body it may slide along the skin far more cheaply than
   it may leave it (ALONG_SKIN against OFF_SKIN); farther out, any direction costs the same (LOOSE).
 
-That spreads a stretched row over its neighbors. The pass needs SciPy (see `unavailable`).
+That spreads a stretched row over its neighbors. The lengths below are lengths of the lined up model: the
+mesh as made is taken at Line Up's scale, so the size a model was imported at doesn't matter. The pass needs
+SciPy (see `unavailable`).
 """
 
 import time
@@ -32,7 +34,7 @@ LIMIT = 0.02        # m: no vertex moves farther
 FLOOR = 0.002       # m: shorter edges count as this long
 WELD = 1e-5         # m: vertices on the same grid cell of this size are one
 
-EDGE_FLOOR = 0.003   # m: the worst edge is taken over edges at least this long as made
+EDGE_FLOOR = 0.003   # m: the worst edge is taken over edges at least this long as made, at Line Up's scale
 UNEVEN = 0.25        # a ring this far off its shape as made is an uneven patch
 UNEVEN_WARN = 0.02   # the report names a mesh with a larger share of its rings uneven
 
@@ -66,7 +68,8 @@ def _row_numbers(keys):
 class Surface:
     """A mesh's welded graph, built once from its positions as made (``points``) and its triangles ``tris``:
     ``merge`` (the welded vertex of each point), ``count`` (welded vertices) and ``edges`` (unique welded
-    edges, i < j). Triangles with two corners at one spot have no edges."""
+    edges, i < j). Triangles with two corners at one spot have no edges. Points within WELD weld, so give
+    the positions at the size the model ends up at (as made times Line Up's scale, as `settle` does)."""
 
     def __init__(self, points, tris):
         points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
@@ -117,10 +120,13 @@ def ease(surface, original, fitted, scale, body_points=None, body_normals=None):
     their unit ``body_normals`` are the body the model was lined up with, if any is near.
 
     Every edge wants to be its original vector, turned and evenly scaled like the ring around each of its
-    ends (the scale within BAND times ``scale``); edges shorter than FLOOR count as that long. Every vertex
-    is held at its fitted place: one within REACH of the body pays for OFF_SKIN along the body's normal as
-    much as for ALONG_SKIN along the skin, or as an edge being off by its whole length; one farther out pays
-    that for LOOSE in any direction. No vertex moves farther than LIMIT, and one without edges stays."""
+    ends (the scale within BAND times ``scale``); edges shorter than FLOOR at ``scale`` count as that long.
+    Every vertex is held at its fitted place: one within REACH of the body pays for OFF_SKIN along the body's
+    normal as much as for ALONG_SKIN along the skin, or as an edge being off by its whole length; one farther
+    out pays that for LOOSE in any direction. No vertex moves farther than LIMIT, and one without edges
+    stays. Every length is one of the lined up model: ``original`` counts at ``scale``, so a model imported a
+    hundred times too small or too large is eased like one of the right size, given a ``surface`` welded at
+    that scale too."""
     fitted = np.asarray(fitted, dtype=np.float64)
     n = surface.count
     if not n or not len(surface.edges):
@@ -130,7 +136,9 @@ def ease(surface, original, fitted, scale, body_points=None, body_normals=None):
     from scipy.sparse.linalg import splu
     from scipy.spatial import cKDTree
 
-    q = surface.gather(original)
+    # The mesh as made, at Line Up's scale: every length below is then one of the lined up model, whatever size
+    # it was imported at, and a ring that kept its shape has the scale 1.
+    q = surface.gather(original) * scale
     f = surface.gather(fitted)
     i, j = surface.edges[:, 0], surface.edges[:, 1]
     qe = q[i] - q[j]
@@ -182,8 +190,7 @@ def ease(surface, original, fitted, scale, body_points=None, body_normals=None):
         mirrored = _determinants(u) * _determinants(vt) < 0
         u[mirrored, :, 2] *= -1.0
         s[mirrored, 2] *= -1.0
-        size = np.divide(s.sum(axis=1), made, out=np.full(n, float(scale)), where=made > 1e-12)
-        size = np.clip(size, BAND[0] * scale, BAND[1] * scale)
+        size = np.clip(np.divide(s.sum(axis=1), made, out=np.ones(n), where=made > 1e-12), BAND[0], BAND[1])
         turn = (u @ vt) * size[:, None, None]
         # Every edge wants to be its vector as made, turned and scaled like the rings at its two ends.
         wanted = 0.5 * (np.einsum("eab,eb->ea", turn[i], qe) + np.einsum("eab,eb->ea", turn[j], qe))
@@ -204,11 +211,11 @@ def ease(surface, original, fitted, scale, body_points=None, body_normals=None):
 # The two measures that decide whether a mesh keeps the eased result
 
 def _edge_ratios(surface, before, after, scale):
-    """Per welded edge: its length in ``after`` over its length in ``before`` (a row per welded vertex each),
-    ``scale`` taken out, and whether it counts (at least EDGE_FLOOR long in ``before``)."""
+    """Per welded edge: its length in ``after`` over its length in ``before`` at ``scale`` (a row per welded
+    vertex each), and whether it counts (at least EDGE_FLOOR long in ``before`` at ``scale``)."""
     i, j = surface.edges[:, 0], surface.edges[:, 1]
-    made = np.linalg.norm(before[i] - before[j], axis=1)
-    ratio = np.linalg.norm(after[i] - after[j], axis=1) / (np.maximum(made, 1e-12) * scale)
+    made = np.linalg.norm(before[i] - before[j], axis=1) * scale
+    ratio = np.linalg.norm(after[i] - after[j], axis=1) / np.maximum(made, 1e-12)
     return ratio, made >= EDGE_FLOOR
 
 
@@ -234,9 +241,10 @@ def _ring_shares(surface, before, after):
     s = np.linalg.svd(covariance, compute_uv=False)
     s[_determinants(covariance) < 0, 2] *= -1.0
     trace = s.sum(axis=1)
-    leftover = np.sqrt(np.maximum(qq - trace * trace / np.maximum(pp, 1e-18), 0.0) / count)
+    sized = pp > 0.0
+    leftover = np.sqrt(np.maximum(qq - np.divide(trace * trace, pp, out=np.zeros(n), where=sized), 0.0) / count)
     ring = np.sqrt(qq / count)
-    valid = (np.bincount(i, minlength=n) >= 3) & (pp > 1e-14)
+    valid = (np.bincount(i, minlength=n) >= 3) & sized
     shares[valid] = (leftover / np.maximum(ring, 1e-12))[valid]
     return shares
 
@@ -251,9 +259,9 @@ def ring_shares(surface, original, positions):
 
 
 def worst_edge(surface, original, positions, scale, mask=None):
-    """The longest edge of ``surface`` in ``positions`` as a factor of its length in ``original`` (both a row
-    per point), ``scale`` taken out. Only welded edges at least EDGE_FLOOR long in ``original`` count; with
-    ``mask`` (per welded vertex), only those with both ends in it. 0.0 when no edge counts."""
+    """The longest edge of ``surface`` in ``positions`` as a factor of its length in ``original`` at ``scale``
+    (both a row per point). Only welded edges at least EDGE_FLOOR long in ``original`` at ``scale`` count;
+    with ``mask`` (per welded vertex), only those with both ends in it. 0.0 when no edge counts."""
     if not len(surface.edges):
         return 0.0
     ratio, counts = _edge_ratios(surface, surface.gather(original), surface.gather(positions), scale)
@@ -297,7 +305,8 @@ def _mesh_groups(merge, mesh_of, meshes):
 def settle(original, fitted, tris, sizes, scale, body_points=None, body_normals=None):
     """Ease lined up meshes (`ease`) and keep, per mesh, the eased result only where it is no worse than what
     went in. ``original`` and ``fitted`` are the meshes as made and as lined up, stacked, ``tris`` index into
-    them, ``sizes`` is each mesh's number of points, in order.
+    them, ``sizes`` is each mesh's number of points, in order, and ``scale`` is the scale Line Up gave the
+    model: the meshes as made count at that scale.
 
     Meshes sharing welded vertices decide together. They keep the eased positions only if those are all
     finite, their worst edge (`worst_edge`) is not longer than in ``fitted`` and they have no more uneven
@@ -312,7 +321,9 @@ def settle(original, fitted, tris, sizes, scale, body_points=None, body_normals=
     fitted = np.asarray(fitted, dtype=np.float64).reshape(-1, 3)
     sizes = np.asarray(sizes, dtype=np.int64).reshape(-1)
     meshes = len(sizes)
-    surface = Surface(original, tris)
+    # Welded at Line Up's scale, like every other length here: the pass is the same whatever size the model
+    # was imported at.
+    surface = Surface(original * scale, tris)
     eased = np.array(ease(surface, original, fitted, scale, body_points, body_normals), dtype=np.float64)
     mesh_of = np.repeat(np.arange(meshes), sizes)
     group = _mesh_groups(surface.merge, mesh_of, meshes)

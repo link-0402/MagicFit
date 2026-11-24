@@ -2,6 +2,9 @@
 sits on the body. numpy only, except `gap_stats`, which needs Blender's mathutils.
 
 They are written out here on their own, not taken from the add-on, so the bench checks the add-on's numbers.
+They weld and count edges at the size the model was imported at, as the limits were set; the add-on's own
+check takes those lengths at Line Up's scale, so on a model whose scale isn't 1 the two differ by the edges
+between 3 mm as imported and 3 mm as lined up.
 """
 
 import numpy as np

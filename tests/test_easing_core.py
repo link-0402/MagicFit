@@ -298,6 +298,26 @@ def test_settle_not_finite():
           "settle: an empty mesh settles to nothing")
 
 
+def test_import_size():
+    # The same cloth made 100 times smaller or larger, with the scale that brings it back to its size: the pass
+    # takes its lengths at that scale, so it does the same.
+    fitted = pulled(CLOTH)
+    reference = easing.settle(CLOTH, fitted, TRIS, [len(CLOTH)], 1.0, BODY, BODY_NORMALS)
+    surface = easing.Surface(CLOTH, TRIS)
+    # At 0.001 times its size the cloth's cells are 5 um, under the weld's 10 um: welded as made, its vertices
+    # would merge.
+    for size in (0.001, 0.01, 100.0):
+        settled = easing.settle(size * CLOTH, fitted, TRIS, [len(CLOTH)], 1.0 / size, BODY, BODY_NORMALS)
+        apart = np.abs(settled.positions - reference.positions).max()
+        check(settled.kept == reference.kept and apart < 1e-7,
+              "settle: cloth made {:g} times its size is eased the same ({:.1e} m apart)".format(size, apart))
+        check(settled.rings == reference.rings and settled.uneven == reference.uneven,
+              "settle: made {:g} times its size, it has the same rings and uneven patches".format(size))
+        worst = easing.worst_edge(surface, size * CLOTH, fitted, 1.0 / size)
+        check(abs(worst - 2.0) < 1e-6, "measure: made {:g} times its size, edges count by their length at the scale ({:.3f})".format(
+            size, worst))
+
+
 def test_bench_metrics():
     sys.path.insert(0, os.path.join(ROOT, "tools", "lineup_bench"))
     import metrics

@@ -1272,6 +1272,23 @@ def test_ease_object_transform():
           "ease: a mesh object with its own scale and turn ends in the same place")
 
 
+def test_ease_import_size():
+    # Imported 10 times too small or 100 times too large, a model is eased as at its own size: the pass takes
+    # its lengths at Line Up's scale.
+    moves = {}
+    for size in (1.0, 0.1, 100.0):
+        def resized(model, size=size):
+            model.parent.scale = (size, size, size)
+
+        _scene, _model, _original, moved, settled, _result = eased_vrc(prepare=resized)
+        moves[size] = np.linalg.norm(settled.positions - moved, axis=1)
+    for size in (0.1, 100.0):
+        apart = np.abs(moves[size] - moves[1.0]).max()
+        check(moves[1.0].max() > 5e-3 and apart < 5e-4,
+              "ease: imported {:g} times its size, the model is eased as at its own size (moves within {:s} of each "
+              "other, {:s} at most)".format(size, mm(apart), mm(moves[size].max())))
+
+
 def unlike(made, now):
     """How far the points ``now`` are, at most, from the nearest turned, evenly scaled copy of ``made``."""
     p, q = made - made.mean(axis=0), now - now.mean(axis=0)
