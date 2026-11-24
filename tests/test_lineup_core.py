@@ -12,15 +12,20 @@ import traceback
 
 import bpy
 import numpy as np
+from mathutils import Matrix
 from mathutils.bvhtree import BVHTree
 
 ROOT =os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEPS = os.path.join(ROOT, "deps")
+if os.path.isdir(DEPS):
+    sys.path.insert(0, DEPS)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import lineup as fixture  # noqa: E402
 import magic_fit  # noqa: E402
-from magic_fit import hairlineup, lineup, operators  # noqa: E402
+from magic_fit import easing, hairlineup, lineup, operators  # noqa: E402
+from magic_fit.robust_transfer import dependencies  # noqa: E402
 
 FAILURES = []
 
@@ -1192,6 +1197,198 @@ def test_fit_shape_again():
     twice = fixture.world_positions(model)
     first, second = np.abs(once - start).max(), np.abs(twice - once).max()
     check(second < 0.3 * first, "fit: fitting again changes little ({:s}, after {:s})".format(mm(second), mm(first)))
+
+
+# -----------------------------------------------------------------------------
+# Easing
+
+def eased_vrc(ease=True, prepare=None, fit=False):
+    """The VRChat fixture planned, eased (or not) and written. Returns (scene, model, as made, moved, settled,
+    plan)."""
+    scene = fresh(fit)
+    model, armature = scene["vrc"], scene["vrc_armature"]
+    if prepare is not None:
+        prepare(model)
+    bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    original = lineup.mesh_positions(model)
+    result = lineup.plan([model], armature, scene["body"], depsgraph, fit=fit)
+    moved = lineup.moved_positions(result)[0]
+    settled = lineup.ease(result, scene["body"], depsgraph) if ease else None
+    lineup.write_meshes(result)
+    return scene, model, original, moved, settled, result
+
+
+def test_ease_plan():
+    check(easing.unavailable() is None, "ease: SciPy is there for these tests")
+    scene, model, original, moved, settled, result = eased_vrc()
+    surface = easing.Surface(original, lineup.mesh_tris(model))
+    scale = result.solution.scale
+    before = easing.worst_edge(surface, original, moved, scale)
+    after = easing.worst_edge(surface, original, settled.positions, scale)
+    check(before > 2.0 and after < 1.6, "ease: the fixture's worst edge goes from {:.2f} to {:.2f}".format(before, after))
+    uneven = [int((easing.ring_shares(surface, original, points) > easing.UNEVEN).sum()) for points in (moved, settled.positions)]
+    check(uneven[1] < uneven[0], "ease: fewer uneven patches ({:d}, from {:d})".format(uneven[1], uneven[0]))
+    check(settled.kept == [True] and result.eased is settled and
+          np.allclose(result.mesh_shift[0], settled.positions - moved), "ease: the plan carries the extra move")
+    check(np.abs(lineup.mesh_positions(model) - settled.positions).max() < 2e-5, "ease: the mesh shows what was worked out")
+    check(np.linalg.norm(settled.positions - moved, axis=1).max() <= easing.LIMIT + 1e-9, "ease: no vertex moves over 2 cm")
+    errors = fixture.marker_errors(model, scene["vrc_markers"], scene["body_joints"])
+    check(max(errors.values()) < 1e-5, "ease: the joints stay on the body's ({:s} at most)".format(mm(max(errors.values()))))
+    plain = eased_vrc(ease=False)
+    check(plain[5].mesh_shift == [] and np.abs(lineup.mesh_positions(plain[1]) - plain[3]).max() < 2e-5,
+          "ease: without it the plan writes what it wrote before")
+
+
+def test_ease_shape_keys():
+    def half_wave(model):
+        model.data.shape_keys.key_blocks["Wave"].value = 0.5
+
+    def absolute(model):
+        model.data.shape_keys.use_relative = False
+
+    for prepare, what in ((half_wave, "a key at 0.5"), (absolute, "absolute keys")):
+        results = []
+        for ease in (False, True):
+            _scene, model, _original, _moved, _settled, _result = eased_vrc(ease, prepare)
+            results.append((fixture.world_positions(model, "Wave") - fixture.world_positions(model, "Basis"),
+                            lineup.mesh_positions(model), [block.name for block in model.data.shape_keys.key_blocks]))
+        (plain, shown_plain, names), (eased, shown, names_eased) = results
+        check(np.abs(eased - plain).max() < 1e-6, "ease, {:s}: each key's difference from the basis is the bones stage's".format(what))
+        check(names == names_eased == ["Basis", "Wave"], "ease, {:s}: the same keys".format(what))
+        check(np.abs(shown - shown_plain).max() > 1e-3, "ease, {:s}: the shown shape moved".format(what))
+
+
+def test_ease_object_transform():
+    reference = fixture.world_positions(eased_vrc()[1]).copy()
+
+    def turned(model):
+        matrix = Matrix.Rotation(math.radians(90.0), 4, 'Z') @ Matrix.Scale(0.5, 4)
+        model.data.transform(matrix.inverted(), shape_keys=True)
+        model.matrix_world = model.matrix_world @ matrix
+
+    model = eased_vrc(prepare=turned)[1]
+    check(np.abs(fixture.world_positions(model) - reference).max() < 1e-4,
+          "ease: a mesh object with its own scale and turn ends in the same place")
+
+
+def unlike(made, now):
+    """How far the points ``now`` are, at most, from the nearest turned, evenly scaled copy of ``made``."""
+    p, q = made - made.mean(axis=0), now - now.mean(axis=0)
+    u, s, vt = np.linalg.svd(q.T @ p)
+    if np.linalg.det(u @ vt) < 0.0:
+        u[:, 2] *= -1.0
+        s[2] *= -1.0
+    return float(np.linalg.norm(q - (s.sum() / (p * p).sum()) * p @ (u @ vt).T, axis=1).max())
+
+
+def test_ease_loose_parts():
+    # A stud in front of the left shoulder, half on the chest and half on the upper arm. The arm turns down 45
+    # degrees, so the bones stage squashes the stud, and Fit Shape keeps it as it finds it. The pass eases it
+    # back toward its own shape, like the rest of the mesh.
+    scene = fresh(fit=True)
+    joints = fixture.model_joints(**fixture.VRC_JOINTS)
+    vertices, faces, weights, _markers = fixture.build_humanoid(joints, fixture.VRC_BONES)
+    first = len(vertices)
+    center = joints["shoulder_l"] + np.array((0.0, -0.07, 0.0))
+    corners = [center + 0.006 * np.array((x, y, z)) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+    faces = faces + [tuple(first + i for i in face) for face in
+                     ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))]
+    model = fixture.mesh_object("Studded", np.concatenate((vertices, corners)), faces,
+                                weights + [{"Chest": 0.5, "Arm_L": 0.5}] * 8)
+    armature = fixture.armature_object("Studded Armature", joints, fixture.VRC_BONES,
+                                       fixture.bone_list(joints, fixture.VRC_BONES))
+    modifier = model.modifiers.new("Armature", 'ARMATURE')
+    modifier.object = armature
+    model.parent = armature
+    bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    made = lineup.mesh_positions(model)[first:]
+    result = lineup.plan([model], armature, scene["body"], depsgraph, fit=True)
+    check(len(result.mesh_rigid) == 1 and bool((result.mesh_rigid[0][first:] >= 0).all()),
+          "ease: Fit Shape counts the stud as a small loose part")
+    lined_up = lineup.moved_positions(result)[0][first:]
+    eased = lineup.ease(result, scene["body"], depsgraph).positions[first:]
+    before, after = unlike(made, lined_up), unlike(made, eased)
+    check(before > 2e-4 and after < 0.8 * before,
+          "ease: a small loose part the bones stage squashed is eased back toward its shape ({:s} off it, from {:s})".format(
+              mm(after), mm(before)))
+
+
+def operator_run():
+    scene = fresh()
+    model = scene["vrc"]
+    original = lineup.mesh_positions(model)
+    fixture.select([model])
+    result = bpy.ops.magic_fit.line_up()
+    model = bpy.data.objects["VRC Suit"]
+    return result, model, original
+
+
+def topology(model):
+    mesh = model.data
+    uv = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+    mesh.uv_layers.active.data.foreach_get("uv", uv)
+    return (len(mesh.vertices), [tuple(polygon.vertices) for polygon in mesh.polygons],
+            [group.name for group in model.vertex_groups],
+            [[(element.group, round(element.weight, 6)) for element in vertex.groups] for vertex in mesh.vertices],
+            uv.tolist(), [block.name for block in mesh.shape_keys.key_blocks])
+
+
+def test_operator_eases():
+    result, model, original = operator_run()
+    surface = easing.Surface(original, lineup.mesh_tris(model))
+    worst = easing.worst_edge(surface, original, lineup.mesh_positions(model), 1.0 / fixture.VRC_JOINTS["scale"])
+    check(result == {'FINISHED'} and worst < 1.6, "operator: Line Up eases the model (worst edge {:.2f})".format(worst))
+    scene = fresh()
+    model = scene["vrc"]
+    model.data.uv_layers.new(name="UVMap")
+    before = topology(model)
+    fixture.select([model])
+    bpy.ops.magic_fit.line_up()
+    check(topology(bpy.data.objects["VRC Suit"]) == before, "operator: vertices, faces, UVs, weights and keys are the same after")
+
+
+def test_operator_falls_back():
+    expected = fixture.world_positions(eased_vrc(ease=False)[1]).copy()
+    eased = fixture.world_positions(operator_run()[1]).copy()
+    check(np.abs(eased - expected).max() > 1e-3, "operator: the pass moves the mesh")
+    dependencies.missing()
+    saved = dependencies._missing
+    dependencies._missing = ["SciPy"]
+    try:
+        result, model, _original = operator_run()
+    finally:
+        dependencies._missing = saved
+    check(result == {'FINISHED'} and np.abs(fixture.world_positions(model) - expected).max() < 1e-6,
+          "operator: without SciPy the model is lined up as before the pass existed")
+
+
+def test_operator_pass_fails():
+    expected = fixture.world_positions(eased_vrc(ease=False)[1]).copy()
+    real = easing.settle
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("singular")
+
+    easing.settle = broken
+    try:
+        result, model, _original = operator_run()
+    finally:
+        easing.settle = real
+    check(result == {'FINISHED'} and np.abs(fixture.world_positions(model) - expected).max() < 1e-6,
+          "operator: when the pass fails the model is lined up as before the pass existed")
+
+
+def test_ease_notes():
+    empty = np.zeros((0, 3))
+    settled = easing.Settled(empty, [True, False, False, True], [0, 0, 0, 100], [1000, 1000, 1000, 1000], 0.0)
+    notes = operators.ease_notes(settled, ["Top", "Heels", "Pumps", "Dress"])
+    check(notes == [('INFO', "Left as lined up, easing would not have improved it: 'Heels', 'Pumps'"),
+                    ('WARNING', "Uneven patches left on 'Dress'")], "notes: the meshes left as they were, then the uneven ones")
+    limit = int(easing.UNEVEN_WARN * 1000)
+    settled = easing.Settled(empty, [True, True], [limit, 5], [1000, 0], 0.0)
+    check(operators.ease_notes(settled, ["Top", "Wire"]) == [], "notes: nothing to say at the limit, or for a mesh without rings")
 
 
 def test_conjugate_gradient():

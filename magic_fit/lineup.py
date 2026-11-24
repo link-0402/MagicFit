@@ -64,7 +64,7 @@ import numpy as np
 from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 
-from . import fitting, resizing, straighten
+from . import easing, fitting, resizing, straighten
 
 TORSO, NECK, HEAD = "torso", "neck", "head"
 SIDES = ("l", "r")
@@ -2332,7 +2332,9 @@ class Plan:
     one spot (``bone_places``: bone name -> world head and tail), and how the joints were found (``how``:
     "bones", "weights", "unnamed"). With Fit Shape, how its groups then change (``shape``, a ShapeFit),
     with each mesh's group weights (``mesh_weights``) and small loose parts that keep their shape
-    (``mesh_rigid``: a label per point, -1 for none)."""
+    (``mesh_rigid``: a label per point, -1 for none). After `ease`, an extra move per mesh that
+    `write_meshes` adds after the plan's own (``mesh_shift``: a row per point, in world space; empty for
+    none), and what the easing decided (``eased``, an easing.Settled)."""
 
     def __init__(self):
         self.meshes = []
@@ -2341,6 +2343,8 @@ class Plan:
         self.mesh_parts = []
         self.mesh_weights = []
         self.mesh_rigid = []
+        self.mesh_shift = []
+        self.eased = None
         self.bone_parts = {}
         self.bone_places = {}
         self.solution = None
@@ -2553,21 +2557,67 @@ def segment_tips(points, part_weights, joints):
     return tips
 
 
-def _write_mesh(obj, part_weights, solution, shape=None, weights=None, rigid=None):
+def _moved(world, part_weights, solution, shape=None, weights=None, rigid=None):
+    """World positions ``world`` moved by the parts' moves, blended by ``part_weights``, then by the changes
+    of the groups (``shape``, a ShapeFit, blended by ``weights``) if given, parts labelled in ``rigid``
+    keeping their shape."""
+    world = deform(world, part_weights, solution)
+    if shape is not None:
+        fitted = shape.move(world, weights)
+        if rigid is not None:
+            resizing.keep_rigid(world, fitted, rigid)
+        world = fitted
+    return world
+
+
+def _mesh_move(result, k):
+    """How the Plan moves its mesh ``k``: the arguments of `_moved` after the positions."""
+    weights = result.mesh_weights[k] if k < len(result.mesh_weights) else None
+    rigid = result.mesh_rigid[k] if k < len(result.mesh_rigid) else None
+    return result.mesh_parts[k], result.solution, result.shape if weights is not None else None, weights, rigid
+
+
+def moved_positions(result):
+    """Where the Plan's own move puts each of its meshes as shown (`mesh_positions`), in world space: before
+    any extra move (``mesh_shift``)."""
+    return [_moved(mesh_positions(obj), *_mesh_move(result, k)) for k, obj in enumerate(result.meshes)]
+
+
+def ease(result, body, depsgraph):
+    """Work out the Plan's extra move: its meshes as lined up, with rows that came out stretched or squashed
+    eased back toward the shape they had as made (`easing.settle`), their vertices sliding along the skin of
+    ``body``. Sets ``mesh_shift``, which `write_meshes` then adds, and ``eased``, an easing.Settled, which
+    it returns. Needs SciPy (`easing.unavailable`)."""
+    original = [mesh_positions(obj) for obj in result.meshes]
+    moved = [_moved(points, *_mesh_move(result, k)) for k, points in enumerate(original)]
+    sizes = [len(points) for points in original]
+    offsets = np.cumsum([0] + sizes)
+    tris = [mesh_tris(obj) + offsets[k] for k, obj in enumerate(result.meshes)]
+
+    def stacked(arrays, empty):
+        return np.concatenate(arrays) if arrays else empty
+
+    body_points, body_tris = body_surface(body, depsgraph)
+    settled = easing.settle(stacked(original, np.zeros((0, 3))), stacked(moved, np.zeros((0, 3))),
+                            stacked(tris, np.zeros((0, 3), dtype=np.int64)), sizes, result.solution.scale,
+                            body_points, easing.vertex_normals(body_points, body_tris))
+    result.mesh_shift = [settled.positions[a:b] - moved[k] for k, (a, b) in enumerate(zip(offsets[:-1], offsets[1:]))]
+    result.eased = settled
+    return settled
+
+
+def _write_mesh(obj, part_weights, solution, shape=None, weights=None, rigid=None, shift=None):
     """Move mesh ``obj`` (every shape key) by the parts' moves, blended by its ``part_weights``, then by the
     changes of its groups (``shape``, a ShapeFit, blended by ``weights``) if given, parts labelled in
-    ``rigid`` keeping their shape."""
+    ``rigid`` keeping their shape; then by ``shift`` (a row per point, in world space) if given."""
     mesh = obj.data
     matrix = _matrix(obj)
     inverse = np.linalg.inv(matrix)
 
     def moved(local):
-        world = deform(apply_matrix(matrix, local), part_weights, solution)
-        if shape is not None:
-            fitted = shape.move(world, weights)
-            if rigid is not None:
-                resizing.keep_rigid(world, fitted, rigid)
-            world = fitted
+        world = _moved(apply_matrix(matrix, local), part_weights, solution, shape, weights, rigid)
+        if shift is not None:
+            world = world + shift
         return apply_matrix(inverse, world)
 
     keys = mesh.shape_keys
@@ -2619,9 +2669,8 @@ def move_rest_pose(result):
 
 
 def write_meshes(result):
-    """Move the Plan's meshes (every shape key) onto the body."""
-    for k, (obj, part_weights) in enumerate(zip(result.meshes, result.mesh_parts)):
-        weights = result.mesh_weights[k] if k < len(result.mesh_weights) else None
-        rigid = result.mesh_rigid[k] if k < len(result.mesh_rigid) else None
-        _write_mesh(obj, part_weights, result.solution, result.shape if weights is not None else None, weights,
-                    rigid)
+    """Move the Plan's meshes (every shape key) onto the body, then by its extra move (``mesh_shift``, see
+    `ease`) if it has one."""
+    for k, obj in enumerate(result.meshes[:len(result.mesh_parts)]):
+        shift = result.mesh_shift[k] if k < len(result.mesh_shift) else None
+        _write_mesh(obj, *_mesh_move(result, k), shift=shift)

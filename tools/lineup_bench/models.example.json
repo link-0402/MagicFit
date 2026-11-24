@@ -1,0 +1,19 @@
+{
+  "scene": "C:/path/to/a scene with the body.blend",
+  "body": "Body",
+  "unhide": ["Skeleton"],
+  "models": {
+    "first": {
+      "file": "C:/path/to/an outfit.fbx",
+      "spike": {
+        "on": {"over_1.5x": [89, 19], "over_2x": [24, 0], "ratio_max": [2.44, 1.54], "rings_over_0.25": [655, 0], "bends_over_30deg": [745, 113], "seconds": 3.9},
+        "off": {"over_1.5x": [38, 0], "over_2x": [20, 0], "ratio_max": [2.25, 1.48], "rings_over_0.25": [515, 0], "bends_over_30deg": [518, 40], "seconds": 4.2}
+      }
+    },
+    "second": {
+      "file": "C:/path/to/a model.glb",
+      "only": "Name of the one mesh to take",
+      "drop_armature": true
+    }
+  }
+}

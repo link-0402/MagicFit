@@ -14,9 +14,9 @@ from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.geometry import intersect_line_line, intersect_line_plane
 
-from . import (api, connecting, earring, facedata, facing, fitting, goals, hairing, hairlineup, hairrig, heeling, lineup,
-               mending, moving, painting, refining, relaxing, resizing, secondlife, sizing, skirting, sliders, smoothing,
-               squishing, straighten, tabs)
+from . import (api, connecting, earring, easing, facedata, facing, fitting, goals, hairing, hairlineup, hairrig, heeling,
+               lineup, mending, moving, painting, refining, relaxing, resizing, secondlife, sizing, skirting, sliders,
+               smoothing, squishing, straighten, tabs)
 from .cplus import rig as cplus_rig
 from .properties import COMING_MODES, SQUISH_PRESETS, sync_sizes
 from .robust_transfer import dependencies
@@ -4286,6 +4286,21 @@ def edit_rest_pose(operator, context, armature, move):
         armature.hide_viewport = hidden[1]
 
 
+def ease_notes(settled, names):
+    """What Line Up reports about its easing pass (``settled``, an easing.Settled, for the meshes ``names`` in
+    the plan's order), as (level, text) pairs: the meshes left as lined up, then those with uneven patches
+    left."""
+    notes = []
+    left = ["'{:s}'".format(name) for name, kept in zip(names, settled.kept) if not kept]
+    if left:
+        notes.append(('INFO', "Left as lined up, easing would not have improved it: {:s}".format(", ".join(left))))
+    uneven = ["'{:s}'".format(name) for name, count, rings in zip(names, settled.uneven, settled.rings)
+              if rings > 0 and count > easing.UNEVEN_WARN * rings]
+    if uneven:
+        notes.append(('WARNING', "Uneven patches left on {:s}".format(", ".join(uneven))))
+    return notes
+
+
 class MAGIC_FIT_OT_line_up(bpy.types.Operator):
     """Scale, turn and pose the selected model and its armature so its hips, shoulders and joints line up
     with the body"""
@@ -4335,12 +4350,23 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
         started = time.perf_counter()
         if secondlife.import_state(meshes) == 'IMPORT':
             return self._line_up_second_life(context, body, meshes, started)
+        depsgraph = context.evaluated_depsgraph_get()
         try:
-            result = lineup.plan(meshes, armature, body, context.evaluated_depsgraph_get(), stretch=self.stretch,
-                                 fit=self.fit_shape)
+            result = lineup.plan(meshes, armature, body, depsgraph, stretch=self.stretch, fit=self.fit_shape)
         except lineup.LineUpError as error:
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
+        # Then rows of the mesh that came out stretched or squashed are eased back toward their shape. Without
+        # SciPy, or when that fails for whatever reason, the model is left as lined up.
+        not_eased = easing.unavailable()
+        ease_failed = False
+        if not_eased is None:
+            try:
+                lineup.ease(result, body, depsgraph)
+            except Exception as error:
+                result.mesh_shift = []
+                not_eased = "the easing pass failed ({:s})".format(str(error) or type(error).__name__)
+                ease_failed = True
         lineup.write_meshes(result)
         moved = []
         if result.move_armature or result.bone_places:
@@ -4358,6 +4384,11 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
         elif moved:
             what += " and {:d} armatures".format(len(moved))
         self._report_lined_up(result, what, body, started)
+        if not_eased is not None:
+            self.report({'WARNING' if ease_failed else 'INFO'}, "Not eased, left as lined up: " + not_eased)
+        else:
+            for level, text in ease_notes(result.eased, [obj.name for obj in result.meshes]):
+                self.report({level}, text)
         if moved and result.bone_places:
             self.report({'WARNING'}, "The bones of '{:s}' all sat at one spot: they were put where their vertex "
                                      "groups are".format(armature.name))
