@@ -22,10 +22,11 @@ sys.path.insert(0, os.path.join(ROOT, "deps"))  # SciPy, for placing Second Life
 
 import lineup as fixture  # noqa: E402
 import magic_fit  # noqa: E402
-from magic_fit import operators, secondlife  # noqa: E402
+from magic_fit import operators, secondlife, sourcebody  # noqa: E402
 
 SHOTS = os.environ.get("MF_SCREENSHOTS")
 FAILURES = []
+LIST_DRAWN = []  # set by the throwaway panel that draws the preferences' list of source bodies
 
 
 def check(condition, message):
@@ -57,6 +58,27 @@ def marker_error(scene_markers):
 
 
 BODY_JOINTS = {name: np.array(point) for name, point in fixture.mirror(fixture.BODY_JOINTS).items()}
+
+REAL_SETTINGS = sourcebody.settings
+
+
+def with_list(paths, meshes=()):
+    """Point Line Up at a list of body files, as the preferences would (the add-on isn't enabled as such in the
+    tests): a stand-in for the preferences' Source Bodies. With None, the real setting again."""
+    if paths is None:
+        sourcebody.settings = REAL_SETTINGS
+        return None
+    if not hasattr(bpy.types.WindowManager, "mf_test_source_bodies"):
+        bpy.types.WindowManager.mf_test_source_bodies = bpy.props.PointerProperty(type=magic_fit.preferences.SourceBodies)
+    bodies = bpy.context.window_manager.mf_test_source_bodies
+    bodies.entries.clear()
+    sourcebody.settings = lambda: bpy.context.window_manager.mf_test_source_bodies
+    for k, path in enumerate(paths):
+        entry = bodies.entries.add()
+        if k < len(meshes):
+            entry.mesh = meshes[k]
+        entry.path = path
+    return bodies
 
 
 def steps():
@@ -253,6 +275,85 @@ def steps():
               "second life: one undo brings the prims back, without the Second Life body")
     finally:
         secondlife.body_setting = real_setting
+
+    # --- Source body: the outfit is fitted around the body it was made for, listed in the preferences; one undo.
+    fixture.clear()
+    path = os.path.join(tempfile.gettempdir(), "mf_source_body_ui.blend")
+    fixture.write_source_body_blend(path)
+    body, _skeleton, _joints = fixture.build_body()
+    bpy.context.scene.magic_fit.target = body
+    model, _armature, _joints, _markers, _weights = fixture.build_on_base()
+    fixture.select([model])
+    try:
+        with_list([path])
+        bpy.context.scene.body_fit_brush.lineup_fit_shape = True
+        with env.override():
+            bpy.ops.view3d.view_all()
+            bpy.ops.ed.undo_push(message="Source Body")
+        yield 0.4
+        note = operators.source_body_note(bpy.context)
+        check(note == "'Base Body' from {:s}".format(os.path.basename(path)),
+              "source body: the panel names the listed body ({})".format(note))
+        env.screenshot("lineup_10_source_body.png")
+
+        # The preferences' block, drawn in a throwaway panel of the sidebar.
+        class MF_PT_test_source_bodies(bpy.types.Panel):
+            bl_space_type = 'VIEW_3D'
+            bl_region_type = 'UI'
+            bl_category = "Magic Fit"
+            bl_label = "Test Source Bodies"
+
+            def draw(self, _context):
+                magic_fit.preferences._draw_source_bodies(self.layout, sourcebody.settings())
+                LIST_DRAWN.append(True)
+
+        bpy.utils.register_class(MF_PT_test_source_bodies)
+        try:
+            LIST_DRAWN.clear()
+            for area in env.window.screen.areas:
+                area.tag_redraw()
+            yield 0.4
+            check(LIST_DRAWN and len(sourcebody.settings().entries) == 1,
+                  "source body: the preferences' list draws to its end with one listed file")
+            env.screenshot("lineup_11_source_bodies_list.png")
+        finally:
+            bpy.utils.unregister_class(MF_PT_test_source_bodies)
+
+        before = fixture.world_positions(bpy.data.objects["Jacket"]).copy()
+        with env.override(sidebar):
+            result = bpy.ops.magic_fit.line_up('EXEC_DEFAULT', True)
+        yield 0.5
+        with_body = fixture.world_positions(bpy.data.objects["Jacket"]).copy()
+        moved = np.abs(with_body - before).max()
+        check(result == {'FINISHED'} and moved > 1e-3 and "Base Body" not in bpy.data.objects and
+              "Source Body" not in bpy.data.collections,
+              "source body: the button lines the outfit up, and nothing of the body file is left ({:.1f} mm)".format(
+                  1000 * moved))
+        with env.override():
+            bpy.ops.ed.undo()
+        yield 0.4
+        # Undo reloads the scene: look the outfit up again.
+        jacket = bpy.data.objects["Jacket"]
+        check(np.abs(fixture.world_positions(jacket) - before).max() < 1e-5 and "Base Body" not in bpy.data.objects and
+              "Source Body" not in bpy.data.collections,
+              "source body: one undo puts the outfit back, and nothing of the body file comes back")
+
+        # Adjust Last Operation: the operator's own Use Source Body, written back to the panel's setting.
+        fixture.select([jacket])
+        with env.override(sidebar):
+            result = bpy.ops.magic_fit.line_up('EXEC_DEFAULT', True, use_source_body=False)
+        yield 0.4
+        settings = bpy.context.scene.body_fit_brush
+        check(result == {'FINISHED'} and settings.lineup_use_source_body is False,
+              "source body off: lined up without it, and the panel's setting follows")
+        # From the same start: the plain result. The button's run must differ from it.
+        plain = fixture.world_positions(bpy.data.objects["Jacket"]).copy()
+        apart = np.abs(with_body - plain).max()
+        check(apart > 0.003, "source body: the button's run is fitted around the body, not the plain result "
+                             "({:.1f} mm apart)".format(1000 * apart))
+        settings.lineup_use_source_body = True
+    finally:
+        with_list(None)
 
 
 def run():

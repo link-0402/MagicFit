@@ -69,6 +69,7 @@ from .operators import (
     parse_matches,
     resize_key_name,
     resize_sizes,
+    source_body_note,
 )
 from .properties import COMING_MODES, WEIGHTS_TABS, picked_of
 
@@ -1669,6 +1670,12 @@ class VIEW3D_PT_line_up_sidebar(tabs.TabPanel, bpy.types.Panel):
             col.prop(settings, "lineup_stretch")
             col.prop(settings, "lineup_fit_shape")
             problem = check_lineup_ready(context)
+            sub = col.column()
+            sub.active = settings.lineup_fit_shape
+            sub.prop(settings, "lineup_use_source_body")
+            note = source_body_note(context, problem)
+            if note:
+                sub.label(text=note)
             summary = lineup_summary(context) if problem is None else None
         if problem is not None:
             col.box().label(text=problem, icon='ERROR')

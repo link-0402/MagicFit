@@ -611,6 +611,91 @@ def prims_only_blend(path):
         bpy.data.meshes.remove(data)
 
 
+BASE_THICKNESS = 0.95     # the base body's tubes against the FFXIV body's
+JACKET_THICKNESS = 1.045  # an outfit made on it: 10 % looser than the base
+
+
+def base_joints(lift=0.0, offset=(0.0, 0.0, 0.0), turn=0.0):
+    """Joints of a base body and of outfits made on it: the body's own size and pose, ``lift`` higher (a heeled
+    base), moved by ``offset`` and turned ``turn`` degrees about Z."""
+    return model_joints(offset=(offset[0], offset[1], offset[2] + lift), turn=turn)
+
+
+def _remove(objects):
+    datas = [obj.data for obj in objects]
+    for obj in objects:
+        bpy.data.objects.remove(obj)
+    for data in datas:
+        (bpy.data.armatures if isinstance(data, bpy.types.Armature) else bpy.data.meshes).remove(data)
+
+
+HAND_END_BONES = ("Hand End_L", "Hand End_R")  # bones of a base's rig that outfits made on it lack
+HAND_END = 0.015  # m: see `at_hand_end`
+
+
+def at_hand_end(points, joints, side):
+    """Which of ``points`` lie within HAND_END of the end of the hand of ``joints`` on ``side``, along the hand."""
+    end, wrist = np.asarray(joints["hand_end_" + side]), np.asarray(joints["wrist_" + side])
+    along = (end - wrist) / np.linalg.norm(end - wrist)
+    points = np.asarray(points, dtype=np.float64)
+    return (np.linalg.norm(points - end, axis=1) < 0.05) & ((end - points) @ along < HAND_END)
+
+
+def write_source_body_blend(path, lift=0.0, body_name="Base Body", posed=False, hand_ends=False):
+    """Save a stand-in for a VRChat base to ``path``: ``body_name`` (tubes BASE_THICKNESS as thick as the body's)
+    bent by and parented to "Armature", with a shape key at 0, and an outfit "Loose Outfit" on the same armature
+    that has more vertices than the body; with ``posed``, the armature saved with an arm bone turned; with
+    ``hand_ends``, a bone of HAND_END_BONES below each hand, which `build_on_base`'s rig lacks, with the body's
+    vertices at the hand's end (`at_hand_end`) weighted to it alone. Then remove them from the open file. Returns
+    the body's world positions and its faces, as made."""
+    joints = base_joints(lift)
+    vertices, faces, weights, _markers = build_humanoid(joints, VRC_BONES, thickness=BASE_THICKNESS)
+    extra = []
+    if hand_ends:
+        for side, name in zip(("l", "r"), HAND_END_BONES):
+            end, wrist = joints["hand_end_" + side], sided(VRC_BONES["wrist"], side)
+            extra.append((name, wrist, end, end + 0.3 * (end - joints["wrist_" + side])))
+            for index in np.flatnonzero(at_hand_end(vertices, joints, side)):
+                if set(weights[index]) == {wrist}:
+                    weights[index] = {name: 1.0}
+    body = mesh_object(body_name, vertices, faces, weights)
+    rig = armature_object("Armature", joints, VRC_BONES, bone_list(joints, VRC_BONES, extra=extra))
+    body.modifiers.new("Armature", 'ARMATURE').object = rig
+    body.parent = rig
+    body.shape_key_add(name="Basis", from_mix=False)
+    body.shape_key_add(name="Thicker", from_mix=False).value = 0.0
+    loose, loose_faces, loose_weights, _m = build_humanoid(joints, VRC_BONES, thickness=1.0)
+    wide, wide_faces, wide_weights, _m = build_humanoid(joints, VRC_BONES, thickness=1.05)
+    count = len(loose)
+    outfit = mesh_object("Loose Outfit", np.concatenate((loose, wide)),
+                         loose_faces + [tuple(i + count for i in face) for face in wide_faces],
+                         loose_weights + wide_weights)
+    outfit.modifiers.new("Armature", 'ARMATURE').object = rig
+    outfit.parent = rig
+    if posed:
+        rig.pose.bones["Arm_L"].rotation_mode = 'XYZ'
+        rig.pose.bones["Arm_L"].rotation_euler = (0.0, 0.6, 0.0)
+    bpy.data.libraries.write(path, {body, rig, outfit}, fake_user=True)
+    made = np.array(vertices, dtype=np.float64)
+    _remove([body, outfit, rig])
+    return made, faces
+
+
+def build_on_base(lift=0.0, offset=(0.0, 0.0, 0.0), turn=0.0, thickness=JACKET_THICKNESS, name="Jacket"):
+    """An outfit made on the base of `write_source_body_blend`: ``name`` (tubes ``thickness`` as thick as the
+    body's) on "<name> Armature", which has the base's bones at the base's places and a jiggle bone of its
+    own. Returns (model, armature, joints, markers, weights)."""
+    joints = base_joints(lift, offset, turn)
+    vertices, faces, weights, markers = build_humanoid(joints, VRC_BONES, thickness=thickness)
+    model = mesh_object(name, vertices, faces, weights)
+    extra = [("Skirt Jiggle", "Hips", joints["hips"] + np.array((0.0, -0.1, -0.1)),
+              joints["hips"] + np.array((0.0, -0.1, -0.25)))]
+    armature = armature_object(name + " Armature", joints, VRC_BONES, bone_list(joints, VRC_BONES, extra=extra))
+    model.modifiers.new("Armature", 'ARMATURE').object = armature
+    model.parent = armature
+    return model, armature, joints, markers, weights
+
+
 def root_prim(at=(0.0, 0.0, 0.0)):
     """The root prim of a Firestorm export: a 2 cm cube at the origin."""
     return box_prim("SL Root", (0.02, 0.02, 0.02), at)

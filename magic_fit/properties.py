@@ -1349,6 +1349,14 @@ class BodyFitBrushSettings(bpy.types.PropertyGroup):
         ),
         default=True,
     )
+    lineup_use_source_body: BoolProperty(
+        name="Use Source Body",
+        description=(
+            "Fit the clothes around the body they were made for, when that body is listed in Magic Fit's "
+            "preferences: they keep the room they had on it. Off: fit the model's own surface to the body"
+        ),
+        default=True,
+    )
 
 
 class TextureRelaxBrushSettings(bpy.types.PropertyGroup):

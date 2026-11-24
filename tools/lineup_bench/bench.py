@@ -1,6 +1,7 @@
 """The Line Up bench: lines a real model up with a body, with Fit Shape off and on, and prints what the easing
-pass (magic_fit/easing.py) did to the result, against the limits it has to keep. Not a test of the repository:
-the models are yours (see README.md). Run by run.ps1, inside Blender:
+pass (magic_fit/easing.py) did to the result, against the limits it has to keep. A model with a source body
+also takes the route with it (magic_fit/sourcebody.py). Not a test of the repository: the models are yours
+(see README.md). Run by run.ps1, inside Blender:
 
     bench.py -- <models.json> <out folder> <model> [--checkout PATH] [--deps PATH] [--stretch]
 
@@ -35,6 +36,14 @@ ROWS = (("edges over 1.5x", "over_1.5x"), ("edges over 2x", "over_2x"), ("edges 
         ("worst edge", "ratio_max"), ("uneven patches", "rings_over_0.25"), ("bends over 30 deg", "bends_over_30deg"),
         ("flipped folds", "flipped"), ("tear, mm", "tear_mm_max"), ("gap to the body, mm", "gap_mm_p50"),
         ("share over 5 mm inside", "inside_over_5mm_share"))
+# The route with a source body: its rows, the two fit measures (after the pass only), and the limits that are
+# a share to reach rather than a number to stay under.
+SOURCE_ROWS = (("edges over 1.5x", "over_1.5x"), ("edges over 2x", "over_2x"), ("edges under 0.67x", "under_0.67x"),
+               ("worst edge", "ratio_max"), ("uneven patches", "rings_over_0.25"),
+               ("bends over 30 deg", "bends_over_30deg"), ("flipped folds", "flipped"), ("tear, mm", "tear_mm_max"),
+               ("looseness kept within 2 mm", "kept_within_2mm"), ("chest front covered", "chest_front_covered"))
+AT_LEAST = ("kept_within_2mm", "chest_front_covered")
+NOTE_CALLS = 100      # calls of the panel's line timed after the first
 
 
 def arguments():
@@ -54,7 +63,7 @@ for folder in (HERE, ARGS.deps or os.path.join(ARGS.checkout, "deps"), ARGS.chec
 
 import magic_fit  # noqa: E402
 import metrics  # noqa: E402
-from magic_fit import easing, lineup  # noqa: E402
+from magic_fit import easing, lineup, operators, sourcebody  # noqa: E402
 
 
 def say(*parts):
@@ -138,6 +147,33 @@ def limb_lengths(points, weights):
     return lengths
 
 
+def clothes(meshes, sizes, tris):
+    """What the rows measure: the clothes without footwear, whole meshes. Returns per mesh whether it counts,
+    the stacked points that do, and the triangles among them (numbered within those points)."""
+    worn = np.array([not FOOTWEAR.search(obj.name) for obj in meshes])
+    if not worn.any():
+        worn[:] = True
+    inside = np.repeat(worn, sizes)
+    index = np.flatnonzero(inside)
+    remap = np.full(len(inside), -1, dtype=np.int64)
+    remap[index] = np.arange(len(index))
+    return worn, index, remap[tris[inside[tris].all(axis=1)]]
+
+
+def mesh_table(meshes, sizes, worn, settled):
+    """Print and return one row per mesh: whether it kept the eased result, and its uneven rings."""
+    rows = [{"name": obj.name, "vertices": sizes[k], "footwear": not bool(worn[k]), "kept": settled.kept[k],
+             "uneven": settled.uneven[k], "rings": settled.rings[k],
+             "share": settled.uneven[k] / settled.rings[k] if settled.rings[k] else 0.0}
+            for k, obj in enumerate(meshes)]
+    say("{:<44s}{:>9s}{:>7s}{:>8s}{:>8s}{:>8s}".format("mesh", "vertices", "eased", "uneven", "rings", "share"))
+    for mesh in rows:
+        say("{:<44s}{:>9d}{:>7s}{:>8d}{:>8d}{:>8.4f}".format(mesh["name"][:43], mesh["vertices"],
+                                                              "yes" if mesh["kept"] else "NO", mesh["uneven"],
+                                                              mesh["rings"], mesh["share"]))
+    return rows
+
+
 def run(data, name, stretch, fit):
     """One configuration. Returns its numbers; ``entry["over"]`` lists the limits and checks it missed."""
     model = data["models"][name]
@@ -204,15 +240,7 @@ def run(data, name, stretch, fit):
             entry["baseline_off_m"] = None
             say("baseline: the kept result has another shape, the kept numbers are only a guide")
 
-    # Measured on the clothes without footwear: whole meshes, and only triangles inside the set.
-    worn = np.array([not FOOTWEAR.search(obj.name) for obj in meshes])
-    if not worn.any():
-        worn[:] = True
-    inside = np.repeat(worn, sizes)
-    index = np.flatnonzero(inside)
-    remap = np.full(len(inside), -1, dtype=np.int64)
-    remap[index] = np.arange(len(index))
-    subset = remap[tris[inside[tris].all(axis=1)]]
+    worn, index, subset = clothes(meshes, sizes, tris)
     numbers = []
     for points in (before, after):
         row = metrics.structure(original[index], points[index], subset, scale)
@@ -251,18 +279,240 @@ def run(data, name, stretch, fit):
         if not ok:
             entry["over"].append(label)
 
-    entry["meshes"] = [{"name": obj.name, "vertices": sizes[k], "footwear": not bool(worn[k]), "kept": settled.kept[k],
-                        "uneven": settled.uneven[k], "rings": settled.rings[k],
-                        "share": settled.uneven[k] / settled.rings[k] if settled.rings[k] else 0.0}
-                       for k, obj in enumerate(meshes)]
-    say("{:<44s}{:>9s}{:>7s}{:>8s}{:>8s}{:>8s}".format("mesh", "vertices", "eased", "uneven", "rings", "share"))
-    for mesh in entry["meshes"]:
-        say("{:<44s}{:>9d}{:>7s}{:>8d}{:>8d}{:>8.4f}".format(mesh["name"][:43], mesh["vertices"],
-                                                              "yes" if mesh["kept"] else "NO", mesh["uneven"],
-                                                              mesh["rings"], mesh["share"]))
+    entry["meshes"] = mesh_table(meshes, sizes, worn, settled)
     weights = np.concatenate(result.mesh_parts)
     entry["limbs"] = {"before": limb_lengths(before, weights), "after": limb_lengths(after, weights)}
     entry["stretches"] = {part: float(factor) for part, factor in result.solution.stretches.items()}
+    return entry
+
+
+def read_bodies(data):
+    """The body files of ``"bodies"``, each read as the preferences read it (a sourcebody.Listed)."""
+    return [sourcebody.Listed(item["file"], item.get("mesh", ""), sourcebody.read_file(item["file"], item.get("mesh", "")))
+            for item in data.get("bodies", ())]
+
+
+def time_note(meshes, body, bodies):
+    """The line under Line Up's Use Source Body (`operators.source_body_note`) for the model as imported, with
+    ``bodies`` listed and read: (its text, the first call's seconds, the mean seconds of NOTE_CALLS calls after)."""
+    if not hasattr(bpy.types.WindowManager, "mf_bench_source_bodies"):
+        bpy.types.WindowManager.mf_bench_source_bodies = bpy.props.PointerProperty(
+            type=magic_fit.preferences.SourceBodies)
+    listed = bpy.context.window_manager.mf_bench_source_bodies
+    listed.entries.clear()
+    for item in bodies:
+        entry = listed.entries.add()
+        entry.path, entry.mesh = item.path, item.mesh
+        entry.read = sourcebody.to_text(item.found, item.path, item.mesh)
+    for obj in bpy.context.view_layer.objects:
+        obj.select_set(obj in meshes)
+    bpy.context.scene.magic_fit.target = body
+    bpy.context.scene.body_fit_brush.lineup_fit_shape = True
+    real = sourcebody.settings
+    sourcebody.settings = lambda: bpy.context.window_manager.mf_bench_source_bodies
+    try:
+        started = time.perf_counter()
+        text = operators.source_body_note(bpy.context)
+        first = time.perf_counter() - started
+        started = time.perf_counter()
+        for _call in range(NOTE_CALLS):
+            operators.source_body_note(bpy.context)
+        mean = (time.perf_counter() - started) / NOTE_CALLS
+    finally:
+        sourcebody.settings = real
+    return text, first, mean
+
+
+def run_source(data, name, stretch):
+    """The route with a source body, as the operator takes it, with Fit Shape on. Returns its numbers;
+    ``entry["over"]`` lists the limits and checks it missed. With Stretch Limbs on, the model's limits are printed
+    but not held. For a model marked ``report_only``, a model that gets no body, a body pair Resize refuses, or a
+    miss of the tear or the written check, is a result, not a miss; any other failure of the route is a miss."""
+    model = data["models"][name]
+    source = model["source"]
+    report_only = bool(source.get("report_only"))
+    limits = source.get("limits", {})
+    load_scene(data)
+    meshes, armature = import_model(model)
+    body = bpy.data.objects[data["body"]]
+    entry = {"stretch": stretch, "fit": True, "source": True, "over": []}
+    say("\n== {:s}: with a source body, Fit Shape on, Stretch Limbs {:s} ==".format(name, "on" if stretch else "off"))
+    # A key that is no row's is a mistake in models.json, not a result: a miss also for a model that gets no body.
+    known = {key for _label, key in SOURCE_ROWS} | {"seconds"}
+    for key in limits:
+        if key not in known:
+            say("  OVER   unknown limit '{:s}'".format(key))
+            entry["over"].append("unknown limit '{:s}'".format(key))
+
+    def stop(text):
+        say(text)
+        entry["result"] = text
+        if not report_only:
+            entry["over"].append(text)
+        return entry
+
+    bodies = read_bodies(data)
+    if not stretch:
+        # Before anything else asks for the rig's joints, so the first call works them out.
+        text, first, mean = time_note(meshes, body, bodies)
+        entry["note"] = {"text": text, "first_seconds": first, "mean_seconds": mean}
+        say("the panel's line: {!r}, the first call {:.2f} ms, then {:.3f} ms a call (mean of {:d})".format(
+            text, 1000.0 * first, 1000.0 * mean, NOTE_CALLS))
+    joints = sourcebody.model_joints(armature)
+    if joints is None:
+        return stop("no source body for this model ({:s})".format(
+            "a top or a bottom" if sourcebody.model_joints(armature, whole=False) is not None else "no joints of its own"))
+    for item in bodies:
+        found = sourcebody.match(joints, item.found)
+        say("body file {:s}: {:s}, {:s}".format(os.path.basename(item.path), item.found.text,
+                                               "the worst joint {:.2f} mm off".format(1000.0 * found.worst)
+                                               if found is not None else "no match"))
+    choice = sourcebody.choose(armature, bodies)
+    if choice is None:
+        return stop("no listed body matches this model")
+    file = os.path.basename(choice.listed.path)
+    entry["matched"] = {"file": file, "worst_mm": 1000.0 * choice.match.worst}
+    say("matched {:s}, the worst joint {:.2f} mm off".format(file, 1000.0 * choice.match.worst))
+    if file != source.get("expect"):
+        text = "matched {:s}, not {:s}".format(file, str(source.get("expect")))
+        say("  OVER   " + text)
+        entry["over"].append(text)
+        return entry
+
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    positions = [lineup.mesh_positions(obj) for obj in meshes]
+    sizes = [len(points) for points in positions]
+    offsets = np.cumsum([0] + sizes)
+    original = np.concatenate(positions)
+    tris = np.concatenate([lineup.mesh_tris(obj) + offsets[k] for k, obj in enumerate(meshes)])
+    body_points, body_tris = lineup.body_surface(body, depsgraph)
+
+    # The field (seams closed), kept the way the run above times easing.ease: sourcebody.fit calls carry through the
+    # module.
+    field, real = {}, sourcebody.carry
+
+    def carry(*args, **kwargs):
+        began = time.perf_counter()
+        try:
+            field["points"] = real(*args, **kwargs)
+            return field["points"]
+        finally:
+            field["seconds"] = time.perf_counter() - began
+
+    sourcebody.carry = carry
+    try:
+        started = time.perf_counter()
+        with sourcebody.loaded(choice.listed.path, choice.listed.mesh) as load:
+            sourcebody.place(load, choice.match.placement)
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            result = lineup.plan(meshes, armature, body, depsgraph, stretch=stretch, fit=True, reference=load.body)
+            planned = time.perf_counter() - started
+            settled = sourcebody.fit(result, body, depsgraph, choice.listed.found.body)
+            # What the measures need of the body as loaded and placed, and of the bones stage: not timed.
+            began = time.perf_counter()
+            source_points, source_tris = lineup.mesh_positions(load.body), lineup.mesh_tris(load.body)
+            lined = lineup.reference_positions(result)
+            before = np.concatenate(lineup.moved_positions(result))
+            result.reference = None
+            aside = time.perf_counter() - began
+        lineup.write_meshes(result)
+        total = time.perf_counter() - started - aside
+    except Exception as error:
+        text = "the route failed: {:s}: {:s}".format(type(error).__name__, str(error))
+        if isinstance(error, sourcebody.Refused):
+            return stop(text)
+        # Anything else is a defect, not a result: a miss for every model.
+        traceback.print_exc()
+        say(text)
+        entry["result"] = text
+        entry["over"].append(text)
+        return entry
+    finally:
+        sourcebody.carry = real
+    scale = float(result.solution.scale)
+    carried, after = field["points"], settled.positions
+    written = float(np.abs(np.concatenate([lineup.mesh_positions(obj) for obj in meshes]) - after).max())
+    entry.update({"how": result.how, "scale": scale, "written_off_m": written,
+                  "seconds": {"total": total, "loading_and_planning": planned, "field": field["seconds"],
+                              "pass": settled.seconds, "rest": total - planned - field["seconds"] - settled.seconds}})
+    say("{:d} meshes, {:d} points, joints from {:s}, {:.1f} % of its size".format(
+        len(meshes), len(original), result.how, 100.0 * scale))
+    say("written as worked out: {:.4f} mm off".format(1000.0 * written))
+
+    if not stretch:
+        # Information only: the kept arrays came from the spike, whose body triangles were taken after it moved.
+        # They stack the meshes in the order bpy.data lists them (by name, ignoring case), not in this bench's.
+        rank = {obj.name: k for k, obj in enumerate(meshes)}
+        listed = np.concatenate([np.arange(offsets[rank[obj.name]], offsets[rank[obj.name] + 1])
+                                 for obj in bpy.data.objects if obj.name in rank])
+        for stage, points in (("bones", before), ("field", carried)):
+            path = os.path.join(os.path.dirname(ARGS.models), "baseline", "source_{:s}_{:s}.npy".format(name, stage))
+            if os.path.exists(path):
+                kept = np.load(path).astype(np.float64)
+                off = (float(np.linalg.norm(kept - points[listed], axis=1).max()) if kept.shape == points.shape
+                       else None)
+                entry["baseline_{:s}_off_m".format(stage)] = off
+                say("baseline: the {:s} is {:s} from the kept array".format(
+                    "bones stage" if stage == "bones" else "field",
+                    "{:.4f} mm".format(1000.0 * off) if off is not None else "of another shape, and so far"))
+
+    # Measured on the clothes without footwear: the bones stage with the body, the field, and the pass.
+    worn, index, subset = clothes(meshes, sizes, tris)
+    numbers = [metrics.structure(original[index], points[index], subset, scale) for points in (before, carried, after)]
+    numbers[2].update(metrics.Looseness(original[index], scale, source_points, source_tris, body_points,
+                                        body_tris).measure(after[index]))
+    numbers[2].update(metrics.Coverage(source_points, source_tris, lined, original[index], subset, body_points,
+                                       body_tris).measure(after[index], subset))
+    entry["bones"], entry["field"], entry["after"] = numbers
+    spike, emulated = source.get("spike", {}), source.get("emulated_70d6089", {})
+    say("{:<28s}{:>12s}{:>10s}{:>10s}{:>10s}{:>10s}{:>10s}".format("", "bones stage", "field", "after", "limit",
+                                                                    "spike", "70d6089"))
+    for label, key in SOURCE_ROWS:
+        say("{:<28s}{:>12s}{:>10s}{:>10s}{:>10s}{:>10s}{:>10s}".format(
+            label, *(number(row.get(key)) for row in numbers), number(limits.get(key)), number(spike.get(key)),
+            number(emulated.get(key))))
+    say("chest front: {:d} spots; looseness over {:d} points near the source body".format(
+        numbers[2]["chest_front_spots"], numbers[2]["near_vertices"]))
+    seconds = entry["seconds"]
+    say("seconds: {:.2f} (loading and planning {:.2f}, the field {:.2f}, the pass {:.2f}, the rest {:.2f}){:s}".format(
+        total, planned, seconds["field"], seconds["pass"], seconds["rest"],
+        "   spike: {:.2f}".format(spike["seconds"]) if "seconds" in spike else ""))
+
+    held = []
+    if stretch:
+        # The limits were set with Stretch Limbs off. With it on, only the tear and the meshes showing what was
+        # worked out are held to one.
+        if limits:
+            say("the limits were set with Stretch Limbs off: with it on, only the tear and the meshes showing what "
+                "was worked out are held to one")
+    else:
+        for label, key in SOURCE_ROWS:
+            if key in limits:
+                value = numbers[2].get(key)
+                ok = value is not None and (value >= limits[key] if key in AT_LEAST else value <= limits[key])
+                held.append((label, ok, value, limits[key], "at least" if key in AT_LEAST else "at most"))
+        if "seconds" in limits:
+            held.append(("seconds", total <= limits["seconds"], total, limits["seconds"], "at most"))
+    # Held for every row, with limits or without, Stretch Limbs on or off.
+    always = [("the meshes show what was worked out, mm", written < WRITTEN, 1000.0 * written, 1000.0 * WRITTEN,
+               "under"),
+              ("tear over the bones stage's, mm", numbers[2]["tear_mm_max"] <= numbers[0]["tear_mm_max"] + TEAR,
+               numbers[2]["tear_mm_max"] - numbers[0]["tear_mm_max"], TEAR, "at most")]
+    entry["limits"] = [{"limit": label, "inside": bool(ok), "value": value, "bound": bound}
+                       for label, ok, value, bound, _how in held + always]
+    for checks, missed in ((held, True), (always, not report_only)):
+        for label, ok, value, bound, how in checks:
+            say("  {:<7s}{:s}: {:s} ({:s} {:s})".format("inside" if ok else "OVER", label, number(value), how,
+                                                        number(bound)))
+            if not ok and missed:
+                entry["over"].append(label)
+    if not limits:
+        say("no limits for this model: its rows are numbers only")
+
+    entry["meshes"] = mesh_table(meshes, sizes, worn, settled)
+    dropped = [obj.name for k, obj in enumerate(meshes) if not settled.kept[k]]
+    entry["dropped"] = dropped
+    say("dropped by the check (they keep the field's result): {:s}".format(", ".join(dropped) if dropped else "none"))
     return entry
 
 
@@ -294,20 +544,31 @@ def main():
         with open(os.path.join(ARGS.out, ARGS.model + ".json"), "w", encoding="utf-8") as handle:
             json.dump(plain(report), handle, indent=1)
 
-    configurations = [("fit_off", False, False), ("fit_on", False, True)]
-    if ARGS.stretch:
-        configurations.append(("stretch_on", True, True))
-    for tag, stretch, fit in configurations:
+    model = data["models"][ARGS.model]
+    # (tag, Stretch Limbs, Fit Shape, with the source body)
+    configurations = []
+    if model.get("plain", True):
+        configurations += [("fit_off", False, False, False), ("fit_on", False, True, False)]
+        if ARGS.stretch:
+            configurations.append(("stretch_on", True, True, False))
+    if "source" in model:
+        configurations.append(("source", False, True, True))
+        if ARGS.stretch:
+            configurations.append(("source_stretch", True, True, True))
+    if not configurations:
+        say("\n{:s}: nothing to run (\"plain\" is false and there is no \"source\" block)".format(ARGS.model))
+        over.append("nothing to run")
+    for tag, stretch, fit, source in configurations:
         try:
-            entry = run(data, ARGS.model, stretch, fit)
+            entry = run_source(data, ARGS.model, stretch) if source else run(data, ARGS.model, stretch, fit)
         except Exception:
             entry = {"error": traceback.format_exc(), "over": ["the run failed"]}
             say(entry["error"])
         report["configurations"][tag] = entry
         over += ["{:s}: {:s}".format(tag, what) for what in entry["over"]]
         write()
-    stretched, unstretched = report["configurations"].get("stretch_on"), report["configurations"]["fit_on"]
-    if stretched and "limbs" in stretched and "limbs" in unstretched:
+    stretched, unstretched = report["configurations"].get("stretch_on"), report["configurations"].get("fit_on")
+    if stretched and unstretched and "limbs" in stretched and "limbs" in unstretched:
         shares = take_back(unstretched, stretched)
         report["take_back"] = shares
         say("\nStretch Limbs: what the pass took back of each limb's stretch (limbs it made at least "

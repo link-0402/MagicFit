@@ -2265,6 +2265,28 @@ def mesh_weights(obj, names):
     return Weights(len(obj.data.vertices), names, vertex, group, weight)
 
 
+def _fill_unweighted(weights, points):
+    """``weights`` (a Weights of ``points``) with each point that has none given those of the nearest point that
+    has some; ``weights`` itself when every point has some, or none has."""
+    weighted = np.bincount(weights.vertex, minlength=weights.count) > 0
+    empty = np.flatnonzero(~weighted)
+    if not len(empty) or not weighted.any():
+        return weights
+    have = np.flatnonzero(weighted)
+    tree = KDTree(len(have))
+    for k, index in enumerate(have):
+        tree.insert(points[index], k)
+    tree.balance()
+    nearest = have[[tree.find(points[index])[1] for index in empty]]
+    order = np.argsort(weights.vertex, kind="stable")
+    start = np.searchsorted(weights.vertex[order], nearest, side="left")
+    stop = np.searchsorted(weights.vertex[order], nearest, side="right")
+    picks = order[np.concatenate([np.arange(a, b) for a, b in zip(start, stop)])]
+    return Weights(weights.count, weights.names, np.concatenate((weights.vertex, np.repeat(empty, stop - start))),
+                   np.concatenate((weights.group, weights.group[picks])),
+                   np.concatenate((weights.weight, weights.weight[picks])))
+
+
 def mesh_tris(obj):
     mesh = obj.data
     mesh.calc_loop_triangles()
@@ -2334,10 +2356,13 @@ class Plan:
     with each mesh's group weights (``mesh_weights``) and small loose parts that keep their shape
     (``mesh_rigid``: a label per point, -1 for none). After `ease`, an extra move per mesh that
     `write_meshes` adds after the plan's own (``mesh_shift``: a row per point, in world space; empty for
-    none), and what the easing decided (``eased``, an easing.Settled)."""
+    none), and what the easing decided (``eased``, an easing.Settled). A ``reference`` mesh (a source body),
+    if given, is planned after ``meshes`` (its rows of ``mesh_parts``, ``mesh_weights`` and ``mesh_rigid`` at
+    index ``len(meshes)``) but never written or eased."""
 
     def __init__(self):
         self.meshes = []
+        self.reference = None
         self.armature = None
         self.move_armature = False
         self.mesh_parts = []
@@ -2355,11 +2380,15 @@ class Plan:
         self.target_joints = {}
 
 
-def plan(meshes, armature, body, depsgraph, stretch=True, fit=False):
+def plan(meshes, armature, body, depsgraph, stretch=True, fit=False, reference=None):
     """Work out how to line up a model (``meshes`` bent by ``armature``, which can be None) with
-    ``body``, and with ``fit`` how to fit its shape (`fit_shape`). Raises LineUpError when it can't."""
+    ``body``, and with ``fit`` how to fit its shape (`fit_shape`). A ``reference`` mesh standing where the
+    model stands (the body it was made on) joins the plan as if it were the last of ``meshes``, but isn't
+    one of them, and its vertices without weight in the model's groups take the weights of the nearest that
+    have some: see `reference_positions`. Raises LineUpError when it can't."""
     result = Plan()
-    result.meshes, result.armature = list(meshes), armature
+    result.meshes, result.armature, result.reference = list(meshes), armature, reference
+    every = list(meshes) + ([reference] if reference is not None else [])
     target, body_armature = body_rig(body, depsgraph)
     result.target_joints = target
     surface = None
@@ -2372,16 +2401,19 @@ def plan(meshes, armature, body, depsgraph, stretch=True, fit=False):
         guessed = rig[3]
     named_bones = deforming is not None and has_half(deforming)
     if named_bones:
-        names = sorted({group.name for obj in meshes for group in obj.vertex_groups if group.name in deforming})
+        names = sorted({group.name for obj in every for group in obj.vertex_groups if group.name in deforming})
     else:
-        names = sorted({group.name for obj in meshes for group in obj.vertex_groups})
+        names = sorted({group.name for obj in every for group in obj.vertex_groups})
     sets, positions, tris, first = [], [], [], 0
-    for obj in meshes:
+    for obj in every:
         sets.append(mesh_weights(obj, names))
         points = mesh_positions(obj)
         positions.append(points)
         tris.append(mesh_tris(obj) + first)
         first += len(points)
+    if reference is not None:
+        # Its vertices weighted only to bones the model's rig lacks would stay behind with the torso.
+        sets[-1] = _fill_unweighted(sets[-1], positions[-1])
     weights = Weights.stack(names, sets)
     points = np.concatenate(positions) if positions else np.zeros((0, 3))
     tris = np.concatenate(tris) if tris else np.zeros((0, 3), dtype=np.int64)
@@ -2583,11 +2615,17 @@ def moved_positions(result):
     return [_moved(mesh_positions(obj), *_mesh_move(result, k)) for k, obj in enumerate(result.meshes)]
 
 
-def ease(result, body, depsgraph):
+def reference_positions(result):
+    """Where the Plan's own move puts its ``reference`` as shown (`mesh_positions`), in world space."""
+    return _moved(mesh_positions(result.reference), *_mesh_move(result, len(result.meshes)))
+
+
+def ease(result, body, depsgraph, fitted=None):
     """Work out the Plan's extra move: its meshes as lined up, with rows that came out stretched or squashed
     eased back toward the shape they had as made (`easing.settle`), their vertices sliding along the skin of
     ``body``. Sets ``mesh_shift``, which `write_meshes` then adds, and ``eased``, an easing.Settled, which
-    it returns. Needs SciPy (`easing.unavailable`)."""
+    it returns. Needs SciPy (`easing.unavailable`). With ``fitted`` (stacked positions in the Plan's order),
+    the pass eases those instead of where the bones stage put the meshes; ``mesh_shift`` is still from there."""
     original = [mesh_positions(obj) for obj in result.meshes]
     moved = [_moved(points, *_mesh_move(result, k)) for k, points in enumerate(original)]
     sizes = [len(points) for points in original]
@@ -2598,7 +2636,9 @@ def ease(result, body, depsgraph):
         return np.concatenate(arrays) if arrays else empty
 
     body_points, body_tris = body_surface(body, depsgraph)
-    settled = easing.settle(stacked(original, np.zeros((0, 3))), stacked(moved, np.zeros((0, 3))),
+    if fitted is None:
+        fitted = stacked(moved, np.zeros((0, 3)))
+    settled = easing.settle(stacked(original, np.zeros((0, 3))), fitted,
                             stacked(tris, np.zeros((0, 3), dtype=np.int64)), sizes, result.solution.scale,
                             body_points, easing.vertex_normals(body_points, body_tris))
     result.mesh_shift = [settled.positions[a:b] - moved[k] for k, (a, b) in enumerate(zip(offsets[:-1], offsets[1:]))]

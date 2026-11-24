@@ -26,12 +26,21 @@
 
 .PARAMETER Stretch
     Also runs Stretch Limbs on (with Fit Shape) and prints how much of each limb's stretch the pass took back.
+    A model with a source body also takes that route with Stretch Limbs on.
+
+.PARAMETER RigMatches
+    -Matches: runs matches.py instead of the bench, in one Blender: for every .fbx under the "rigs" folder of
+    models.json, which body file of "bodies" its joints match, and whether Line Up would use it. Output in
+    <Out>\matches.log.
 
 .EXAMPLE
     .\tools\lineup_bench\run.ps1
 
 .EXAMPLE
     .\tools\lineup_bench\run.ps1 -Only first,second -Stretch
+
+.EXAMPLE
+    .\tools\lineup_bench\run.ps1 -Matches
 #>
 [CmdletBinding()]
 param(
@@ -40,6 +49,8 @@ param(
     [string] $Data = '',
     [string] $Checkout = '',
     [switch] $Stretch,
+    # Not $Matches: PowerShell keeps the results of -match in that variable.
+    [Alias('Matches')] [switch] $RigMatches,
     [string] $BlenderPath = ''
 )
 
@@ -59,12 +70,6 @@ $Out = (Resolve-Path $Out).Path
 $deps = Join-Path $Checkout 'deps'
 if (-not (Test-Path $deps)) { $deps = Join-Path $root 'deps' }
 
-$names = @((Get-Content $models -Raw | ConvertFrom-Json).models.PSObject.Properties.Name)
-$missed = @($Only | Where-Object { $names -notcontains $_ })
-if ($missed) { throw "No model named $($missed -join ', ') in $models." }
-if ($Only.Count) { $names = @($names | Where-Object { $Only -contains $_ }) }
-
-$script = Join-Path $here 'bench.py'
 $wrapper = Join-Path $HOME '.claude\hooks\blender-run.ps1'
 if (-not (Test-Path $wrapper)) {
     $wrapper = ''
@@ -76,21 +81,19 @@ if (-not (Test-Path $wrapper)) {
     New-Item -ItemType Directory -Force $benchProfile | Out-Null
 }
 
-$failed = @()
-foreach ($name in $names) {
+# Runs $file inside Blender with $arguments, its output to the console and to <Out>\<name>.log; sets $script:code.
+function Invoke-Blender([string] $file, [string[]] $arguments, [string] $name) {
     $log = Join-Path $Out "$name.log"
-    $arguments = @($models, $Out, $name, '--checkout', $Checkout, '--deps', $deps)
-    if ($Stretch) { $arguments += '--stretch' }
     if ($wrapper) {
-        & $wrapper -Script $script -Version 5.2 -TimeoutMinutes 30 -- @arguments *>&1 | Tee-Object -FilePath $log
-        $code = $LASTEXITCODE
-        if ($code -eq 98) {
+        & $wrapper -Script $file -Version 5.2 -TimeoutMinutes 30 -- @arguments *>&1 | Tee-Object -FilePath $log
+        $script:code = $LASTEXITCODE
+        if ($script:code -eq 98) {
             Write-Host "Stopped at ${name}: the wrapper says your extensions' wheels changed during the run (see above)."
             exit 98
         }
     } else {
         # Only this Blender gets the bench profile: one started later from this session keeps yours.
-        $quoted = @('-b', '--factory-startup', '--python-exit-code', '1', '--python', $script, '--') + $arguments |
+        $quoted = @('-b', '--factory-startup', '--python-exit-code', '1', '--python', $file, '--') + $arguments |
             ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }
         $userResources = $env:BLENDER_USER_RESOURCES
         $env:BLENDER_USER_RESOURCES = $benchProfile
@@ -101,8 +104,27 @@ foreach ($name in $names) {
             $env:BLENDER_USER_RESOURCES = $userResources
         }
         Get-Content $log
-        $code = $process.ExitCode
+        $script:code = $process.ExitCode
     }
+}
+
+if ($RigMatches) {
+    Invoke-Blender (Join-Path $here 'matches.py') @($models, '--checkout', $Checkout, '--deps', $deps) 'matches'
+    Write-Host ''
+    Write-Host "Results in $Out"
+    exit $code
+}
+
+$names = @((Get-Content $models -Raw | ConvertFrom-Json).models.PSObject.Properties.Name)
+$missed = @($Only | Where-Object { $names -notcontains $_ })
+if ($missed) { throw "No model named $($missed -join ', ') in $models." }
+if ($Only.Count) { $names = @($names | Where-Object { $Only -contains $_ }) }
+
+$failed = @()
+foreach ($name in $names) {
+    $arguments = @($models, $Out, $name, '--checkout', $Checkout, '--deps', $deps)
+    if ($Stretch) { $arguments += '--stretch' }
+    Invoke-Blender (Join-Path $here 'bench.py') $arguments $name
     if ($code -ne 0) { $failed += $name }
 }
 Write-Host ''

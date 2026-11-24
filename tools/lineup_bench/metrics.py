@@ -1,5 +1,5 @@
 """The Line Up bench's measures: how much a mesh's structure changed between two sets of positions, and how it
-sits on the body. numpy only, except `gap_stats`, which needs Blender's mathutils.
+sits on the body. numpy only, except `gap_stats`, `Looseness` and `Coverage`, which need Blender's mathutils.
 
 They are written out here on their own, not taken from the add-on, so the bench checks the add-on's numbers.
 They weld and count edges at the size the model was imported at, as the limits were set; the add-on's own
@@ -147,3 +147,100 @@ def gap_stats(points, body_points, body_tris, reach=0.10, samples=20000, seed=0)
         return {"gap_mm_p50": None, "inside_over_5mm_share": None, "near": 0}
     return {"gap_mm_p50": float(np.median(np.abs(signed))) * 1000.0,
             "inside_over_5mm_share": float((signed < -0.005).mean()), "near": int(len(signed))}
+
+
+def _tree(points, tris):
+    from mathutils.bvhtree import BVHTree
+
+    return BVHTree.FromPolygons([tuple(float(c) for c in point) for point in np.asarray(points)],
+                                [tuple(int(k) for k in tri) for tri in np.asarray(tris).reshape(-1, 3)])
+
+
+def _signed(points, tree, reach):
+    """Each point's distance (m) out of the surface of ``tree`` (negative inside), nan where none is within
+    ``reach``."""
+    from mathutils import Vector
+
+    out = np.full(len(points), np.nan)
+    for k, point in enumerate(np.asarray(points, dtype=np.float64).reshape(-1, 3)):
+        location, normal, _index, _distance = tree.find_nearest(Vector(point), reach)
+        if location is not None:
+            out[k] = (Vector(point) - location).dot(normal)
+    return out
+
+
+def _vertex_normals(points, tris):
+    points = np.asarray(points, dtype=np.float64)
+    tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+    faces = np.cross(points[tris[:, 1]] - points[tris[:, 0]], points[tris[:, 2]] - points[tris[:, 0]])
+    normals = np.zeros_like(points)
+    for k in range(3):
+        np.add.at(normals, tris[:, k], faces)
+    return normals / np.maximum(np.linalg.norm(normals, axis=1), 1e-20)[:, None]
+
+
+class Looseness:
+    """Whether clothes keep the room they had on their own body, now on the target body. Built from the
+    clothes as made (``original``), Line Up's ``scale``, the source body as made and the target body; of the
+    points within ``near`` (m) of the source body, `measure` compares their distance to the target body (looked
+    for within 0.25 m) with their distance to the source body times ``scale``."""
+
+    def __init__(self, original, scale, source_points, source_tris, target_points, target_tris, near=0.05):
+        self.scale = float(scale)
+        before = _signed(original, _tree(source_points, source_tris), near)
+        self.close = np.flatnonzero(np.isfinite(before))
+        self.before = before[self.close]
+        self.target = _tree(target_points, target_tris)
+
+    def measure(self, result):
+        """``near_vertices``: the near points the target body is found for; ``kept_within_2mm``: the share of
+        them whose distance changed by at most 2 mm (None without one)."""
+        after = _signed(np.asarray(result, dtype=np.float64).reshape(-1, 3)[self.close], self.target, 0.25)
+        found = np.isfinite(after)
+        if not found.any():
+            return {"near_vertices": 0, "kept_within_2mm": None}
+        change_mm = (after[found] - self.before[found] * self.scale) * 1000.0
+        return {"near_vertices": int(found.sum()), "kept_within_2mm": float((np.abs(change_mm) <= 2.0).mean())}
+
+
+class Coverage:
+    """Where the clothes covered their own body as made, and whether the target body is still covered there.
+
+    A vertex of the source body counts as covered when a ray from it along its normal meets the clothes as made
+    within ``reach`` (m). Its spot on the target is the target's point nearest to where the vertex lies in
+    ``source_lined`` (the source body as lined up), within 0.05 m. The chest front is the spots 1.13 to 1.32 m
+    high, within 0.17 m of the middle, where the target's normal points forward (y under -0.2)."""
+
+    def __init__(self, source_points, source_tris, source_lined, original, tris, target_points, target_tris,
+                 reach=0.04):
+        from mathutils import Vector
+
+        self.reach = reach
+        source_points = np.asarray(source_points, dtype=np.float64).reshape(-1, 3)
+        normals = _vertex_normals(source_points, source_tris)
+        cloth = _tree(original, tris)
+        target = _tree(target_points, target_tris)
+        spots, facing = [], []
+        for point, normal, lined in zip(source_points, normals, np.asarray(source_lined, dtype=np.float64).reshape(-1, 3)):
+            if cloth.ray_cast(Vector(point + 0.0005 * normal), Vector(normal), reach)[0] is None:
+                continue
+            location, target_normal, _index, _distance = target.find_nearest(Vector(lined), 0.05)
+            if location is not None:
+                spots.append(tuple(location))
+                facing.append(tuple(target_normal))
+        spots = np.array(spots, dtype=np.float64).reshape(-1, 3)
+        facing = np.array(facing, dtype=np.float64).reshape(-1, 3)
+        chest = ((spots[:, 2] >= 1.13) & (spots[:, 2] <= 1.32) & (np.abs(spots[:, 0]) <= 0.17) & (facing[:, 1] < -0.2))
+        self.spots, self.facing = spots[chest], facing[chest]
+
+    def measure(self, result, tris):
+        """``chest_front_spots``: the chest front's spots; ``chest_front_covered``: the share of them a ray along
+        the target's normal still meets the clothes at, in ``result`` (None without a spot)."""
+        from mathutils import Vector
+
+        if not len(self.spots):
+            return {"chest_front_spots": 0, "chest_front_covered": None}
+        cloth = _tree(result, tris)
+        still = [cloth.ray_cast(Vector(spot + 0.0005 * normal), Vector(normal), self.reach)[0] is not None
+                 for spot, normal in zip(self.spots, self.facing)]
+        return {"chest_front_spots": int(len(self.spots)), "chest_front_covered": float(np.mean(still))}

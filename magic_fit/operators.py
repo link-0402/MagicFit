@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import math
+import os
 import time
+import traceback
 
 import bmesh
 import bpy
@@ -16,7 +18,7 @@ from mathutils.geometry import intersect_line_line, intersect_line_plane
 
 from . import (api, connecting, earring, easing, facedata, facing, fitting, goals, hairing, hairlineup, hairrig, heeling,
                lineup, mending, moving, painting, refining, relaxing, resizing, secondlife, sizing, skirting, sliders,
-               smoothing, squishing, straighten, tabs)
+               smoothing, sourcebody, squishing, straighten, tabs)
 from .cplus import rig as cplus_rig
 from .properties import COMING_MODES, SQUISH_PRESETS, sync_sizes
 from .robust_transfer import dependencies
@@ -789,6 +791,34 @@ def lineup_summary(context):
     if armatures:
         return "{:s} of '{:s}'".format(count, armatures[0].name)
     return count
+
+
+def source_body_note(context, problem=UNREAD):
+    """The line under Line Up's Use Source Body: the listed body Line Up would fit the model around, or why
+    none; None when Line Up isn't ready or the model is a Second Life import. ``problem`` is what
+    `check_lineup_ready` gave, when the caller has it already."""
+    if problem is UNREAD:
+        problem = check_lineup_ready(context)
+    if problem is not None:
+        return None
+    meshes, armatures = lineup_model(context)
+    if secondlife.import_state(meshes) == 'IMPORT':
+        return None
+    if not context.scene.body_fit_brush.lineup_fit_shape:
+        return "Needs Fit Shape"
+    missing = easing.unavailable()
+    if missing is not None:
+        return missing
+    bodies = sourcebody.listed()
+    if not bodies:
+        return "None listed in Magic Fit's preferences"
+    # Reading a file can change which body is taken, so none is named before.
+    if any(item.found is None for item in bodies):
+        return "Read when Line Up runs"
+    choice = sourcebody.choose(armatures[0] if armatures else None, bodies)
+    if choice is not None:
+        return "'{:s}' from {:s}".format(choice.listed.found.body, os.path.basename(choice.listed.path))
+    return "No source body for this model"
 
 
 def hair_lineup_model(context):
@@ -4286,18 +4316,44 @@ def edit_rest_pose(operator, context, armature, move):
         armature.hide_viewport = hidden[1]
 
 
-def ease_notes(settled, names):
+def ease_notes(settled, names, fitted=False):
     """What Line Up reports about its easing pass (``settled``, an easing.Settled, for the meshes ``names`` in
-    the plan's order), as (level, text) pairs: the meshes left as lined up, then those with uneven patches
-    left."""
+    the plan's order), as (level, text) pairs: the meshes left as lined up (with ``fitted``: as fitted around a
+    source body), then those with uneven patches left."""
     notes = []
     left = ["'{:s}'".format(name) for name, kept in zip(names, settled.kept) if not kept]
     if left:
-        notes.append(('INFO', "Left as lined up, easing would not have improved it: {:s}".format(", ".join(left))))
+        notes.append(('INFO', "{:s}, easing would not have improved it: {:s}".format(
+            "Fitted but not eased" if fitted else "Left as lined up", ", ".join(left))))
     uneven = ["'{:s}'".format(name) for name, count, rings in zip(names, settled.uneven, settled.rings)
               if rings > 0 and count > easing.UNEVEN_WARN * rings]
     if uneven:
         notes.append(('WARNING', "Uneven patches left on {:s}".format(", ".join(uneven))))
+    return notes
+
+
+def fit_detail(result, around):
+    """What Line Up's report says about the shape of the Plan ``result``: the source body it was fitted around
+    (``around``: its name and its file's base name), or how close the fit came; None without Fit Shape."""
+    if around is not None:
+        return "shape fitted around '{:s}' ({:s})".format(*around)
+    if result.shape is not None:
+        return "shape fitted: typically {:.1f} mm off the body, from {:.1f} mm".format(
+            1000.0 * result.shape.after, 1000.0 * result.shape.before)
+    return None
+
+
+def source_notes(bodies, choice, failure):
+    """What Line Up reports about source bodies, as (level, text) pairs: for the listed ``bodies`` (Listed), the
+    ``choice`` made (a Choice, or None) and the ``failure`` of the route with it ((name, reason), or None)."""
+    if failure is not None:
+        return [('WARNING', "Source body '{:s}' not used: {:s}".format(*failure))]
+    if choice is not None or not bodies:
+        return []
+    notes = [('INFO', "No source body for this model")]
+    for item in bodies:
+        if item.found is not None and item.found.error:
+            notes.append(('WARNING', "'{:s}' not read: {:s}".format(os.path.basename(item.path), item.found.error)))
     return notes
 
 
@@ -4326,6 +4382,15 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
         default=True,
         options={'SKIP_SAVE'},
     )
+    use_source_body: BoolProperty(
+        name="Use Source Body",
+        description=(
+            "Fit the clothes around the body they were made for, when it is listed in the preferences. "
+            "Off: fit the model's own surface"
+        ),
+        default=True,
+        options={'SKIP_SAVE'},
+    )
 
     @classmethod
     def poll(cls, context):
@@ -4342,31 +4407,67 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
             self.stretch = settings.lineup_stretch
         if not self.properties.is_property_set("fit_shape"):
             self.fit_shape = settings.lineup_fit_shape
+        if not self.properties.is_property_set("use_source_body"):
+            self.use_source_body = settings.lineup_use_source_body
         settings.lineup_stretch = self.stretch
         settings.lineup_fit_shape = self.fit_shape
+        settings.lineup_use_source_body = self.use_source_body
         body = context.scene.magic_fit.target
         meshes, armatures = lineup_model(context)
         armature = armatures[0] if armatures else None
         started = time.perf_counter()
         if secondlife.import_state(meshes) == 'IMPORT':
             return self._line_up_second_life(context, body, meshes, started)
-        depsgraph = context.evaluated_depsgraph_get()
-        try:
-            result = lineup.plan(meshes, armature, body, depsgraph, stretch=self.stretch, fit=self.fit_shape)
-        except lineup.LineUpError as error:
-            self.report({'ERROR'}, str(error))
-            return {'CANCELLED'}
-        # Then rows of the mesh that came out stretched or squashed are eased back toward their shape. Without
-        # SciPy, or when that fails for whatever reason, the model is left as lined up.
         not_eased = easing.unavailable()
         ease_failed = False
-        if not_eased is None:
+        # Fitted around the body the clothes were made for, when one is listed. Whatever goes wrong on that route,
+        # the model is lined up as without it, and the report says why.
+        result = around = choice = failure = None
+        bodies = []
+        if self.fit_shape and self.use_source_body and not_eased is None:
+            name = "the listed file"
+            window_manager = context.window_manager
             try:
-                lineup.ease(result, body, depsgraph)
+                sourcebody.refresh()
+                bodies = sourcebody.listed()
+                choice = sourcebody.choose(armature, bodies)
+                if choice is not None:
+                    name = choice.listed.found.body
+                    file = os.path.basename(choice.listed.path)
+                    window_manager.progress_begin(0, 100)
+                    try:
+                        with sourcebody.loaded(choice.listed.path, choice.listed.mesh) as load:
+                            sourcebody.place(load, choice.match.placement)
+                            depsgraph = context.evaluated_depsgraph_get()
+                            planned = lineup.plan(meshes, armature, body, depsgraph, stretch=self.stretch, fit=True,
+                                                  reference=load.body)
+                            sourcebody.fit(planned, body, depsgraph, name,
+                                           lambda fraction: window_manager.progress_update(int(100 * fraction)))
+                            planned.reference = None
+                    finally:
+                        window_manager.progress_end()
+                    result, around = planned, (name, file)
             except Exception as error:
-                result.mesh_shift = []
-                not_eased = "the easing pass failed ({:s})".format(str(error) or type(error).__name__)
-                ease_failed = True
+                if not isinstance(error, sourcebody.SourceBodyError):
+                    traceback.print_exc()  # not one of the route's own reasons: for whoever traces the report
+                failure = (name, str(error) or type(error).__name__)
+        if result is None:
+            # The load and its removal changed the scene: a fresh depsgraph.
+            depsgraph = context.evaluated_depsgraph_get()
+            try:
+                result = lineup.plan(meshes, armature, body, depsgraph, stretch=self.stretch, fit=self.fit_shape)
+            except lineup.LineUpError as error:
+                self.report({'ERROR'}, str(error))
+                return {'CANCELLED'}
+            # Then rows of the mesh that came out stretched or squashed are eased back toward their shape. Without
+            # SciPy, or when that fails for whatever reason, the model is left as lined up.
+            if not_eased is None:
+                try:
+                    lineup.ease(result, body, depsgraph)
+                except Exception as error:
+                    result.mesh_shift = []
+                    not_eased = "the easing pass failed ({:s})".format(str(error) or type(error).__name__)
+                    ease_failed = True
         lineup.write_meshes(result)
         moved = []
         if result.move_armature or result.bone_places:
@@ -4383,11 +4484,13 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
             what += " and '{:s}'".format(moved[0].name)
         elif moved:
             what += " and {:d} armatures".format(len(moved))
-        self._report_lined_up(result, what, body, started)
+        self._report_lined_up(result, what, body, started, around)
+        for level, text in source_notes(bodies, choice, failure):
+            self.report({level}, text)
         if not_eased is not None:
             self.report({'WARNING' if ease_failed else 'INFO'}, "Not eased, left as lined up: " + not_eased)
         else:
-            for level, text in ease_notes(result.eased, [obj.name for obj in result.meshes]):
+            for level, text in ease_notes(result.eased, [obj.name for obj in result.meshes], fitted=around is not None):
                 self.report({level}, text)
         if moved and result.bone_places:
             self.report({'WARNING'}, "The bones of '{:s}' all sat at one spot: they were put where their vertex "
@@ -4412,8 +4515,9 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
             self.report({'INFO'}, "Skipped: {:s}".format(", ".join(done.skipped)))
         return {'FINISHED'}
 
-    def _report_lined_up(self, result, what, body, started):
-        """Report how Line Up moved ``what``, and the parts the model lacks."""
+    def _report_lined_up(self, result, what, body, started, around=None):
+        """Report how Line Up moved ``what``, and the parts the model lacks. ``around``: the source body the shape
+        was fitted around, see `fit_detail`."""
         solution = result.solution
         details = ["{:.0f} % of its size".format(100.0 * solution.scale)]
         if solution.half == "upper":
@@ -4430,9 +4534,9 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
         if solution.fingers:
             details.append("{:d} finger{:s} turned like the body's".format(
                 solution.fingers, "s" if solution.fingers != 1 else ""))
-        if result.shape is not None:
-            details.append("shape fitted: typically {:.1f} mm off the body, from {:.1f} mm".format(
-                1000.0 * result.shape.after, 1000.0 * result.shape.before))
+        detail = fit_detail(result, around)
+        if detail is not None:
+            details.append(detail)
         self.report({'INFO'}, "Lined up {:s} with '{:s}' in {:.1f} s: {:s}; joints {:s}".format(
             what, body.name, time.perf_counter() - started, ", ".join(details), _joints_note(result)))
         # A top has no legs to warn about, a bottom no arms or head.

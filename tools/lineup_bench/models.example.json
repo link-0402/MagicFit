@@ -2,18 +2,34 @@
   "scene": "C:/path/to/a scene with the body.blend",
   "body": "Body",
   "unhide": ["Skeleton"],
+  "bodies": [
+    {"file": "C:/path/to/a base body.blend", "mesh": ""},
+    {"file": "C:/path/to/another base body.blend", "mesh": "Body Mesh"}
+  ],
+  "rigs": "C:/path/to/a folder of outfits",
   "models": {
     "first": {
       "file": "C:/path/to/an outfit.fbx",
       "spike": {
         "on": {"over_1.5x": [89, 19], "over_2x": [24, 0], "ratio_max": [2.44, 1.54], "rings_over_0.25": [655, 0], "bends_over_30deg": [745, 113], "seconds": 3.9},
         "off": {"over_1.5x": [38, 0], "over_2x": [20, 0], "ratio_max": [2.25, 1.48], "rings_over_0.25": [515, 0], "bends_over_30deg": [518, 40], "seconds": 4.2}
+      },
+      "source": {
+        "expect": "a base body.blend",
+        "limits": {"over_1.5x": 10, "over_2x": 0, "under_0.67x": 10, "ratio_max": 1.60, "rings_over_0.25": 20, "bends_over_30deg": 200, "kept_within_2mm": 0.80, "chest_front_covered": 0.97, "seconds": 40},
+        "spike": {"over_1.5x": 0, "over_2x": 0, "under_0.67x": 1, "ratio_max": 1.48, "rings_over_0.25": 0, "bends_over_30deg": 171, "kept_within_2mm": 0.83, "chest_front_covered": 0.98, "seconds": 32.0},
+        "emulated_70d6089": {"over_1.5x": 0, "over_2x": 0, "under_0.67x": 1, "ratio_max": 1.50, "rings_over_0.25": 0, "bends_over_30deg": 175, "kept_within_2mm": 0.83, "chest_front_covered": 0.98}
       }
     },
     "second": {
       "file": "C:/path/to/a model.glb",
       "only": "Name of the one mesh to take",
       "drop_armature": true
+    },
+    "third": {
+      "file": "C:/path/to/a top.fbx",
+      "plain": false,
+      "source": {"expect": "another base body.blend", "report_only": true}
     }
   }
 }

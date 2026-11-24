@@ -333,6 +333,32 @@ def test_bench_metrics():
           "bench: cloth 5 mm off the body measures 5 mm ({})".format(gaps))
 
 
+def test_bench_fit_measures():
+    sys.path.insert(0, os.path.join(ROOT, "tools", "lineup_bench"))
+    import metrics
+    # Cloth 5 mm off a tube of 10 cm. On a tube of 12 cm: 5 mm off it keeps its room, 2 mm off it doesn't.
+    source, source_tris = tube_mesh(0.10)
+    target, target_tris = tube_mesh(0.12)
+    room = metrics.Looseness(CLOTH, 1.0, source, source_tris, target, target_tris)
+    kept = room.measure(CLOTH * [0.125 / 0.105, 0.125 / 0.105, 1.0])
+    lost = room.measure(CLOTH * [0.122 / 0.105, 0.122 / 0.105, 1.0])
+    check(kept["near_vertices"] == len(CLOTH) and kept["kept_within_2mm"] == 1.0 and lost["kept_within_2mm"] == 0.0,
+          "bench: cloth that keeps its 5 mm keeps its room, cloth 3 mm closer doesn't ({}, {})".format(kept, lost))
+    # The tube, a meter up, stands in for a chest: its front between 1.13 and 1.32 m high, facing -Y. The source
+    # body grows from 10 to 12 cm; the cloth, made around +X, is turned to the front and stands at 1.05 to 1.35 m.
+    up = np.array([0.0, 0.0, 1.0])
+    body, body_tris = tube_mesh(0.10)
+    grown, grown_tris = tube_mesh(0.12)
+    turn = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    cloth = CLOTH @ turn.T + up
+    cover = metrics.Coverage(body + up, body_tris, grown + up, cloth, TRIS, grown + up, grown_tris)
+    there = cover.measure(cloth * [0.125 / 0.105, 0.125 / 0.105, 1.0], TRIS)
+    gone = cover.measure(cloth + up, TRIS)
+    # The cloth's two side edges lie exactly on columns of the tube, where a ray can pass the edge: under 5 %.
+    check(there["chest_front_spots"] > 50 and there["chest_front_covered"] >= 0.95 and gone["chest_front_covered"] == 0.0,
+          "bench: a chest the cloth still lies over is covered, one it left is bare ({}, {})".format(there, gone))
+
+
 def main():
     tests = [value for name, value in globals().items() if name.startswith("test_")]
     for test in tests:

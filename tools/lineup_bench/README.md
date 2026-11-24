@@ -18,10 +18,23 @@ at the repository root (ignored by git). `models.example.json` shows the layout:
   removed, for a model that should line up by its vertex groups.
 - `spike` (optional): numbers kept from an earlier run, as `[before, after]` for Fit Shape `on` and `off`.
   They are printed beside this run's numbers, and the limit on uneven patches leans on them.
+- `plain` (optional, `true` when left out): `false` skips the runs without a source body.
+- `source` (optional): the model also takes the route with a source body (see below). `expect` is the file
+  name of the body file it has to match; `limits` the limits of that route (left out: its rows are numbers
+  only); `spike` and `emulated_70d6089` numbers kept from earlier runs, printed beside this run's;
+  `report_only` makes a model that gets no body, a body pair Resize refuses, or a miss of the tear or the
+  written check, a result rather than a miss; any other failure of the route is a miss for every model, and
+  its traceback is printed. A model with `"plain": false` and no `source` block has nothing to run,
+  which counts as a miss.
+- `bodies`: the body files the source rows read, as the preferences list them (`file`, and `mesh`: the
+  body mesh's name in the file, or empty to have it picked). `rigs`: a folder of outfits for `-Matches`.
 
 `bench_data/lineup/baseline/after_<model>_<stretch>_<fit>.npy` (optional) holds a kept Line Up result. The
 bench prints how far its own result before the pass is from it: within 0.02 mm means Line Up itself hasn't
-changed since the kept numbers were taken.
+changed since the kept numbers were taken. `source_<model>_bones.npy` and `source_<model>_field.npy` hold
+the bones stage and the field of a kept route with a source body; the source row prints how far its own
+bones stage and field (seams closed) are from them (information only: no limit). The kept field array
+predates the seam closing, so "the field is X mm from the kept array" includes it.
 
 ## Running
 
@@ -29,11 +42,18 @@ changed since the kept numbers were taken.
 .\tools\lineup_bench\run.ps1
 .\tools\lineup_bench\run.ps1 -Only first,second -Stretch
 .\tools\lineup_bench\run.ps1 -Checkout <worktree>
+.\tools\lineup_bench\run.ps1 -Matches
 ```
 
-Each model runs in its own Blender, with Fit Shape off and then on (Stretch Limbs off). The tables go to the
-console, to `<Out>\<model>.log` and, as numbers, to `<Out>\<model>.json` (`-Out`, by default
-`bench_data\lineup\runs\<time>`). `run.ps1` exits with 1 when a model is over a limit.
+Each model runs in its own Blender, with Fit Shape off and then on (Stretch Limbs off), then, with a
+`source` block, with its source body. The tables go to the console, to `<Out>\<model>.log` and, as numbers,
+to `<Out>\<model>.json` (`-Out`, by default `bench_data\lineup\runs\<time>`). `run.ps1` exits with 1 when a
+model is over a limit.
+
+`-Matches` runs `matches.py` instead: it imports every `.fbx` under `rigs` and prints, per file, its bone
+count, the body file of `bodies` its joints match (with the worst joint's distance) or "no match", and
+whether Line Up would use it or why not (a top or a bottom, or a rig without joints of its own), then how
+many matched each file.
 
 ## What it measures
 
@@ -70,3 +90,30 @@ With `-Stretch`, a third run has Stretch Limbs on. Its rows are printed without 
 Stretch Limbs off; only the tear, and the meshes showing what was worked out, are held to theirs. For every
 arm and leg the stretch made at least 5 mm longer, it prints how much of that the pass took back: at most
 5 %.
+
+## With a source body
+
+The `source` row does what Line Up does with Use Source Body: it reads every file of `bodies`, matches the
+model's rig against each and takes the closest, as Line Up does (it prints every file's worst joint, and
+fails when the file taken isn't `expect`), loads and places that body, plans with it, carries the clothes
+with the field and eases them, and writes them. `seconds` is all of that from the load to the write. A model
+whose rig has no legs or no arms (a top or a bottom) gets no source body, and the row says so. With
+`-Stretch`, a `source_stretch` row takes the same route with Stretch Limbs on. It prints the model's limits
+beside its numbers but doesn't hold them, since they were set with Stretch Limbs off: only the tear, and the
+meshes showing what was worked out, are held to theirs.
+
+On the clothes without footwear it prints the rows above (no gap rows) at three stages: the bones stage with
+the body, the field (seams closed) and after the pass, and after the pass two fit measures:
+
+| Row | Meaning |
+|---|---|
+| looseness kept within 2 mm | Of the points within 5 cm of the source body as made, the share whose distance to the FFXIV body differs from their distance to the source body (times Line Up's scale) by at most 2 mm |
+| chest front covered | Of the source body's vertices the clothes covered as made, taken to the FFXIV body's chest front (1.13 to 1.32 m high, within 17 cm of the middle, facing forward), the share the clothes still cover |
+
+Limits, from the model's `limits` (with Stretch Limbs off): each count and the worst edge at most its limit,
+the two fit measures at least theirs, and `seconds` at most its limit. A key under `limits` that is none of
+these is a miss, also for a model that gets no body. Every row, with `limits` or without, is also held to two checks: the meshes showing what was
+worked out, and the tear at most 0.1 mm over the bones stage's (for a `report_only` model a miss of these is
+printed but is a result). Below them, the table per mesh and the meshes the never-worse check dropped
+(they keep the field's result). The `source` row also prints the time of the line Line Up's panel shows
+under Use Source Body, first call and after, with every file of `bodies` listed.
