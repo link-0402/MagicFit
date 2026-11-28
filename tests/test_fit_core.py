@@ -1216,6 +1216,112 @@ def test_open_cup_keeps_its_side():
 # tears the mesh apart nor bunches it up at a crease.
 
 
+def zipper_teeth(radius, count=24):
+    """A zipper's teeth down the front of a sphere of ``radius``: open boxes 3 by 1.5 mm and 1 mm tall, 2 mm
+    apart, each a part of its own sunk 0.3 mm into the sphere. Returns positions, triangles and each vertex's
+    tooth."""
+    co, tris, tooth = [], [], []
+    for k in range(count):
+        angle = (k - (count - 1) / 2.0) * 0.002 / radius
+        out = np.array([0.0, -math.cos(angle), math.sin(angle)])
+        along = np.array([0.0, math.sin(angle), math.cos(angle)])
+        across = np.array([1.0, 0.0, 0.0])
+        first = len(co)
+        for height in (-0.0003, 0.0007):
+            for sx, st in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                co.append((radius + height) * out + sx * 0.0015 * across + st * 0.00075 * along)
+        tris += [(first + 4, first + 5, first + 6), (first + 4, first + 6, first + 7)]
+        for i in range(4):
+            j = (i + 1) % 4
+            tris += [(first + i, first + j, first + j + 4), (first + i, first + j + 4, first + i + 4)]
+        tooth += [k] * 8
+    return np.array(co), np.array(tris, dtype=np.int64), np.array(tooth)
+
+
+def test_small_pieces_keep_their_shape():
+    # A zipper on a waistband floating 12 mm off the body, tightened onto it. Fitted like cloth, every vertex of
+    # a tooth rode on the spot under it along its own direction, or on none, and a dab that would turn one of
+    # their tiny triangles over held single vertices back: the teeth came apart. Small loose parts lying on a
+    # larger one now move with it as one piece.
+    surface = torso()
+    cloth, cloth_tris = uv_sphere(TORSO + 0.012, 144, 72)
+    teeth, teeth_tris, tooth = zipper_teeth(TORSO + 0.012)
+    co = np.concatenate((cloth, teeth))
+    tris = np.concatenate((cloth_tris, teeth_tris + len(cloth)))
+    edges = edges_of(tris)
+    start = co.copy()
+    for _ in range(2):
+        stroke = fitting.FitStroke(surface, co, np.ones(len(co), bool), mode='FIT', offset=0.001, layer_radius=0.02,
+                                   max_distance=0.05, edges=edges, tris=tris, smooth=0.5, weld_distance=0.0001)
+        stroke_across(stroke, passes=2)
+    band = np.flatnonzero(angle_from(cloth, FRONT) < 0.1)
+    came_in = (np.linalg.norm(start[band], axis=1) - np.linalg.norm(co[band], axis=1)).mean()
+    own = edges_of(teeth_tris) + len(cloth)
+    stretch = np.abs(np.linalg.norm(co[own[:, 0]] - co[own[:, 1]], axis=1) -
+                     np.linalg.norm(start[own[:, 0]] - start[own[:, 1]], axis=1)).max()
+    # How far each tooth came in, against the cloth around it.
+    lag = []
+    for k in np.unique(tooth):
+        mine = len(cloth) + np.flatnonzero(tooth == k)
+        near = np.flatnonzero(np.linalg.norm(cloth - start[mine].mean(axis=0), axis=1) < 0.012)
+        lag.append((np.linalg.norm(start[mine], axis=1) - np.linalg.norm(co[mine], axis=1)).mean() -
+                   (np.linalg.norm(start[near], axis=1) - np.linalg.norm(co[near], axis=1)).mean())
+    lag = np.abs(lag).max()
+    check(came_in > 0.008, "small pieces: the cloth under them is tightened ({:.1f} mm)".format(came_in * 1000))
+    check(stretch < 1e-6, "small pieces: every tooth keeps its shape (edges change by {:.4f} mm at most)".format(
+        stretch * 1000))
+    check(lag < 0.0005, "small pieces: every tooth stays on the cloth ({:.2f} mm off at most)".format(lag * 1000))
+
+
+def thick_hem_leg(segments=64):
+    """A trouser leg around `tube`'s thigh at x = 0.2, 3.2 mm off it, ending in a hem with some thickness: at
+    the bottom it turns in across a flat rim 3 mm wide (two rings of vertices between its edges) and runs back
+    up inside for 11 mm, 0.2 mm off the thigh. The rim's vertices lie up to 0.3 mm above or below it, as
+    modelled by hand: a line toward the body from one of them then hits another of its triangles, or none.
+    Returns positions, triangles and each vertex's ring, from the top of the leg (0) down, across the rim (10
+    to 13) and up the inside."""
+    profile = [(0.0032, z) for z in np.linspace(0.06, -0.04, 11)] + [(0.0022, -0.04), (0.0012, -0.04)]
+    profile += [(0.0002, z) for z in (-0.04, -0.0345, -0.029)]
+    phi = 2.0 * math.pi * np.arange(segments) / segments
+    co = np.array([[(0.2 + (THIGH + off) * math.cos(p), (THIGH + off) * math.sin(p), z) for p in phi]
+                   for off, z in profile]).reshape(-1, 3)
+    ring = np.repeat(np.arange(len(profile)), segments)
+    rim = (ring >= 10) & (ring <= 13)
+    co[rim, 2] += 0.0003 * np.modf(np.sin(np.flatnonzero(rim) * 12.9898) * 43758.5453)[0]
+    index = np.arange(len(co)).reshape(len(profile), segments)
+    a, b = index[:-1], np.roll(index[:-1], -1, axis=1)
+    c, d = index[1:], np.roll(index[1:], -1, axis=1)
+    tris = np.concatenate((np.stack((a, b, d), -1).reshape(-1, 3), np.stack((a, d, c), -1).reshape(-1, 3)))
+    return co, tris, ring
+
+
+def test_thick_hem_keeps_its_rim():
+    # A hem with some thickness, its inside on the skin: the vertices across its rim have nothing under them
+    # for a line to hit, so each was fitted on its own, the inner ones pushed out and the outer ones pulled in,
+    # and the rim was squeezed flat and turned over. Each now rides on the next one toward the body.
+    body = body_surface(*tube(THIGH, 0.2, 68, np.linspace(-0.12, 0.12, 37)))
+    co, tris, ring = thick_hem_leg()
+    start = co.copy()
+    radius = 0.03
+    for _ in range(2):
+        stroke = fitting.FitStroke(body, co, np.ones(len(co), bool), mode='FIT', offset=0.001, layer_radius=0.02,
+                                   max_distance=0.05, edges=edges_of(tris), tris=tris, smooth=0.5)
+        for z in (-0.035, -0.02, -0.005):
+            for p in np.arange(0.0, 2.0 * math.pi, 0.15 * radius / THIGH):
+                stroke.dab(np.array([0.2 + (THIGH + 0.0032) * math.cos(p), (THIGH + 0.0032) * math.sin(p), z]),
+                           radius, 0.5)
+    inside = np.abs(body.nearest(co[ring == 13]).distance - 0.001).mean()
+    width = np.linalg.norm(co[ring == 10] - co[ring == 13], axis=1)
+    above = np.abs(body.nearest(co[(ring == 6) | (ring == 7)]).distance - 0.001).mean()
+    flipped = flipped_faces(start, co, tris)
+    check(inside < 0.0002, "thick hem: its inside is fitted ({:.2f} mm from the offset)".format(inside * 1000))
+    check(above < 0.0003, "thick hem: so is the leg above it ({:.2f} mm from the offset)".format(above * 1000))
+    check(width.min() > 0.0027 and width.max() < 0.0033,
+          "thick hem: its rim stays as wide as it was ({:.2f} to {:.2f} mm, 3 mm before)".format(
+              width.min() * 1000, width.max() * 1000))
+    check(flipped == 0, "thick hem: no face turned over ({})".format(flipped))
+
+
 def valley_side_patch(height=0.006):
     """A patch lying along the right sphere of `valley_body`, ``height`` off it, from just beside the valley
     (5 mm right of its middle) to the front of the sphere: it faces the way the sphere does under it, while

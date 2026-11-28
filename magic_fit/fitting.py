@@ -175,6 +175,20 @@ LAYER_SPREAD = 2.25
 # Layers riding on layers pass on how the innermost one moves through at most this many of them (a stack
 # of shells, fur or lace, each riding on the one under it).
 MAX_LAYERS = 32
+# A vertex whose own triangles lead from it straight toward the body, within this cosine (30 degrees) of the
+# body's normal at its closest point, rides on the spot of them under it, unless another layer lies closer
+# under it: the faces between the inside and the outside of clothing with some thickness (the rim of a hem,
+# the sides of a strap) stand edge-on to the body, and their vertices have nothing under them but the mesh
+# next to them (see `FitStroke._layers`). Within 45 degrees, a strip sunk into a crease stood on itself down
+# both of its sides and no longer got out of the body.
+EDGE_ON = 0.866
+# A loose part of the mesh no larger than this (the diagonal of its box, in metres; what Resize's Rigid Parts
+# starts at) that lies on a larger part moves with it as one piece, without changing shape: a zipper's teeth,
+# a button, a buckle. Fitted vertex by vertex, each on the spot under it and along its own direction, pieces a
+# few millimetres across came apart (see `FitStroke._anchor`)...
+RIGID_SIZE = 0.04
+# ...and what it lies on is looked for under and over up to this many of its vertices.
+RIGID_SAMPLES = 16
 
 
 def _barycentric(p, a, b, c):
@@ -1054,6 +1068,11 @@ class FitStroke:
     gets out the shortest way, along the normal at its closest point. A dab turns no triangle of the
     mesh over, unless that's what it takes to get clothing out of the body (see `_unfolded`).
 
+    Small loose parts of the mesh (``RIGID_SIZE``: a zipper's teeth, buttons, studs) that lie on a larger
+    part of it aren't fitted: each moves as one piece, as far as the spots of the larger part under or
+    over it have moved since the stroke began, so it keeps its shape and its place on them (see
+    `_anchor`). Those lying on nothing are fitted like any other part.
+
     Auto Smooth (``smooth`` 0..1) keeps the result smooth, scaled by it:
 
     - With triangles, bumps are taken out of the shape the fit heads for (`_smoothing`), by Taubin's
@@ -1164,7 +1183,26 @@ class FitStroke:
             # welded mesh, and how far each welded vertex may be pulled in at most over a valley, once the
             # middle of the brush has passed over it (see `_bridged`).
             self.facing = np.zeros((len(co), 3))
-            self.weld_part = _connected(self.weld_count, self.weld_edges)[0]
+            self.weld_part, parts = _connected(self.weld_count, self.weld_edges)
+            # The small loose parts of the welded mesh whose vertices may all move (see ``RIGID_SIZE``): the
+            # one each vertex and each triangle is in (-1: none), their members, whether each has been looked
+            # at (0: not yet, 1: it lies on a larger part, 2: on nothing, see `_anchor`), the vertices of
+            # those that lie on one, and the spots they lie on (the piece, the triangle's corners and where
+            # on it).
+            piece = self.weld_part[self.weld]
+            low, high = np.full((parts, 3), np.inf), np.full((parts, 3), -np.inf)
+            np.minimum.at(low, piece, co)
+            np.maximum.at(high, piece, co)
+            small = np.linalg.norm(high - low, axis=1) <= RIGID_SIZE
+            np.logical_and.at(small, piece, self.movable)
+            self.piece = np.where(small[piece], piece, -1)
+            self.piece_rows = _rows(piece, parts)
+            self.tri_piece = self.piece[tris[:, 0]]
+            self.piece_state = np.zeros(parts, dtype=np.int8)
+            self.rigid = np.zeros(len(co), dtype=bool)
+            self.anchor_piece = np.empty(0, dtype=np.int64)
+            self.anchor_corners = np.empty((0, 3), dtype=np.int64)
+            self.anchor_bary = np.empty((0, 3))
             # How long each welded vertex's edges are on average (see `_follow`).
             length = np.linalg.norm(self.points[self.weld_edges[:, 0]] - self.points[self.weld_edges[:, 1]], axis=1)
             ends = self.weld_edges.reshape(-1)
@@ -1178,6 +1216,9 @@ class FitStroke:
             # the vertex was from it.
             self.carrier_below = np.zeros(len(co), dtype=bool)
             self.carrier_gap = np.zeros(len(co))
+            # Whether what the vertex rides on is a spot of its own triangles, straight toward the body from
+            # it (see ``EDGE_ON``).
+            self.tied = np.zeros(len(co), dtype=bool)
             # The layer each triangle and each vertex lies in (any of them, on a rim): a sheet of one part.
             # A part alone can be a shell closed around another layer, under it with one wall and over it
             # with the other, and a sheet alone several parts on each other that touch somewhere.
@@ -1245,6 +1286,16 @@ class FitStroke:
             touched[self.weld[in_reach]] = True
             in_reach = touched[self.weld]
         candidates = np.flatnonzero(self.movable & in_reach)
+        pieces = nothing
+        if self.layered:
+            # Small pieces lying on a larger part aren't fitted: they move with it (see `_anchor`).
+            pieces = np.unique(self.piece[candidates])
+            pieces = pieces[pieces >= 0]
+            new = pieces[self.piece_state[pieces] == 0]
+            if len(new):
+                self._anchor(new)
+            pieces = pieces[self.piece_state[pieces] == 1]
+            candidates = candidates[~self.rigid[candidates]]
         if not len(candidates):
             return nothing
         near = body.nearest(self.co[candidates])
@@ -1497,6 +1548,8 @@ class FitStroke:
             if len(indices):
                 indices, motion = self._unfolded(indices, motion, least)
         self.co[indices] += motion
+        if self.layered and len(self.anchor_piece):
+            indices = np.concatenate((indices, self._move_pieces(indices, pieces)))
 
         if self.smooth_mesh:
             # Without triangles, Auto Smooth smooths the mesh's height above the body (see `_auto_smooth`).
@@ -1556,7 +1609,7 @@ class FitStroke:
             self.direction[new], self.base[new] = directions, bases
             self.aimed[new] = True
             if self.layered:
-                self._layers(new, facing)
+                self._layers(new, facing, under.normal)
         return np.where(self.aimed[candidates, None], self.direction[candidates], near.normal)
 
     def _loose(self, gap):
@@ -1874,7 +1927,7 @@ class FitStroke:
         asked = np.bincount(group_of[samples], np.abs(vote), count)[groups]
         return np.where(signed > SHEET_CLEAR * asked, 1.0, np.where(signed < -SHEET_CLEAR * asked, -1.0, 0.0))
 
-    def _layers(self, vertices, facing):
+    def _layers(self, vertices, facing, normals):
         """Look for a layer of the mesh under each of ``vertices``, as the mesh was where the stroke
         started: the first triangle hit going from its reference position against its direction,
         within Keep Together and before that line leaves the body again, other than its own. Failing
@@ -1885,14 +1938,16 @@ class FitStroke:
         overlapping between the legs. The vertex rides on that layer from then on (see `_riding` and
         `_ride`), unless it lies farther from it than its part's layers usually do, or no corner of it
         may move: then it is fitted on its own, though never pulled in through it (see `_stacked`).
-        How far the vertex lies from the layer under it counts toward its part's thickness."""
-        if self.mesh_bvh is None:
-            last, tri_list = FitStroke._tri_list
-            if last is None or not np.array_equal(last, self.tris):
-                tri_list = list(map(tuple, self.tris.tolist()))
-                FitStroke._tri_list = (self.tris, tri_list)
-            self.mesh_bvh = BVHTree.FromPolygons(self.start.tolist(), tri_list, all_triangles=True)
-        cast = self.mesh_bvh.ray_cast
+        Small pieces that move with the part they lie on aren't layers (see `_anchor`): the line passes
+        them. How far the vertex lies from the layer under it counts toward its part's thickness.
+
+        A vertex whose own triangles lead straight toward the body (within ``EDGE_ON`` of the body's normal
+        at its closest point, ``normals``, see `_stands`) rides on the spot of them under it instead, unless
+        a layer lies closer under it than that: across the rim of a hem with some thickness, or up the side
+        of a strap, each vertex stands on the mesh next to it. Nothing lies under those for a line to hit, so
+        they were fitted each on its own, and the rim was squeezed flat between the inside, pushed out, and
+        the outside, pulled in."""
+        cast = self._tree().ray_cast
         welded, tris, part = self.weld, self.tris, self.part
         found = np.full(len(vertices), -1, dtype=np.int64)
         below = np.zeros(len(vertices), dtype=bool)
@@ -1901,11 +1956,16 @@ class FitStroke:
         # palm, seen from the back of the hand).
         depth = self.body.leave(
             self.start[vertices], -self.direction[vertices], np.full(len(vertices), self.layer_radius))
+        # Layers count only as far as the spot of its own triangles a vertex stands on, if it does.
+        stands_on, stands_at, reach = self._stands(vertices, normals)
+        depth = np.minimum(depth, reach)
+        standing = (stands_on >= 0).tolist()
         points, backs = self.start[vertices].tolist(), (-self.direction[vertices]).tolist()
         rays = zip(range(len(vertices)), vertices.tolist(), points, backs, depth.tolist())
         for k, vertex, point, back, deep in rays:
             own = welded[vertex]
-            for sign in (1.0, -1.0):
+            # A vertex standing on its own triangles doesn't look for a part over it.
+            for sign in ((1.0,) if standing[k] else (1.0, -1.0)):
                 ray = (sign * back[0], sign * back[1], sign * back[2])
                 origin, left = point, (deep if sign > 0.0 else self.layer_radius)
                 # Past the vertex's own triangles (a few, where the mesh curves), above it past its own
@@ -1915,7 +1975,7 @@ class FitStroke:
                     if hit is None:
                         break
                     other = part[tris[index, 0]] != part[vertex]
-                    if own not in welded[tris[index]] and (sign > 0.0 or other) and (
+                    if own not in welded[tris[index]] and (sign > 0.0 or other) and not self._carried(index) and (
                             not other or self._faces(index, facing[k]) >= 0.0):
                         found[k] = index
                         location[k] = hit
@@ -1949,6 +2009,180 @@ class FitStroke:
             more = gaps[own == one]
             self.part_gaps[one] = more if known is None else np.concatenate((known, more))
             self.thickness[one] = np.median(self.part_gaps[one])
+        # Those standing on a spot of their own triangles, with no layer closer: they ride on it, whatever
+        # part it is in (a seam split along the rim), and count toward nobody's thickness.
+        stands = (found < 0) & (stands_on >= 0)
+        tied = vertices[stands]
+        self.carrier[tied] = stands_on[stands]
+        self.carrier_bary[tied] = stands_at[stands]
+        self.carrier_below[tied] = True
+        self.carrier_gap[tied] = 0.0
+        self.tied[tied] = True
+
+    def _stands(self, vertices, normals):
+        """The spot of its own triangles each of ``vertices`` stands on (see ``EDGE_ON``): where the mesh
+        leads from it the straightest toward the body, across one of the triangles around it (welded) to the
+        side across from it, or along one of its edges, if that is within ``EDGE_ON`` of the body's normal
+        at its closest point (``normals``). Returns the triangle (-1: none), where on it the spot is (the
+        vertex's own corner counting for nothing) and how far away (inf).
+
+        The spot has to have the vertex straight over it too, by the body's normal at its own closest
+        point: across a crease, either end of an edge lies under the other, seen from its side of it."""
+        tris = self.tris
+        count = len(vertices)
+        ours = self.weld[vertices]
+        order, first = self.weld_rows
+        members = _rows_of(order, first, ours)
+        row = np.repeat(np.arange(count), first[ours + 1] - first[ours])
+        order, first = self.tri_rows
+        flat = _rows_of(order, first, members)
+        row = np.repeat(row, first[members + 1] - first[members])
+        tri, corner = flat // 3, flat % 3
+        point = self.start[vertices][row]
+        a = self.start[tris[tri, (corner + 1) % 3]] - point
+        b = self.start[tris[tri, (corner + 2) % 3]] - point
+        # The way toward the body, as far as it lies in each triangle: one share of a plus another of b,
+        # between them where neither is negative, and else along the one of them it lies past.
+        back = -normals[row]
+        unit = np.cross(a, b)
+        unit /= np.maximum(np.linalg.norm(unit, axis=1, keepdims=True), 1e-30)
+        lying = back - np.einsum("ij,ij->i", back, unit)[:, None] * unit
+        aa, ab, bb = (np.einsum("ij,ij->i", u, v) for u, v in ((a, a), (a, b), (b, b)))
+        la, lb = np.einsum("ij,ij->i", lying, a), np.einsum("ij,ij->i", lying, b)
+        det = aa * bb - ab * ab
+        ok = det > 1e-30
+        det = np.where(ok, det, 1.0)
+        share_a = np.clip((la * bb - lb * ab) / det, 0.0, None)
+        share_b = np.clip((lb * aa - la * ab) / det, 0.0, None)
+        total = share_a + share_b
+        ok &= total > 1e-12
+        total = np.where(ok, total, 1.0)
+        share_a, share_b = share_a / total, share_b / total
+        spot = share_a[:, None] * a + share_b[:, None] * b
+        away = np.linalg.norm(spot, axis=1)
+        steep = np.where(ok, np.einsum("ij,ij->i", back, spot) / np.maximum(away, 1e-30), -1.0)
+        steepest = np.full(count, EDGE_ON)
+        np.maximum.at(steepest, row, steep)
+        best = np.flatnonzero(steep >= steepest[row])
+        share_a, share_b, spot, away = share_a[best], share_b[best], spot[best], away[best]
+        # Seen from the spot, the vertex lies straight over it.
+        over = np.einsum("ij,ij->i", -spot, self.body.nearest(point[best] + spot).normal) >= EDGE_ON * away
+        best, share_a, share_b, away = best[over], share_a[over], share_b[over], away[over]
+        stands_on = np.full(count, -1, dtype=np.int64)
+        stands_at = np.zeros((count, 3))
+        reach = np.full(count, np.inf)
+        stands_on[row[best]] = tri[best]
+        reach[row[best]] = away
+        at = np.zeros((len(best), 3))
+        at[np.arange(len(best)), (corner[best] + 1) % 3] = share_a
+        at[np.arange(len(best)), (corner[best] + 2) % 3] = share_b
+        stands_at[row[best]] = at
+        return stands_on, stands_at, reach
+
+    def _tree(self):
+        """The search tree over the mesh's triangles as they were where the stroke started."""
+        if self.mesh_bvh is None:
+            last, tri_list = FitStroke._tri_list
+            if last is None or not np.array_equal(last, self.tris):
+                tri_list = list(map(tuple, self.tris.tolist()))
+                FitStroke._tri_list = (self.tris, tri_list)
+            self.mesh_bvh = BVHTree.FromPolygons(self.start.tolist(), tri_list, all_triangles=True)
+        return self.mesh_bvh
+
+    def _anchor(self, pieces):
+        """Look for what each of the small ``pieces`` (see ``RIGID_SIZE``; those not looked at yet) lies on,
+        as the mesh was where the stroke started: under or over up to ``RIGID_SAMPLES`` of its vertices,
+        along the body's normal there and within Keep Together (under them only as far as the body, see
+        `_layers`), the closest triangle of a part that isn't small, if it may move.
+
+        A piece that finds any moves with those spots from then on, as one piece (see `_move_pieces`), and
+        takes no part in the fit: its vertices aren't fitted, and nothing rides on it. Fitted like cloth,
+        every vertex of a zipper's tooth rode on the spot under it along its own direction, or on none, and
+        teeth a few millimetres across came apart; a dab that would turn one of their triangles over then
+        held single vertices back while the rest went on (see `_unfolded`). A piece that finds none lies on
+        nothing, or on what may not move, and is fitted like any other part."""
+        order, first = self.piece_rows
+        samples, owner = [], []
+        for one in pieces.tolist():
+            members = order[first[one]:first[one + 1]]
+            spaced = np.linspace(0, len(members) - 1, min(RIGID_SAMPLES, len(members)))
+            samples.append(members[spaced.astype(np.int64)])
+            owner.append(np.full(len(samples[-1]), one))
+        samples, owner = np.concatenate(samples), np.concatenate(owner)
+        self.piece_state[pieces] = 2
+        points = self.start[samples]
+        near = self.body.nearest(points)
+        depth = self.body.leave(points, -near.normal, np.full(len(samples), self.layer_radius))
+        cast = self._tree().ray_cast
+        tri_piece, tris, movable = self.tri_piece, self.tris, self.movable
+        found = np.full(len(samples), -1, dtype=np.int64)
+        location = np.zeros((len(samples), 3))
+        for k, point, normal, deep in zip(range(len(samples)), points.tolist(), near.normal.tolist(), depth.tolist()):
+            closest = math.inf
+            for sign, reach in ((-1.0, deep), (1.0, self.layer_radius)):
+                ray = (sign * normal[0], sign * normal[1], sign * normal[2])
+                # No farther than what the other way found, and past the triangles of small pieces.
+                origin, gone, limit = point, 0.0, min(reach, closest)
+                for _ in range(LAYER_HITS):
+                    hit, _normal, index, distance = cast(origin, ray, limit - gone)
+                    if hit is None:
+                        break
+                    gone += distance + 1e-6
+                    if tri_piece[index] < 0:
+                        # What may not move takes nothing along.
+                        if movable[tris[index]].any():
+                            found[k], closest = index, gone
+                            location[k] = hit
+                        break
+                    if gone >= limit:
+                        break
+                    origin = (hit[0] + 1e-6 * ray[0], hit[1] + 1e-6 * ray[1], hit[2] + 1e-6 * ray[2])
+        lies = found >= 0
+        if not lies.any():
+            return
+        corners = self.tris[found[lies]]
+        bary = _barycentric(location[lies], *(self.start[corners[:, k]] for k in range(3)))
+        self.anchor_piece = np.concatenate((self.anchor_piece, owner[lies]))
+        self.anchor_corners = np.concatenate((self.anchor_corners, corners))
+        self.anchor_bary = np.concatenate((self.anchor_bary, bary))
+        anchored = np.unique(owner[lies])
+        self.piece_state[anchored] = 1
+        self.rigid[_rows_of(order, first, anchored)] = True
+
+    def _carried(self, tri):
+        """Whether triangle ``tri`` belongs to a small piece that moves with the part it lies on (see
+        `_anchor`), which is looked for now if it hasn't been."""
+        piece = self.tri_piece[tri]
+        if piece < 0:
+            return False
+        if not self.piece_state[piece]:
+            self._anchor(np.array([piece]))
+        return self.piece_state[piece] == 1
+
+    def _move_pieces(self, moved, near):
+        """Put the small pieces that lie on a larger part (see `_anchor`) where it has taken them: the
+        pieces ``near`` the brush, and those lying on any of the vertices ``moved`` by this dab. Each has
+        moved since the stroke began as far as the spots it lies on have, on average, and all of it alike:
+        it keeps its shape and its place on them, however they got where they are. It doesn't turn with
+        them: turned each with the triangles under it, a zipper's teeth ran into each other more (684
+        against 510 new crossings on a waistband pulled in 17 mm). Returns the vertices that moved."""
+        stirred = np.zeros(len(self.co), dtype=bool)
+        stirred[moved] = True
+        pieces = np.union1d(near, self.anchor_piece[stirred[self.anchor_corners].any(axis=1)])
+        if not len(pieces):
+            return pieces
+        rows = np.flatnonzero(np.isin(self.anchor_piece, pieces))
+        corners = self.anchor_corners[rows]
+        came = np.einsum("ij,ijk->ik", self.anchor_bary[rows], self.co[corners] - self.start[corners])
+        slot = np.searchsorted(pieces, self.anchor_piece[rows])
+        shift = np.stack([np.bincount(slot, came[:, k], len(pieces)) for k in range(3)], axis=1)
+        shift /= np.bincount(slot, minlength=len(pieces))[:, None]
+        order, first = self.piece_rows
+        members = _rows_of(order, first, pieces)
+        there = self.start[members] + np.repeat(shift, first[pieces + 1] - first[pieces], axis=0)
+        changed = np.abs(there - self.co[members]).max(axis=1) > 1e-12
+        self.co[members[changed]] = there[changed]
+        return members[changed]
 
     def _faces(self, tri, facing):
         """How much triangle ``tri`` faces the way of ``facing`` (a cosine, 0 where either faces no way in
@@ -1974,6 +2208,7 @@ class FitStroke:
         over = np.array([self.on_layer.get(key, 0) for key in pairs.tolist()])
         back = np.array([self.on_layer.get((key % layers) * layers + key // layers, 0) for key in pairs.tolist()])
         voted = (over > back)[inverse.reshape(-1)] | (self.part[vertices] == self.part[corners[:, 0]])
+        voted |= self.tied[vertices]
         riding[rows] = voted & self.movable[corners].any(axis=1) & (self._slack(vertices) <= 0.0)
         return riding
 
