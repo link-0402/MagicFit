@@ -1,34 +1,38 @@
-"""Squish a game model's clothing into its own skin, everywhere at once, and report how it went.
+"""Squish a body with clothing of the open file, as the Squish tool would, and report how it went.
 
-    blender -b --factory-startup --python tools/squish_check.py -- MODEL.mdl OUT_DIR [--press M] [--bulge M] [--width M]
-        [--seam M]
+    blender -b FILE.blend --factory-startup --python tools/squish_check.py -- BODY CLOTH[,CLOTH...] OUT_DIR
+        [--box X0 Y0 Z0 X1 Y1 Z1] [--move X Y Z] [--width M] [--bulge F] [--gap M] [--proportional M] [--seam M]
 
-The model's submeshes drawn with the game's skin material are the body, the others the clothing. Prints clothing
-vertices inside the body (more than 0.5 mm, before and after), the deepest press, the skin's move at the fabric
-edge, the highest bulge, and triangles turned over; renders the model before and after (front, side, and close-ups of the
-lowest hem) with Workbench into OUT_DIR. Never saves a .blend.
+BODY and CLOTH name mesh objects, read as displayed; "band:Z0:Z1" for CLOTH makes a band of the body's own skin
+between those heights, 2 mm out from it, and "sheet:X0:X1:Z0:Z1" an even sheet laid on its front between those
+sides and heights. The clothing's vertices inside the box (world space, all of them without
+one) are selected and moved by --move. Prints how long it took, how far the skin went in and out, the
+volume pressed in and bulged out, clothing vertices inside the body (more than 0.5 mm) and triangles cutting through
+each other (before and after) and triangles turned over; renders before and after (front, side, and close-ups of what
+moved) with Workbench into OUT_DIR. Never saves the file.
 """
 
 import argparse
 import os
 import sys
+import time
 
 import bpy
 import numpy as np
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+if os.path.isdir(os.path.join(ROOT, "deps")):
+    sys.path.insert(0, os.path.join(ROOT, "deps"))
 
-from magic_fit import facedata, squishing  # noqa: E402
+from magic_fit import painting, squishing  # noqa: E402
 
 
-def joined(parts):
-    co, tris, first = [], [], 0
-    for part in parts:
-        co.append(np.asarray(part.points, dtype=np.float64))
-        tris.append(np.asarray(part.tris, dtype=np.int64).reshape(-1, 3) + first)
-        first += len(part.points)
-    return np.concatenate(co), np.concatenate(tris)
+def edges_of(tris):
+    edges = np.concatenate((tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]))
+    return np.unique(np.sort(edges, axis=1), axis=0)
 
 
 def normals(co, tris):
@@ -49,10 +53,52 @@ def inside(body_co, body_tris, cloth_co):
 
 def crossings(body_co, body_tris, cloth_co, cloth_tris):
     """How many pairs of skin and clothing triangles cut through each other."""
-    from mathutils.bvhtree import BVHTree
     body = BVHTree.FromPolygons(body_co.tolist(), body_tris.tolist(), all_triangles=True)
     cloth = BVHTree.FromPolygons(cloth_co.tolist(), cloth_tris.tolist(), all_triangles=True)
     return len(body.overlap(cloth))
+
+
+def band(co, tris, low, high, offset=0.002):
+    """Clothing made of the body's own skin between the heights ``low`` and ``high``, ``offset`` out from it: a
+    band that fits exactly, for bodies without clothing at hand."""
+    area = np.cross(co[tris[:, 1]] - co[tris[:, 0]], co[tris[:, 2]] - co[tris[:, 0]])
+    out = np.zeros_like(co)
+    for k in range(3):
+        np.add.at(out, tris[:, k], area)
+    out /= np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-30)
+    height = co[tris][:, :, 2]
+    tris = tris[((height >= low) & (height <= high)).all(axis=1)]
+    used = np.unique(tris)
+    index = np.full(len(co), -1, dtype=np.int64)
+    index[used] = np.arange(len(used))
+    return co[used] + offset * out[used], index[tris]
+
+
+def sheet(co, tris, x0, x1, z0, z1, offset=0.003, step=0.004, span=0.05):
+    """Clothing laid on the front of the body (-Y) between ``x0`` and ``x1`` and the heights ``z0`` and ``z1``,
+    ``offset`` in front of it, with straight edges and an even mesh. It spans hollows narrower than ``span`` (between
+    the breasts) instead of following them down."""
+    from scipy import ndimage
+
+    tree = BVHTree.FromPolygons(co.tolist(), tris.tolist(), all_triangles=True)
+    xs = np.arange(x0, x1 + step / 2.0, step)
+    zs = np.arange(z0, z1 + step / 2.0, step)
+    front = np.full((len(xs), len(zs)), np.nan)
+    for i, x in enumerate(xs.tolist()):
+        for k, z in enumerate(zs.tolist()):
+            hit = tree.ray_cast((x, -1.0, z), (0.0, 1.0, 0.0))[0]
+            if hit is not None:
+                front[i, k] = hit[1]
+    front = np.where(np.isnan(front), np.nanmax(front), front)
+    window = 2 * int(round(span / 2.0 / step)) + 1
+    # The farthest out within the span, then back in as far as that allows: a sheet stretched over the hollows.
+    front = ndimage.maximum_filter(ndimage.minimum_filter(front, size=window, mode='nearest'), size=window,
+                                   mode='nearest')
+    front = ndimage.gaussian_filter(front, 1.0, mode='nearest')
+    points = np.array([(x, front[i, k] - offset, z) for i, x in enumerate(xs.tolist()) for k, z in enumerate(zs.tolist())])
+    index = np.arange(len(points)).reshape(len(xs), len(zs))
+    a, b, c, d = index[:-1, :-1].ravel(), index[:-1, 1:].ravel(), index[1:, 1:].ravel(), index[1:, :-1].ravel()
+    return points, np.concatenate((np.stack((a, b, c), axis=1), np.stack((a, c, d), axis=1)))
 
 
 def make_object(name, co, tris, color):
@@ -80,41 +126,73 @@ def render(scene, path, target, direction, scale):
 def main():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     parser = argparse.ArgumentParser()
-    parser.add_argument("model")
+    parser.add_argument("body")
+    parser.add_argument("cloth")
     parser.add_argument("out")
-    # The Chest preset.
-    parser.add_argument("--press", type=float, default=0.003)
-    parser.add_argument("--bulge", type=float, default=0.009)
+    parser.add_argument("--box", type=float, nargs=6)
+    parser.add_argument("--move", type=float, nargs=3, default=(0.0, 0.008, 0.0))
     parser.add_argument("--width", type=float, default=0.07)
-    # The brush's Seam Distance.
+    parser.add_argument("--bulge", type=float, default=1.0)
+    parser.add_argument("--gap", type=float, default=0.03)
+    parser.add_argument("--proportional", type=float, default=None)
     parser.add_argument("--seam", type=float, default=0.0001)
     args = parser.parse_args(argv)
 
-    with open(args.model, "rb") as f:
-        parts = [part for part in facedata.model_parts(f.read()) if len(part.tris)]
-    skin = [part for part in parts if "b0001" in (part.material or "")]
-    clothing = [part for part in parts if "b0001" not in (part.material or "")]
-    body_co, body_tris = joined(skin)
-    cloth_co, cloth_tris = joined(clothing)
-    print("body: {} vertices in {} parts, clothing: {} vertices in {} parts".format(
-        len(body_co), len(skin), len(cloth_co), len(clothing)))
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    body = painting.read_geometry(bpy.data.objects[args.body], depsgraph, source='DISPLAYED')
+    body_co, body_tris = body.co, np.asarray(body.tris, dtype=np.int64)
+    if args.cloth.startswith("band:"):
+        cloth_co, cloth_tris = band(body_co, body_tris, *(float(value) for value in args.cloth.split(":")[1:]))
+    elif args.cloth.startswith("sheet:"):
+        cloth_co, cloth_tris = sheet(body_co, body_tris, *(float(value) for value in args.cloth.split(":")[1:]))
+    else:
+        cloth_co, cloth_tris, first = [], [], 0
+        for name in args.cloth.split(","):
+            part = painting.read_geometry(bpy.data.objects[name], depsgraph, source='DISPLAYED')
+            cloth_co.append(part.co)
+            cloth_tris.append(np.asarray(part.tris, dtype=np.int64) + first)
+            first += len(part.co)
+        cloth_co, cloth_tris = np.concatenate(cloth_co), np.concatenate(cloth_tris)
+    n = len(body_co)
+    co = np.concatenate((body_co, cloth_co))
+    tris = np.concatenate((body_tris, cloth_tris + n))
+    selected = np.zeros(len(co), dtype=bool)
+    if args.box is None:
+        selected[n:] = True
+    else:
+        low, high = np.array(args.box[:3]), np.array(args.box[3:])
+        selected[n:] = ((cloth_co >= low) & (cloth_co <= high)).all(axis=1)
+    print("body: {} vertices, clothing: {} vertices, {} selected".format(n, len(cloth_co), int(selected.sum())))
+    if not selected.any():
+        print("nothing selected")
+        return
 
-    stroke = squishing.SquishStroke(
-        body_co, body_co, body_tris, np.ones(len(body_co), bool), cloth_co, cloth_co, cloth_tris,
-        np.ones(len(cloth_co), bool), press=args.press, bulge=args.bulge, width=args.width, weld_distance=args.seam,
+    began = time.perf_counter()
+    move = squishing.SquishMove(
+        co, edges_of(tris), tris, selected, np.ones(len(co), dtype=bool), n, width=args.width, bulge=args.bulge,
+        max_gap=args.gap, proportional_size=args.proportional, weld_distance=args.seam,
     )
-    stroke.dab(body_co.mean(axis=0), 10.0, 1.0, 'CONSTANT')
-    n = stroke.body_count
-    body_after, cloth_after = stroke.co[:n], stroke.co[n:]
+    setup = time.perf_counter() - began
+    began = time.perf_counter()
+    move.set_proportional(args.proportional)
+    again = time.perf_counter() - began
+    translation = np.array(args.move)
+    began = time.perf_counter()
+    for _ in range(20):
+        after = move.positions(translation, np.arange(len(co)))
+    took = (time.perf_counter() - began) / 20.0
+    print("set up in {:.2f} s, worked out again in {:.2f} s, a move takes {:.2f} ms; {} vertices move".format(
+        setup, again, took * 1000.0, len(move.indices)))
+    body_after, cloth_after = after[:n], after[n:]
 
-    field = stroke.field
-    move = np.einsum("ij,ij->i", (body_after - body_co)[stroke.welded_rep], field.normals)
-    near_edge = np.abs(field.s) < 0.005
-    print("fabric edge: {} of {} skin vertices covered, {} within 5 mm of an edge".format(
-        int(field.covered.sum()), len(field.covered), int(near_edge.sum())))
-    print("deepest press: {:.2f} mm, at the edge: {:.2f} mm, highest bulge: {:.2f} mm".format(
-        -1000.0 * move.min(), 1000.0 * float(np.median(move[near_edge])) if near_edge.any() else 0.0,
-        1000.0 * move.max()))
+    surface = move.body
+    rep = np.zeros(len(surface.co), dtype=np.int64)
+    rep[move.weld] = np.arange(n)
+    along = np.einsum("ij,ij->i", (body_after - body_co)[rep], move.normals)
+    area = np.einsum("ij,ij->i", surface.area_normals, move.normals) / 6.0
+    print("skin: deepest {:.2f} mm in, highest {:.2f} mm out; {:.2f} cm3 pressed in, {:.2f} cm3 bulged out".format(
+        -1000.0 * along.min(), 1000.0 * along.max(), -1e6 * (area * along)[along < 0.0].sum(),
+        1e6 * (area * along)[along > 0.0].sum()))
     print("clothing inside the skin by more than 0.5 mm: {} before, {} after".format(
         inside(body_co, body_tris, cloth_co), inside(body_after, body_tris, cloth_after)))
     print("skin and clothing triangles cutting through each other: {} before, {} after".format(
@@ -122,14 +200,12 @@ def main():
     print("triangles turned over: body {}, clothing {}".format(
         turned_over(body_co, body_after, body_tris), turned_over(cloth_co, cloth_after, cloth_tris)))
 
-    # Renders: the lowest stretch of fabric edge at the front, and the whole model, before and after.
-    edge = stroke.body.co[near_edge & (stroke.body.co[:, 1] < np.median(stroke.body.co[:, 1]))]
-    hem = edge[np.argsort(edge[:, 2])[:max(1, len(edge) // 20)]].mean(axis=0) if len(edge) else body_co.mean(axis=0)
+    # Renders: the whole model and what moved, before and after.
     middle = body_co.mean(axis=0)
+    spot = co[selected].mean(axis=0)
     os.makedirs(args.out, exist_ok=True)
-    for obj in list(bpy.data.objects):
-        bpy.data.objects.remove(obj)
-    scene = bpy.context.scene
+    scene = bpy.data.scenes.new("Squish Check")
+    bpy.context.window.scene = scene
     scene.render.engine = 'BLENDER_WORKBENCH'
     scene.render.resolution_x = scene.render.resolution_y = 900
     shading = scene.display.shading
@@ -141,21 +217,28 @@ def main():
     camera.data.clip_end = 10.0
     scene.collection.objects.link(camera)
     scene.camera = camera
-    name = os.path.splitext(os.path.basename(args.model))[0].replace(" ", "_")
+    # From the side the move comes from.
+    toward = -translation / max(np.linalg.norm(translation), 1e-9)
+    slanted = toward + np.cross(toward, (0.0, 0.0, 1.0)) * 0.8
     for state, (bco, cco) in (("before", (body_co, cloth_co)), ("after", (body_after, cloth_after))):
-        body = make_object("Body", bco, body_tris, (0.85, 0.66, 0.55, 1.0))
+        skin = make_object("Body", bco, body_tris, (0.85, 0.66, 0.55, 1.0))
         cloth = make_object("Clothing", cco, cloth_tris, (0.25, 0.25, 0.3, 1.0))
-        for view, target, direction, scale in (
-                ("front", middle, (0.0, -1.0, 0.0), 0.6),
-                ("side", middle, (1.0, 0.0, 0.0), 0.6),
-                ("hem", hem, (0.35, -1.0, 0.1), 0.12),
-                ("hem_side", hem, (1.0, -0.35, 0.0), 0.12),
+        bare = None
+        for view, target, direction, scale, show_cloth in (
+                ("front", middle, (0.0, -1.0, 0.0), 1.8, True),
+                ("close", spot, toward, 0.4, True),
+                ("close_slanted", spot, slanted, 0.4, True),
+                ("close_skin", spot, slanted, 0.4, False),
+                ("close_above", spot, toward + np.array((0.0, 0.0, 1.2)), 0.4, False),
         ):
-            path = os.path.join(args.out, "{}_{}_{}.png".format(name, view, state))
+            cloth.hide_render = not show_cloth
+            path = os.path.join(args.out, "{}_{}.png".format(view, state))
             render(scene, path, target, direction, scale)
             print("rendered", path)
-        bpy.data.objects.remove(body)
+        bpy.data.objects.remove(skin)
         bpy.data.objects.remove(cloth)
 
 
 main()
+sys.stdout.flush()
+os._exit(0)

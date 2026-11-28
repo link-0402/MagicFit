@@ -43,10 +43,6 @@ from .operators import (
     MAGIC_FIT_OT_resize_subdivide,
     MAGIC_FIT_OT_skirt_weights,
     MAGIC_FIT_OT_squish,
-    MAGIC_FIT_OT_squish_apply,
-    MAGIC_FIT_OT_squish_preset,
-    MAGIC_FIT_OT_squish_remove,
-    MAGIC_FIT_OT_squish_setup,
     MAGIC_FIT_OT_texture_relax,
     MAGIC_FIT_OT_use_tool,
     check_connect_ready,
@@ -662,92 +658,22 @@ class VIEW3D_PT_texture_relax_options(bpy.types.Panel):
 # -----------------------------------------------------------------------------
 # Squish settings
 
-def _squish_sections(settings):
-    def falloff(layout):
-        layout.prop(settings, "falloff", text="Curve")
-
-    def stroke(layout):
-        layout.prop(settings, "spacing")
-
-    def edges(layout):
-        layout.prop(settings, "max_gap")
-        layout.prop(settings, "seam_distance")
-        layout.prop(settings, "use_selected_only")
-        row = layout.row(align=True, heading="Fade at Hidden")
-        row.prop(settings, "use_fade", text="")
-        sub = row.row(align=True)
-        sub.active = settings.use_fade
-        sub.prop(settings, "fade_distance", text="")
-
-    return (
-        ("squish_brush_falloff", "Falloff", falloff),
-        ("squish_brush_stroke", "Stroke", stroke),
-        ("squish_brush_edges", "Clothing and Edges", edges),
-    )
-
-
-def _draw_squish_shape(layout, settings):
-    row = layout.row(align=True)
-    for preset, text in (('CHEST', "Chest"), ('THIGHS', "Thighs")):
-        row.operator(MAGIC_FIT_OT_squish_preset.bl_idname, text=text).preset = preset
-    layout.prop(settings, "press")
-    layout.prop(settings, "bulge")
-    layout.prop(settings, "bulge_width")
-
-
-def _draw_squish_setup(layout, settings):
-    layout.prop(settings, "body")
-    row = layout.row()
-    row.scale_y = 1.2
-    row.operator(MAGIC_FIT_OT_squish_setup.bl_idname, icon='SHAPEKEY_DATA')
-
-
-def _draw_squish_keys(layout):
-    row = layout.row(align=True)
-    row.operator(MAGIC_FIT_OT_squish_apply.bl_idname, icon='CHECKMARK')
-    row.operator(MAGIC_FIT_OT_squish_remove.bl_idname, icon='TRASH')
-
-
 def _draw_squish_settings(context, layout):
-    settings = context.scene.squish_brush
+    """Squish's settings, Fit Move's among them."""
+    settings = context.scene.squish
     header = context.region.type in {'TOOL_HEADER', 'HEADER'}
-    if header:
-        layout.prop(settings, "bulge")
-        _draw_brush(layout, settings)
-        layout.popover(VIEW3D_PT_squish_options.__name__, text="Options")
-        return
-    col = layout.column()
-    _draw_squish_setup(col, settings)
-    problem = check_squish_ready(context)
-    if problem is not None:
-        col.box().label(text=problem, icon='ERROR')
-    col.separator()
-    _draw_brush(col, settings)
-    col.separator()
-    _draw_squish_shape(col, settings)
-    _draw_sections(layout, _squish_sections(settings))
-    layout.separator()
-    _draw_squish_keys(layout)
-
-
-class VIEW3D_PT_squish_options(bpy.types.Panel):
-    """Settings of the Squish brush"""
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'HEADER'
-    bl_label = "Squish Options"
-    bl_ui_units_x = 15
-
-    def draw(self, context):
-        settings = context.scene.squish_brush
-        layout = self.layout
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-        layout.label(text="Shape")
-        _draw_squish_shape(layout.column(), settings)
-        layout.separator()
-        _draw_popover(layout, _squish_sections(settings))
-        layout.separator()
-        _draw_squish_keys(layout)
+    col = layout if header else layout.column()
+    row = col.row()
+    row.alert = settings.body is None
+    row.prop(settings, "body")
+    if not header:
+        problem = check_squish_ready(context)
+        if problem is not None:
+            col.box().label(text=problem, icon='ERROR')
+    col.prop(settings, "bulge")
+    col.prop(settings, "bulge_width")
+    col.prop(settings, "max_gap")
+    _draw_move_settings(context, layout)
 
 
 # -----------------------------------------------------------------------------
@@ -1378,7 +1304,7 @@ class VIEW3D_PT_fit_slide_sidebar(tabs.TabPanel, bpy.types.Panel):
 
 
 class VIEW3D_PT_squish_sidebar(tabs.TabPanel, bpy.types.Panel):
-    """Squish the skin along the edges of tight clothing"""
+    """Move clothing against the body and squish the skin under it"""
     bl_label = "Squish"
     bl_order = 1
     tab = 'FIT'
@@ -1389,14 +1315,15 @@ class VIEW3D_PT_squish_sidebar(tabs.TabPanel, bpy.types.Panel):
         if _tool_is_active(context, 'EDIT_MESH', SQUISH_TOOL_IDNAME):
             _draw_squish_settings(context, layout)
             return
+        settings = context.scene.squish
         col = layout.column()
-        col.label(text="Presses in the skin under tight clothing,")
-        col.label(text="and bulges it out over the clothing's edge")
+        col.label(text="Moves the selection and squishes the body:")
+        col.label(text="the skin under it goes along, and bulges out around it")
         col.separator()
-        _draw_squish_setup(col, context.scene.squish_brush)
+        row = col.row()
+        row.alert = settings.body is None
+        row.prop(settings, "body")
         _draw_use_button(col, 'SQUISH', "Squish", "squish")
-        layout.separator()
-        _draw_squish_keys(layout)
 
 
 class VIEW3D_PT_clipping_sidebar(tabs.TabPanel, bpy.types.Panel):
@@ -1996,30 +1923,25 @@ class SquishTool(bpy.types.WorkSpaceTool):
     bl_idname = SQUISH_TOOL_IDNAME
     bl_label = "Squish"
     bl_description = (
-        "Squish the skin along the edge of the clothing: the fabric presses in\n"
-        "and the skin bulges out over it (Ctrl: take it out again)"
+        "Drag or press G to move the selection and squish the body with it: the skin under it\n"
+        "goes along, and the skin around it bulges out by the volume that is pressed in"
     )
     bl_icon = os.path.join(ICONS_DIR, "squish")
-    bl_cursor = 'PAINT_CROSS'
     bl_widget = None
+    # Fit Move's keys.
     bl_keymap = (
-        (MAGIC_FIT_OT_squish.bl_idname, {"type": 'LEFTMOUSE', "value": 'PRESS'}, None),
-        (MAGIC_FIT_OT_squish.bl_idname, {"type": 'LEFTMOUSE', "value": 'PRESS', "ctrl": True},
-         {"properties": [("invert", True)]}),
-        *_brush_keymap("scene.squish_brush"),
+        (MAGIC_FIT_OT_squish.bl_idname, {"type": 'LEFTMOUSE', "value": 'CLICK_DRAG'},
+         {"properties": [("release_confirm", True)]}),
+        (MAGIC_FIT_OT_squish.bl_idname, {"type": 'G', "value": 'PRESS'}, None),
+        ("view3d.select", {"type": 'LEFTMOUSE', "value": 'PRESS'},
+         {"properties": [("deselect_all", True), ("select_passthrough", True)]}),
+        ("view3d.select", {"type": 'LEFTMOUSE', "value": 'CLICK'}, {"properties": [("deselect_all", True)]}),
+        ("view3d.select", {"type": 'LEFTMOUSE', "value": 'PRESS', "shift": True}, {"properties": [("toggle", True)]}),
     )
 
     @staticmethod
     def draw_settings(context, layout, _tool):
         _draw_squish_settings(context, layout)
-
-    @staticmethod
-    def draw_cursor(context, _tool, xy):
-        settings = getattr(context.scene, "squish_brush", None)
-        if settings is not None and _tool_is_active(context, 'EDIT_MESH', SQUISH_TOOL_IDNAME):
-            _draw_brush_cursor(
-                xy, settings.radius, check_squish_ready(context), context.preferences.system.ui_scale,
-            )
 
 
 # The tabs first. The other sidebar panels are sorted by their bl_order, then by registration; the
@@ -2028,7 +1950,6 @@ classes = (
     VIEW3D_PT_magic_fit_options,
     VIEW3D_PT_body_fit_options,
     VIEW3D_PT_texture_relax_options,
-    VIEW3D_PT_squish_options,
     VIEW3D_MT_magic_fit_links,
     VIEW3D_PT_magic_fit_tabs,
     VIEW3D_PT_connect_parts_sidebar,

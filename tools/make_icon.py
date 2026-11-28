@@ -114,8 +114,8 @@ def fit_slide():
 
 def squish():
     # Skin seen from the side (below), pressed in a little under a band of fabric (above, left) and bulging out
-    # over its edge: the band's edge rides half way up the bulge, which peaks a little past it and eases back, as
-    # the Squish brush's profile does (`squishing.profile`, in Bulge Widths of ``width``).
+    # over its edge: the band's edge rides half way up the bulge, which peaks a little past it and eases back
+    # over ``width``.
     edge, bottom, segments = 112.0, 24.0, 48
     rest, press, bulge, width = 104.0, 12.0, 42.0, 116.0
 

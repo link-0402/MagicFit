@@ -38,7 +38,7 @@ FIT_TABS = (
     ('MOVE', "Move", "Move the selection with proportional editing that keeps to the mesh", 1),
     ('SLIDE', "Slide", "Slide the selection along the body, keeping its shape and its distance from the body", 4),
     ('CLIPPING', "Clipping", "Show where the edited meshes clip into the body", 2),
-    ('SQUISH', "Squish", "Squish the skin along the edges of tight clothing", 3),
+    ('SQUISH', "Squish", "Move clothing against the body and squish the skin under it", 3),
 )
 REPAIR_TABS = (
     ('RELAX', "Texture Relax", "Fix stretched or squashed textures with the Texture Relax brush", 0),
