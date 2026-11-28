@@ -98,6 +98,20 @@ def fit_move():
     return tris
 
 
+def fit_slide():
+    # A piece of clothing (Body Fit's shell, a part of it) and an arrow leading it along the body (dome).
+    cx, cy = 128.0, 76.0
+
+    def at(radius, degrees):
+        return (cx + radius * math.cos(math.radians(degrees)), cy + radius * math.sin(math.radians(degrees)))
+    return (
+        arc_band(cx, cy, 0.0, 66.0, 0.0, 180.0, MID) +
+        arc_band(cx, cy, 80.0, 108.0, 84.0, 164.0, LIGHT) +
+        arc_band(cx, cy, 87.0, 101.0, 72.0, 38.0, LIGHT, segments=8) +
+        [((at(70.0, 38.0), at(94.0, 10.0), at(118.0, 38.0)), LIGHT)]
+    )
+
+
 def squish():
     # Skin seen from the side (below), pressed in a little under a band of fabric (above, left) and bulging out
     # over its edge: the band's edge rides half way up the bulge, which peaks a little past it and eases back, as
@@ -148,7 +162,7 @@ def write(path, tris):
 
 if __name__ == "__main__":
     for name, shapes in (("weight_brushes", weight_brushes), ("body_fit", body_fit), ("texture_relax", texture_relax),
-                         ("fit_move", fit_move), ("squish", squish)):
+                         ("fit_move", fit_move), ("fit_slide", fit_slide), ("squish", squish)):
         path = os.path.join(ICONS, name + ".dat")
         write(path, shapes())
         print("wrote", path)

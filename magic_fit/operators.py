@@ -18,7 +18,7 @@ from mathutils.geometry import intersect_line_line, intersect_line_plane
 
 from . import (api, connecting, earring, easing, facedata, facing, fitting, goals, hairing, hairlineup, hairrig, heeling,
                lineup, mending, moving, painting, refining, relaxing, resizing, secondlife, sizing, skirting, sliders,
-               smoothing, sourcebody, squishing, straighten, tabs)
+               sliding, smoothing, sourcebody, squishing, straighten, tabs)
 from .cplus import rig as cplus_rig
 from .properties import COMING_MODES, SQUISH_PRESETS, sync_sizes
 from .robust_transfer import dependencies
@@ -580,6 +580,21 @@ def check_fit_ready(context):
     body = context.scene.magic_fit.target
     if body is None:
         return "Pick the body mesh to fit around"
+    if body.type != 'MESH':
+        return "The body must be a mesh"
+    if not edited_meshes(context, body):
+        return "The body must be a different object"
+    return None
+
+
+def check_slide_ready(context):
+    """Return why Fit Slide can't slide right now, or None when it can."""
+    obj = context.object
+    if obj is None or obj.type != 'MESH' or obj.mode != 'EDIT':
+        return "Edit a mesh to slide it along the body"
+    body = context.scene.magic_fit.target
+    if body is None:
+        return "Pick the body mesh to slide along"
     if body.type != 'MESH':
         return "The body must be a mesh"
     if not edited_meshes(context, body):
@@ -1911,11 +1926,9 @@ def _draw_polyline(coords, color, width):
     batch_for_shader(shader, 'LINE_STRIP', {"pos": coords}).draw(shader)
 
 
-class MAGIC_FIT_OT_fit_move(bpy.types.Operator):
-    """Move the selected vertices. Proportional editing reaches along the mesh, not across gaps, keeps split seams closed and fades out toward hidden vertices"""
-    bl_idname = "magic_fit.fit_move"
-    bl_label = "Fit Move"
-    bl_options = {'REGISTER', 'UNDO', 'BLOCKING'}
+class FitMoveOperator:
+    """Fit Move, and what Fit Slide shares with it: the move the mouse leads, its keys and what it draws.
+    Not an operator itself: Blender unhooks a registered operator when a subclass of it is registered."""
 
     value: FloatVectorProperty(
         name="Move",
@@ -1934,10 +1947,18 @@ class MAGIC_FIT_OT_fit_move(bpy.types.Operator):
         obj = context.object
         return context.mode == 'EDIT_MESH' and obj is not None and obj.type == 'MESH'
 
+    def _body(self, context):
+        """The object the move goes along, which is never moved itself: none."""
+        return None
+
+    def _engine(self, context, *args, **options):
+        """What works out how far each vertex goes."""
+        return moving.FitMove(*args, **options)
+
     def _setup(self, context):
         """Read the edited meshes and work out how far each vertex goes. Returns why nothing can move, or
         None."""
-        edited = read_edited_meshes(context, None)
+        edited = read_edited_meshes(context, self._body(context))
         if not edited.parts:
             return "Edit a mesh to move its vertices"
         selected = []
@@ -1953,8 +1974,8 @@ class MAGIC_FIT_OT_fit_move(bpy.types.Operator):
                                      "shape without them is used".format(part.obj.name))
         tool = context.tool_settings
         settings = context.scene.fit_move
-        self.move = moving.FitMove(
-            edited.co, edited.edges, selected, edited.movable,
+        self.move = self._engine(
+            context, edited.co, edited.edges, selected, edited.movable,
             tris=edited.tris,
             proportional_size=tool.proportional_size if tool.use_proportional_edit else None,
             falloff=tool.proportional_edit_falloff,
@@ -2158,6 +2179,92 @@ class MAGIC_FIT_OT_fit_move(bpy.types.Operator):
                 _draw_polyline(circle, (0.0, 0.0, 0.0, 0.45), 3.0 * ui_scale)
                 _draw_polyline(circle, (1.0, 1.0, 1.0, 0.85), 1.5 * ui_scale)
         gpu.state.blend_set('NONE')
+
+
+class MAGIC_FIT_OT_fit_move(FitMoveOperator, bpy.types.Operator):
+    """Move the selected vertices. Proportional editing reaches along the mesh, not across gaps, keeps split seams closed and fades out toward hidden vertices"""
+    bl_idname = "magic_fit.fit_move"
+    bl_label = "Fit Move"
+    bl_options = {'REGISTER', 'UNDO', 'BLOCKING'}
+
+
+class MAGIC_FIT_OT_fit_slide(FitMoveOperator, bpy.types.Operator):
+    """Slide the selected vertices along the body. They keep their distance from it and the mesh keeps its shape, so layers, thickness and details stay as they are"""
+    bl_idname = "magic_fit.fit_slide"
+    bl_label = "Fit Slide"
+    # No redo panel: a slide follows the path the mouse led it along, which the one move the panel could
+    # offer doesn't say.
+    bl_options = {'UNDO', 'BLOCKING'}
+
+    def _body(self, context):
+        return context.scene.magic_fit.target
+
+    def _engine(self, context, *args, **options):
+        settings = context.scene.fit_move
+        return sliding.FitSlide(
+            self.body, *args,
+            max_distance=settings.max_distance if settings.use_max_distance else None,
+            **options,
+        )
+
+    def _setup(self, context):
+        problem = check_slide_ready(context)
+        if problem is not None:
+            return problem
+        self.body = fitting.BodySurface.from_object(self._body(context), context.evaluated_depsgraph_get())
+        if self.body is None:
+            return "The body mesh has no faces"
+        problem = super()._setup(context)
+        if problem is not None:
+            return problem
+        # How far the slide has come, the moves that took it there (each with the direction it was looked
+        # at along, see `_view`), and the proportional size and the axis they were made with.
+        self.slid = np.zeros(3)
+        self.path = []
+        self.size = self.move.size
+        self.along = (None, False)
+        if "SciPy" in dependencies.missing():
+            self.report({'WARNING'}, "The mesh keeps less of its shape: {:s}".format(dependencies.problem()))
+        return None
+
+    def _view(self):
+        """The direction the user looks along at the mouse. None for a move along an axis, which goes that
+        way on the body rather than where the mouse is, and for a slide without a mouse."""
+        if getattr(self, "rv3d", None) is None or self.axis is not None:
+            return None
+        return np.array(view3d_utils.region_2d_to_vector_3d(self.region, self.rv3d, self.xy))
+
+    def _apply(self, translation):
+        slide = self.move
+        along = (getattr(self, "axis", None), getattr(self, "plane", False))
+        if along != self.along:
+            # Another axis: the slide starts over, as one move that way (a slide doesn't undo itself on the
+            # way back, so what was slid before would stay in the result).
+            self.along = along
+            slide.restart()
+            self.path = []
+            self.slid = np.zeros(3)
+        if slide.size != self.size:
+            # Another proportional size: the same slide again, for what it reaches now.
+            self.size = slide.size
+            slide.restart()
+            for delta, view in self.path:
+                slide.slide(delta, view)
+        delta = translation - self.slid
+        if float(delta @ delta) > 0.0:
+            view = self._view()
+            slide.slide(delta, view)
+            self.slid = translation
+            # Short moves are kept as one, so sliding again takes as long as the path is, not as the mouse
+            # was slow.
+            last = self.path[-1] if self.path else None
+            if (last is not None and (last[1] is None) == (view is None) and
+                    float(last[0] @ last[0]) < sliding.MAX_STEP ** 2):
+                self.path[-1] = (last[0] + delta, view)
+            else:
+                self.path.append((delta, view))
+        self.touched = slide.touched
+        write_edited(self.parts, self.touched, slide.co[self.touched])
 
 
 def _rip_places(rips):
@@ -4648,6 +4755,7 @@ class MAGIC_FIT_OT_use_tool(bpy.types.Operator):
             ('FIT', "Body Fit", "Edit Mode brush that fits the mesh around the body"),
             ('RELAX', "Texture Relax", "Edit Mode brush that slides vertices until the texture is even again"),
             ('MOVE', "Fit Move", "Edit Mode tool that moves the selection without reaching across gaps"),
+            ('SLIDE', "Fit Slide", "Edit Mode tool that slides the selection along the body"),
             ('SQUISH', "Squish", "Edit Mode brush that squishes the skin along the edges of tight clothing"),
         ),
     )
@@ -4658,6 +4766,7 @@ class MAGIC_FIT_OT_use_tool(bpy.types.Operator):
         'FIT': ('EDIT', "magic_fit.body_fit_tool", 'FIT', 'FIT'),
         'RELAX': ('EDIT', "magic_fit.texture_relax_tool", 'REPAIR', 'RELAX'),
         'MOVE': ('EDIT', "magic_fit.fit_move_tool", 'FIT', 'MOVE'),
+        'SLIDE': ('EDIT', "magic_fit.fit_slide_tool", 'FIT', 'SLIDE'),
         'SQUISH': ('EDIT', "magic_fit.squish_tool", 'FIT', 'SQUISH'),
     }
 
@@ -4669,6 +4778,8 @@ class MAGIC_FIT_OT_use_tool(bpy.types.Operator):
             return "Switch to Edit Mode and pick the Texture Relax brush"
         if properties.tool == 'MOVE':
             return "Switch to Edit Mode and pick the Fit Move tool"
+        if properties.tool == 'SLIDE':
+            return "Switch to Edit Mode and pick the Fit Slide tool"
         if properties.tool == 'SQUISH':
             return "Switch to Edit Mode and pick the Squish brush"
         return "Switch to Weight Paint mode and pick the Weight Brushes"
@@ -4875,6 +4986,7 @@ classes = (
     MAGIC_FIT_OT_body_fit,
     MAGIC_FIT_OT_texture_relax,
     MAGIC_FIT_OT_fit_move,
+    MAGIC_FIT_OT_fit_slide,
     MAGIC_FIT_OT_squish,
     MAGIC_FIT_OT_squish_preset,
     MAGIC_FIT_OT_squish_setup,

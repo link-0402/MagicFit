@@ -41,6 +41,7 @@ EXPECTED = (
     ('WEIGHTS', 'EARRING', ["Earring Weights", "Earring Brush"]),
     ('FIT', 'FIT', ["Body Fit"]),
     ('FIT', 'MOVE', ["Fit Move"]),
+    ('FIT', 'SLIDE', ["Fit Slide"]),
     ('FIT', 'CLIPPING', ["Clipping"]),
     ('FIT', 'SQUISH', ["Squish"]),
     ('RESIZE', None, ["Auto Resize"]),
@@ -258,6 +259,13 @@ def steps():
           workspace.magic_fit_fit_tab == 'MOVE' and "Fit Move" in DRAWN,
           "Fit Move picked the tool and shows the Body Fit tab's Move sub-tab")
     screenshot("sidebar_22_fit_move.png")
+
+    use_tool('SLIDE')
+    yield redraw()
+    check(active_tool('EDIT_MESH') == "magic_fit.fit_slide_tool" and workspace.magic_fit_tab == 'FIT' and
+          workspace.magic_fit_fit_tab == 'SLIDE' and "Fit Slide" in DRAWN,
+          "Fit Slide picked the tool and shows the Body Fit tab's Slide sub-tab")
+    screenshot("sidebar_22_fit_slide.png")
 
     use_tool('RELAX')
     yield redraw()

@@ -1437,7 +1437,24 @@ def _clipping_style_changed(self, context):
 
 
 class FitMoveSettings(bpy.types.PropertyGroup):
-    # Proportional editing is Blender's own (`ToolSettings`): its toggle, size and falloff.
+    # Fit Move's and Fit Slide's. Proportional editing is Blender's own (`ToolSettings`): its toggle, size
+    # and falloff.
+    use_max_distance: BoolProperty(
+        name="Limit Distance",
+        description="Fit Slide only moves parts along that are farther from the body than Max Distance",
+        default=True,
+    )
+    max_distance: FloatProperty(
+        name="Max Distance",
+        description=(
+            "Parts farther from the body than this count as loose (skirts, capes...): they move along with "
+            "the rest, without keeping their distance from the body"
+        ),
+        subtype='DISTANCE',
+        default=0.05,
+        min=0.0,
+        soft_max=0.5,
+    )
     use_fade: BoolProperty(
         name="Fade at Hidden",
         description=(

@@ -36,6 +36,7 @@ ICONS = {
 FIT_TABS = (
     ('FIT', "Fit", "Sculpt meshes around the body with the Body Fit brush", 0),
     ('MOVE', "Move", "Move the selection with proportional editing that keeps to the mesh", 1),
+    ('SLIDE', "Slide", "Slide the selection along the body, keeping its shape and its distance from the body", 4),
     ('CLIPPING', "Clipping", "Show where the edited meshes clip into the body", 2),
     ('SQUISH', "Squish", "Squish the skin along the edges of tight clothing", 3),
 )

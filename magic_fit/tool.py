@@ -23,6 +23,7 @@ from .operators import (
     MAGIC_FIT_OT_close_rips,
     MAGIC_FIT_OT_find_rips,
     MAGIC_FIT_OT_fit_move,
+    MAGIC_FIT_OT_fit_slide,
     MAGIC_FIT_OT_add_hair_chain,
     MAGIC_FIT_OT_delete_hair_chain,
     MAGIC_FIT_OT_detect_hair_chains,
@@ -59,6 +60,7 @@ from .operators import (
     check_ready,
     check_relax_ready,
     check_resize_ready,
+    check_slide_ready,
     check_squish_ready,
     check_whole_mesh_ready,
     fit_notes,
@@ -77,6 +79,7 @@ WEIGHT_TOOL_IDNAME = "magic_fit.tool"
 FIT_TOOL_IDNAME = "magic_fit.body_fit_tool"
 RELAX_TOOL_IDNAME = "magic_fit.texture_relax_tool"
 MOVE_TOOL_IDNAME = "magic_fit.fit_move_tool"
+SLIDE_TOOL_IDNAME = "magic_fit.fit_slide_tool"
 SQUISH_TOOL_IDNAME = "magic_fit.squish_tool"
 # Toolbar icons are geometry files; an absolute path without the ".dat" extension is accepted.
 ICONS_DIR = os.path.join(os.path.dirname(__file__), "icons")
@@ -583,6 +586,29 @@ def _draw_move_settings(context, layout):
     sub.prop(tool, "proportional_size", text="Size")
 
 
+def _draw_slide_settings(context, layout, body=True):
+    """Fit Slide's settings, Fit Move's among them; ``body``: with the body picker, which the sidebar has
+    at the top instead."""
+    settings = context.scene.fit_move
+    body_settings = context.scene.magic_fit
+    header = context.region.type in {'TOOL_HEADER', 'HEADER'}
+    col = layout if header else layout.column()
+    if body:
+        row = col.row()
+        row.alert = body_settings.target is None
+        row.prop(body_settings, "target", text="Body")
+    if not header:
+        problem = check_slide_ready(context)
+        if problem is not None:
+            col.box().label(text=problem, icon='ERROR')
+    row = col.row(align=True, heading="" if header else "Max Distance")
+    row.prop(settings, "use_max_distance", text="Max Distance" if header else "")
+    sub = row.row(align=True)
+    sub.active = settings.use_max_distance
+    sub.prop(settings, "max_distance", text="")
+    _draw_move_settings(context, layout)
+
+
 # -----------------------------------------------------------------------------
 # Texture Relax settings
 
@@ -860,8 +886,8 @@ class VIEW3D_PT_magic_fit_tabs(bpy.types.Panel):
             prop, items = tabs.SUBTABS[tab]
             _draw_line(col)
             _draw_tabs(context, col, workspace, prop, items)
-            # Of the Body Fit tools, Fit Move needs no body, and Squish has its own (the skin under the clothing,
-            # not a devkit body). Mesh Repair's tools never do.
+            # Of the Body Fit tools, Fit Move needs no body (Fit Slide does), and Squish has its own (the skin
+            # under the clothing, not a devkit body). Mesh Repair's tools never do.
             shown = needed = tab == 'FIT' and getattr(workspace, prop) not in {'MOVE', 'SQUISH'}
         else:
             # Auto Resize has bodies of its own.
@@ -1331,6 +1357,24 @@ class VIEW3D_PT_fit_move_sidebar(tabs.TabPanel, bpy.types.Panel):
         col = layout.column()
         col.label(text="Moves the selection without reaching across gaps")
         _draw_use_button(col, 'MOVE', "Fit Move", "fit_move")
+
+
+class VIEW3D_PT_fit_slide_sidebar(tabs.TabPanel, bpy.types.Panel):
+    """Slide vertices along the body, keeping the mesh's shape and its distance from the body"""
+    bl_label = "Fit Slide"
+    bl_order = 1
+    tab = 'FIT'
+    subtabs = {'SLIDE'}
+
+    def draw(self, context):
+        layout = _panel_layout(self.layout)
+        if _tool_is_active(context, 'EDIT_MESH', SLIDE_TOOL_IDNAME):
+            _draw_slide_settings(context, layout, body=False)
+            return
+        col = layout.column()
+        col.label(text="Slides the selection along the body,")
+        col.label(text="keeping its shape and distance from it")
+        _draw_use_button(col, 'SLIDE', "Fit Slide", "fit_slide")
 
 
 class VIEW3D_PT_squish_sidebar(tabs.TabPanel, bpy.types.Panel):
@@ -1919,6 +1963,33 @@ class FitMoveTool(bpy.types.WorkSpaceTool):
         _draw_move_settings(context, layout)
 
 
+class FitSlideTool(bpy.types.WorkSpaceTool):
+    bl_space_type = 'VIEW_3D'
+    bl_context_mode = 'EDIT_MESH'
+    bl_idname = SLIDE_TOOL_IDNAME
+    bl_label = "Fit Slide"
+    bl_description = (
+        "Drag or press G to slide the selection along the body. It keeps its distance from the body\n"
+        "and its shape, so layers, thickness and details stay as they are"
+    )
+    bl_icon = os.path.join(ICONS_DIR, "fit_slide")
+    bl_widget = None
+    # Fit Move's keys.
+    bl_keymap = (
+        (MAGIC_FIT_OT_fit_slide.bl_idname, {"type": 'LEFTMOUSE', "value": 'CLICK_DRAG'},
+         {"properties": [("release_confirm", True)]}),
+        (MAGIC_FIT_OT_fit_slide.bl_idname, {"type": 'G', "value": 'PRESS'}, None),
+        ("view3d.select", {"type": 'LEFTMOUSE', "value": 'PRESS'},
+         {"properties": [("deselect_all", True), ("select_passthrough", True)]}),
+        ("view3d.select", {"type": 'LEFTMOUSE', "value": 'CLICK'}, {"properties": [("deselect_all", True)]}),
+        ("view3d.select", {"type": 'LEFTMOUSE', "value": 'PRESS', "shift": True}, {"properties": [("toggle", True)]}),
+    )
+
+    @staticmethod
+    def draw_settings(context, layout, _tool):
+        _draw_slide_settings(context, layout)
+
+
 class SquishTool(bpy.types.WorkSpaceTool):
     bl_space_type = 'VIEW_3D'
     bl_context_mode = 'EDIT_MESH'
@@ -1977,6 +2048,7 @@ classes = (
     VIEW3D_PT_earring_brush_sidebar,
     VIEW3D_PT_body_fit_sidebar,
     VIEW3D_PT_fit_move_sidebar,
+    VIEW3D_PT_fit_slide_sidebar,
     VIEW3D_PT_clipping_sidebar,
     VIEW3D_PT_squish_sidebar,
     VIEW3D_PT_resize_sidebar,
@@ -1993,11 +2065,13 @@ def register():
     bpy.utils.register_tool(BodyFitTool, separator=True)
     bpy.utils.register_tool(TextureRelaxTool, after={FIT_TOOL_IDNAME})
     bpy.utils.register_tool(FitMoveTool, after={RELAX_TOOL_IDNAME})
-    bpy.utils.register_tool(SquishTool, after={MOVE_TOOL_IDNAME})
+    bpy.utils.register_tool(FitSlideTool, after={MOVE_TOOL_IDNAME})
+    bpy.utils.register_tool(SquishTool, after={SLIDE_TOOL_IDNAME})
 
 
 def unregister():
     bpy.utils.unregister_tool(SquishTool)
+    bpy.utils.unregister_tool(FitSlideTool)
     bpy.utils.unregister_tool(FitMoveTool)
     bpy.utils.unregister_tool(TextureRelaxTool)
     bpy.utils.unregister_tool(BodyFitTool)

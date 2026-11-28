@@ -15,15 +15,15 @@ bl_info = {
 # modules are reloaded too, in dependency order. (Every version so far has had `properties`.)
 _reloading = "properties" in locals()
 
-from . import tabs, painting, fitting, moving, relaxing, straighten, goals, hairing, robust_transfer, smoothing, earring, hairrig, hairlanes, hairview, properties, mending, skirting, heeling, connecting, squishing, gamefiles, facedata, facing, resizing, refining, sizing, sliders, bodyparts, api, easing, lineup, sourcebody, secondlife, hairlineup, clipping, cplus, resurface, operators, tool, preferences  # noqa: E402
+from . import tabs, painting, fitting, moving, relaxing, straighten, goals, hairing, robust_transfer, sliding, smoothing, earring, hairrig, hairlanes, hairview, properties, mending, skirting, heeling, connecting, squishing, gamefiles, facedata, facing, resizing, refining, sizing, sliders, bodyparts, api, easing, lineup, sourcebody, secondlife, hairlineup, clipping, cplus, resurface, operators, tool, preferences  # noqa: E402
 
 if _reloading:
     import importlib
-    for _module in (tabs, painting, fitting, moving, relaxing, straighten, goals, hairing, robust_transfer, smoothing,
-                    earring, hairrig, hairlanes, hairview, properties, mending, skirting, heeling, connecting,
-                    squishing, gamefiles, facedata, facing, resizing, refining, sizing, sliders, bodyparts, api, easing,
-                    lineup, sourcebody, secondlife, hairlineup, clipping, cplus, resurface, operators, tool,
-                    preferences):
+    for _module in (tabs, painting, fitting, moving, relaxing, straighten, goals, hairing, robust_transfer, sliding,
+                    smoothing, earring, hairrig, hairlanes, hairview, properties, mending, skirting, heeling,
+                    connecting, squishing, gamefiles, facedata, facing, resizing, refining, sizing, sliders, bodyparts,
+                    api, easing, lineup, sourcebody, secondlife, hairlineup, clipping, cplus, resurface, operators,
+                    tool, preferences):
         importlib.reload(_module)
 
 _modules = (properties, tabs, hairview, operators, tool, clipping, robust_transfer, cplus, resurface, preferences)

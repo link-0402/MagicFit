@@ -40,7 +40,7 @@ More help is on the wiki's [Installation and Setup](https://github.com/link-0402
 | Fix weights where they still look wrong | Weight Brushes | [Weight Brushes](https://github.com/link-0402/MagicFit/wiki/Weight-Brushes) |
 | Give skirts proper skirt weights and prevent heeled shoes from bending | Skirt and Heel weights | [Skirt and Heel Weights](https://github.com/link-0402/MagicFit/wiki/Skirt-and-Heel-Weights) |
 | Apply weights to hair or a custom face without a direct weight transfer source | Hair and Face weights | [Hair Weights](https://github.com/link-0402/MagicFit/wiki/Hair-Weights), [Face Weights](https://github.com/link-0402/MagicFit/wiki/Face-Weights) |
-| Fit clothing around a body | Body Fit, Fit Move | [Body Fit](https://github.com/link-0402/MagicFit/wiki/Body-Fit) |
+| Fit clothing around a body | Body Fit, Fit Move, Fit Slide | [Body Fit](https://github.com/link-0402/MagicFit/wiki/Body-Fit) |
 | Move an outfit to another body mod or size | Auto Resize | [Auto Resize](https://github.com/link-0402/MagicFit/wiki/Auto-Resize) |
 | Adjust an imported model from another game for easy porting | Line Up | [Line Up](https://github.com/link-0402/MagicFit/wiki/Line-Up) |
 | Fix stretched textures, torn seams, messy meshes, bad shading or UVs | Mesh Repair | [Texture Relax and Close Rips](https://github.com/link-0402/MagicFit/wiki/Texture-Relax-and-Close-Rips), [Rebuild Mesh](https://github.com/link-0402/MagicFit/wiki/Rebuild-Mesh) |
