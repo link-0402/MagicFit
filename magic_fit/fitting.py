@@ -1071,7 +1071,8 @@ class FitStroke:
     Small loose parts of the mesh (``RIGID_SIZE``: a zipper's teeth, buttons, studs) that lie on a larger
     part of it aren't fitted: each moves as one piece, as far as the spots of the larger part under or
     over it have moved since the stroke began, so it keeps its shape and its place on them (see
-    `_anchor`). Those lying on nothing are fitted like any other part.
+    `_anchor`), even closer to the body than the offset, but never inside it (see `_move_pieces`). Those
+    lying on nothing are fitted like any other part.
 
     Auto Smooth (``smooth`` 0..1) keeps the result smooth, scaled by it:
 
@@ -1203,6 +1204,11 @@ class FitStroke:
             self.anchor_piece = np.empty(0, dtype=np.int64)
             self.anchor_corners = np.empty((0, 3), dtype=np.int64)
             self.anchor_bary = np.empty((0, 3))
+            # For those: how far from the body the vertex closest to it was (negative inside), the body's
+            # normal there, and how far along it the piece has been lifted to stay out of the body.
+            self.piece_low = np.zeros(parts)
+            self.piece_out = np.zeros((parts, 3))
+            self.piece_lift = np.zeros(parts)
             # How long each welded vertex's edges are on average (see `_follow`).
             length = np.linalg.norm(self.points[self.weld_edges[:, 0]] - self.points[self.weld_edges[:, 1]], axis=1)
             ends = self.weld_edges.reshape(-1)
@@ -1549,7 +1555,7 @@ class FitStroke:
                 indices, motion = self._unfolded(indices, motion, least)
         self.co[indices] += motion
         if self.layered and len(self.anchor_piece):
-            indices = np.concatenate((indices, self._move_pieces(indices, pieces)))
+            indices = np.concatenate((indices, self._move_pieces(indices, pieces, center, radius)))
 
         if self.smooth_mesh:
             # Without triangles, Auto Smooth smooths the mesh's height above the body (see `_auto_smooth`).
@@ -2093,14 +2099,14 @@ class FitStroke:
         """Look for what each of the small ``pieces`` (see ``RIGID_SIZE``; those not looked at yet) lies on,
         as the mesh was where the stroke started: under or over up to ``RIGID_SAMPLES`` of its vertices,
         along the body's normal there and within Keep Together (under them only as far as the body, see
-        `_layers`), the closest triangle of a part that isn't small, if it may move.
+        `_layers`), the closest triangle of a part that isn't small.
 
         A piece that finds any moves with those spots from then on, as one piece (see `_move_pieces`), and
         takes no part in the fit: its vertices aren't fitted, and nothing rides on it. Fitted like cloth,
         every vertex of a zipper's tooth rode on the spot under it along its own direction, or on none, and
         teeth a few millimetres across came apart; a dab that would turn one of their triangles over then
         held single vertices back while the rest went on (see `_unfolded`). A piece that finds none lies on
-        nothing, or on what may not move, and is fitted like any other part."""
+        nothing, and is fitted like any other part."""
         order, first = self.piece_rows
         samples, owner = [], []
         for one in pieces.tolist():
@@ -2114,7 +2120,7 @@ class FitStroke:
         near = self.body.nearest(points)
         depth = self.body.leave(points, -near.normal, np.full(len(samples), self.layer_radius))
         cast = self._tree().ray_cast
-        tri_piece, tris, movable = self.tri_piece, self.tris, self.movable
+        tri_piece = self.tri_piece
         found = np.full(len(samples), -1, dtype=np.int64)
         location = np.zeros((len(samples), 3))
         for k, point, normal, deep in zip(range(len(samples)), points.tolist(), near.normal.tolist(), depth.tolist()):
@@ -2129,10 +2135,8 @@ class FitStroke:
                         break
                     gone += distance + 1e-6
                     if tri_piece[index] < 0:
-                        # What may not move takes nothing along.
-                        if movable[tris[index]].any():
-                            found[k], closest = index, gone
-                            location[k] = hit
+                        found[k], closest = index, gone
+                        location[k] = hit
                         break
                     if gone >= limit:
                         break
@@ -2147,7 +2151,15 @@ class FitStroke:
         self.anchor_bary = np.concatenate((self.anchor_bary, bary))
         anchored = np.unique(owner[lies])
         self.piece_state[anchored] = 1
-        self.rigid[_rows_of(order, first, anchored)] = True
+        members = _rows_of(order, first, anchored)
+        self.rigid[members] = True
+        # The vertex of each closest to the body, or deepest in it: how far from it, and the body's normal
+        # there (see `_move_pieces`).
+        near = self.body.nearest(self.start[members])
+        of = np.repeat(np.arange(len(anchored)), first[anchored + 1] - first[anchored])
+        lowest = np.lexsort((near.distance, of))[np.searchsorted(of, np.arange(len(anchored)))]
+        self.piece_low[anchored] = near.distance[lowest]
+        self.piece_out[anchored] = near.normal[lowest]
 
     def _carried(self, tri):
         """Whether triangle ``tri`` belongs to a small piece that moves with the part it lies on (see
@@ -2159,13 +2171,19 @@ class FitStroke:
             self._anchor(np.array([piece]))
         return self.piece_state[piece] == 1
 
-    def _move_pieces(self, moved, near):
+    def _move_pieces(self, moved, near, center, radius):
         """Put the small pieces that lie on a larger part (see `_anchor`) where it has taken them: the
         pieces ``near`` the brush, and those lying on any of the vertices ``moved`` by this dab. Each has
         moved since the stroke began as far as the spots it lies on have, on average, and all of it alike:
         it keeps its shape and its place on them, however they got where they are. It doesn't turn with
         them: turned each with the triangles under it, a zipper's teeth ran into each other more (684
-        against 510 new crossings on a waistband pulled in 17 mm). Returns the vertices that moved."""
+        against 510 new crossings on a waistband pulled in 17 mm).
+
+        A piece keeps its place on the cloth even where that is closer to the body than the offset (teeth
+        sunk into the band they sit on), but not inside the body: one the brush (``radius`` around
+        ``center``) passes over is lifted along the body's normal until the vertex of it that was closest
+        to the body is out of it again, as far as the body tells there where the stroke found the piece.
+        Tighten leaves a piece that was inside as deep as it was. Returns the vertices that moved."""
         stirred = np.zeros(len(self.co), dtype=bool)
         stirred[moved] = True
         pieces = np.union1d(near, self.anchor_piece[stirred[self.anchor_corners].any(axis=1)])
@@ -2179,7 +2197,17 @@ class FitStroke:
         shift /= np.bincount(slot, minlength=len(pieces))[:, None]
         order, first = self.piece_rows
         members = _rows_of(order, first, pieces)
-        there = self.start[members] + np.repeat(shift, first[pieces + 1] - first[pieces], axis=0)
+        of = np.repeat(np.arange(len(pieces)), first[pieces + 1] - first[pieces])
+        # How far out of the body each would have to be lifted, and those under the brush are.
+        out, low = self.piece_out[pieces], self.piece_low[pieces]
+        floor = np.minimum(low, 0.0) if self.mode == 'TIGHTEN' else 0.0
+        need = np.maximum(floor - (low + np.einsum("ij,ij->i", shift, out)), 0.0)
+        apart = self.co[members] - center
+        under = np.bincount(of, np.einsum("ij,ij->i", apart, apart) < radius * radius, len(pieces)) > 0
+        lift = np.where(under, need, np.minimum(self.piece_lift[pieces], need))
+        self.piece_lift[pieces] = lift
+        shift += lift[:, None] * out
+        there = self.start[members] + shift[of]
         changed = np.abs(there - self.co[members]).max(axis=1) > 1e-12
         self.co[members[changed]] = there[changed]
         return members[changed]

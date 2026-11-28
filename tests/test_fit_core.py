@@ -1216,10 +1216,10 @@ def test_open_cup_keeps_its_side():
 # tears the mesh apart nor bunches it up at a crease.
 
 
-def zipper_teeth(radius, count=24):
-    """A zipper's teeth down the front of a sphere of ``radius``: open boxes 3 by 1.5 mm and 1 mm tall, 2 mm
-    apart, each a part of its own sunk 0.3 mm into the sphere. Returns positions, triangles and each vertex's
-    tooth."""
+def zipper_teeth(radius, count=24, sunk=0.0003):
+    """A zipper's teeth down the front of a sphere of ``radius``: open boxes 3 by 1.5 mm, 2 mm apart, each a
+    part of its own standing 0.7 mm out of the sphere and ``sunk`` into it. Returns positions, triangles and
+    each vertex's tooth."""
     co, tris, tooth = [], [], []
     for k in range(count):
         angle = (k - (count - 1) / 2.0) * 0.002 / radius
@@ -1227,7 +1227,7 @@ def zipper_teeth(radius, count=24):
         along = np.array([0.0, math.sin(angle), math.cos(angle)])
         across = np.array([1.0, 0.0, 0.0])
         first = len(co)
-        for height in (-0.0003, 0.0007):
+        for height in (-sunk, 0.0007):
             for sx, st in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
                 co.append((radius + height) * out + sx * 0.0015 * across + st * 0.00075 * along)
         tris += [(first + 4, first + 5, first + 6), (first + 4, first + 6, first + 7)]
@@ -1271,6 +1271,33 @@ def test_small_pieces_keep_their_shape():
     check(stretch < 1e-6, "small pieces: every tooth keeps its shape (edges change by {:.4f} mm at most)".format(
         stretch * 1000))
     check(lag < 0.0005, "small pieces: every tooth stays on the cloth ({:.2f} mm off at most)".format(lag * 1000))
+
+
+def test_small_pieces_stay_out_of_the_body():
+    # Pieces keep their place on the cloth they lie on, but not into the body, where no stroke would get them
+    # out again (they aren't fitted). Teeth sunk 0.8 mm into a band fitted 0.3 mm off the body would end 0.5 mm
+    # inside it; and teeth 0.5 mm inside the body under a band clear of it stay there with Push Out, as the
+    # band has no reason to move. Both are lifted out as the brush passes over them.
+    surface = torso()
+    for label, gap, sunk, mode, offset in (("fit", 0.012, 0.0008, 'FIT', 0.0003),
+                                           ("push out", 0.0015, 0.002, 'PUSH', 0.001)):
+        cloth, cloth_tris = uv_sphere(TORSO + gap, 144, 72)
+        teeth, teeth_tris, _tooth = zipper_teeth(TORSO + gap, sunk=sunk)
+        co = np.concatenate((cloth, teeth))
+        tris = np.concatenate((cloth_tris, teeth_tris + len(cloth)))
+        start = co.copy()
+        stroke = fitting.FitStroke(surface, co, np.ones(len(co), bool), mode=mode, offset=offset, layer_radius=0.02,
+                                   max_distance=0.05, edges=edges_of(tris), tris=tris, smooth=0.5, weld_distance=0.0001)
+        stroke_across(stroke)
+        before = surface.nearest(start[len(cloth):]).distance.min()
+        after = surface.nearest(co[len(cloth):]).distance.min()
+        own = edges_of(teeth_tris) + len(cloth)
+        stretch = np.abs(np.linalg.norm(co[own[:, 0]] - co[own[:, 1]], axis=1) -
+                         np.linalg.norm(start[own[:, 0]] - start[own[:, 1]], axis=1)).max()
+        check(abs(after) < 0.00005, "small pieces, {}: lifted just out of the body ({:.2f} mm from it, {:.2f} mm "
+              "before)".format(label, after * 1000, before * 1000))
+        check(stretch < 1e-6, "small pieces, {}: every tooth keeps its shape (edges change by {:.4f} mm at "
+              "most)".format(label, stretch * 1000))
 
 
 def thick_hem_leg(segments=64):
