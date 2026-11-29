@@ -8,12 +8,13 @@ import bpy
 import gpu
 from gpu.types import GPUBatch, GPUVertBuf, GPUVertFormat
 
-from . import clipping, facing, hairing, hairrig, sizing, tabs
+from . import clipping, facing, hairing, hairrig, restoring, sizing, tabs
 from .operators import (
     FACE_REPAIRS,
     MAGIC_FIT_OT_body_fit,
     MAGIC_FIT_OT_connect_parts,
     MAGIC_FIT_OT_detect_face,
+    MAGIC_FIT_OT_discard_snapshot,
     MAGIC_FIT_OT_earring_weights,
     MAGIC_FIT_OT_face_meshes_clear,
     MAGIC_FIT_OT_face_meshes_from_selection,
@@ -41,8 +42,10 @@ from .operators import (
     MAGIC_FIT_OT_resize_pick,
     MAGIC_FIT_OT_resize_sizes_read,
     MAGIC_FIT_OT_resize_subdivide,
+    MAGIC_FIT_OT_restore_structure,
     MAGIC_FIT_OT_skirt_weights,
     MAGIC_FIT_OT_squish,
+    MAGIC_FIT_OT_take_snapshot,
     MAGIC_FIT_OT_texture_relax,
     MAGIC_FIT_OT_use_tool,
     check_connect_ready,
@@ -1702,6 +1705,38 @@ class VIEW3D_PT_close_rips_sidebar(tabs.TabPanel, bpy.types.Panel):
         row.operator(MAGIC_FIT_OT_close_rips.bl_idname, icon='AUTOMERGE_ON')
 
 
+class VIEW3D_PT_restore_structure_sidebar(tabs.TabPanel, bpy.types.Panel):
+    """Put back the vertex structure, layers and normals of a mesh after editing it, from a snapshot"""
+    bl_label = "Restore Structure"
+    bl_order = 1
+    tab = 'REPAIR'
+    subtabs = {'RESTORE'}
+
+    def draw(self, context):
+        layout = _panel_layout(self.layout)
+        settings = context.scene.magic_fit_restore
+        col = layout.column()
+        snapshot = restoring.snapshot_of(context.object)
+        row = col.row(align=True)
+        row.operator(MAGIC_FIT_OT_take_snapshot.bl_idname, icon='COPYDOWN')
+        row.operator(MAGIC_FIT_OT_discard_snapshot.bl_idname, text="", icon='TRASH')
+        if snapshot is None:
+            col.box().label(text="Take a snapshot before editing the mesh", icon='INFO')
+        else:
+            col.label(text="Snapshot: {:,d} vertices".format(len(snapshot.vertices)), icon='CHECKMARK')
+        col.separator()
+        col.prop(settings, "use_shape")
+        sub = col.column()
+        sub.active = settings.use_shape
+        sub.prop(settings, "reach")
+        sub.prop(settings, "layer_range")
+        col.prop(settings, "use_normals")
+        col.separator()
+        row = col.row()
+        row.scale_y = 1.4
+        row.operator(MAGIC_FIT_OT_restore_structure.bl_idname, icon='RECOVER_LAST')
+
+
 # -----------------------------------------------------------------------------
 # Brush cursor
 
@@ -1976,6 +2011,7 @@ classes = (
     VIEW3D_PT_line_up_sidebar,
     VIEW3D_PT_texture_relax_sidebar,
     VIEW3D_PT_close_rips_sidebar,
+    VIEW3D_PT_restore_structure_sidebar,
 )
 
 

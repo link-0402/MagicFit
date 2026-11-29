@@ -17,8 +17,8 @@ from mathutils.bvhtree import BVHTree
 from mathutils.geometry import intersect_line_line, intersect_line_plane
 
 from . import (api, connecting, earring, easing, facedata, facing, fitting, goals, hairing, hairlineup, hairrig, heeling,
-               lineup, mending, moving, painting, refining, relaxing, resizing, secondlife, sizing, skirting, sliders,
-               sliding, smoothing, sourcebody, squishing, straighten, tabs)
+               lineup, mending, moving, painting, refining, relaxing, resizing, restoring, secondlife, sizing, skirting,
+               sliders, sliding, smoothing, sourcebody, squishing, straighten, tabs)
 from .cplus import rig as cplus_rig
 from .properties import COMING_MODES, sync_sizes
 from .robust_transfer import dependencies
@@ -2351,6 +2351,147 @@ class MAGIC_FIT_OT_close_rips(bpy.types.Operator):
             self.report({'INFO'}, "Closed {:d} rip(s) and merged {:d} vertices".format(places, merged))
         else:
             self.report({'INFO'}, "Closed {:d} rip(s)".format(places))
+        return {'FINISHED'}
+
+
+def restore_meshes(context):
+    """The meshes Take Snapshot and Restore Structure work on: those being edited, else the selected ones (or
+    the active one when none is selected)."""
+    if context.mode == 'EDIT_MESH':
+        return [obj for obj in context.objects_in_mode_unique_data if obj.type == 'MESH']
+    meshes = [obj for obj in context.selected_objects if obj.type == 'MESH']
+    if not meshes and context.object is not None and context.object.type == 'MESH':
+        meshes = [context.object]
+    return meshes
+
+
+def _poll_restore(cls, context, need_snapshot):
+    if context.mode not in {'OBJECT', 'EDIT_MESH'}:
+        cls.poll_message_set("Works in Object Mode and Edit Mode")
+        return False
+    meshes = restore_meshes(context)
+    if not meshes:
+        cls.poll_message_set("Select a mesh first")
+        return False
+    if need_snapshot and not any(restoring.snapshot_of(obj) is not None for obj in meshes):
+        cls.poll_message_set("Take a snapshot before editing the mesh")
+        return False
+    return True
+
+
+class MAGIC_FIT_OT_take_snapshot(bpy.types.Operator):
+    """Keep the selected meshes as they are now, before refitting, sculpting or merging their vertices. Restore
+    Structure puts their vertex structure, layers and normals back from it afterwards"""
+    bl_idname = "magic_fit.take_snapshot"
+    bl_label = "Take Snapshot"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _poll_restore(cls, context, False)
+
+    def execute(self, context):
+        meshes = restore_meshes(context)
+        edit = context.mode == 'EDIT_MESH'
+        if edit:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        try:
+            for obj in meshes:
+                restoring.take(obj)
+        finally:
+            if edit:
+                bpy.ops.object.mode_set(mode='EDIT')
+        self.report({'INFO'}, "Took a snapshot of {:s}".format(
+            "'{:s}'".format(meshes[0].name) if len(meshes) == 1 else "{:d} meshes".format(len(meshes))))
+        return {'FINISHED'}
+
+
+class MAGIC_FIT_OT_discard_snapshot(bpy.types.Operator):
+    """Forget the snapshots of the selected meshes"""
+    bl_idname = "magic_fit.discard_snapshot"
+    bl_label = "Discard Snapshot"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _poll_restore(cls, context, True)
+
+    def execute(self, context):
+        edit = context.mode == 'EDIT_MESH'
+        meshes = restore_meshes(context)
+        if edit:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        try:
+            for obj in meshes:
+                restoring.discard(obj)
+        finally:
+            if edit:
+                bpy.ops.object.mode_set(mode='EDIT')
+        return {'FINISHED'}
+
+
+class MAGIC_FIT_OT_restore_structure(bpy.types.Operator):
+    """Put the snapshot's structure back into the meshes as they are now: merged vertices are split again, rows,
+    seams and layers go back to how they were laid out, and the normals come back, all in the shape the edits
+    gave the mesh. In Edit Mode, only the selected vertices"""
+    bl_idname = "magic_fit.restore_structure"
+    bl_label = "Restore Structure"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _poll_restore(cls, context, True)
+
+    def execute(self, context):
+        settings = context.scene.magic_fit_restore
+        if not settings.use_shape and not settings.use_normals:
+            self.report({'WARNING'}, "Turn on Shape or Normals: there's nothing to restore otherwise")
+            return {'CANCELLED'}
+        problem = easing.unavailable() if settings.use_shape else None
+        if problem is not None:
+            self.report({'ERROR'}, problem)
+            return {'CANCELLED'}
+        edit = context.mode == 'EDIT_MESH'
+        meshes = [obj for obj in restore_meshes(context) if restoring.snapshot_of(obj) is not None]
+        results = []
+        if edit:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        try:
+            for obj in meshes:
+                # The settings are lengths in the scene, the mesh's own are those of the object.
+                scale = sum(abs(axis) for axis in obj.matrix_world.to_scale()) / 3.0 or 1.0
+                try:
+                    done = restoring.restore_object(obj, settings.reach / scale, settings.layer_range / scale,
+                                                    settings.use_shape, settings.use_normals, selected=edit)
+                except restoring.RestoreError as error:
+                    self.report({'WARNING'}, str(error))
+                    continue
+                if done is not None:
+                    results.append((obj, done, scale))
+        finally:
+            if edit:
+                bpy.ops.object.mode_set(mode='EDIT')
+        if not results:
+            if edit:
+                self.report({'WARNING'}, "Select the vertices to restore, or leave Edit Mode for the whole mesh")
+            return {'CANCELLED'}
+        for obj, done, scale in results:
+            parts = []
+            if done.split:
+                parts.append("{:d} merged vertices split again".format(done.split))
+            if done.faces:
+                parts.append("{:d} face(s) the merge took made again".format(done.faces))
+            if done.moved:
+                parts.append("{:d} vertices moved, up to {:.1f} mm".format(done.moved, done.farthest * scale * 1000.0))
+            if done.normals:
+                parts.append("normals put back")
+            if done.deleted:
+                parts.append("{:d} deleted face(s) stay deleted".format(done.deleted))
+            self.report({'INFO'}, "'{:s}': {:s}".format(obj.name, ", ".join(parts) if parts else
+                                                        "nothing to restore, it has its snapshot's structure"))
+            if done.other:
+                self.report({'WARNING'}, "'{:s}': {:d} face(s) aren't the snapshot's (cut or added since) and stay as "
+                                         "they are".format(obj.name, done.other))
         return {'FINISHED'}
 
 
@@ -4780,6 +4921,9 @@ classes = (
     MAGIC_FIT_OT_squish,
     MAGIC_FIT_OT_find_rips,
     MAGIC_FIT_OT_close_rips,
+    MAGIC_FIT_OT_take_snapshot,
+    MAGIC_FIT_OT_discard_snapshot,
+    MAGIC_FIT_OT_restore_structure,
     MAGIC_FIT_OT_skirt_weights,
     MAGIC_FIT_OT_heel_weights,
     MAGIC_FIT_OT_connect_parts,

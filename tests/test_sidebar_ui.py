@@ -48,6 +48,7 @@ EXPECTED = (
     ('LINE_UP', None, ["Line Up"]),
     ('REPAIR', 'RELAX', ["Texture Relax"]),
     ('REPAIR', 'RIPS', ["Close Rips"]),
+    ('REPAIR', 'RESTORE', ["Restore Structure"]),
     ('REPAIR', 'REBUILD', ["Rebuild Mesh"]),
     ('REPAIR', 'NORMALS', ["Smooth Normals", "Normal Map Seams"]),
     ('REPAIR', 'UV', ["Rebuild UVs", "Transfer Texture", "Resize Canvas", "Index Map Generator"]),

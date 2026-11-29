@@ -1564,6 +1564,47 @@ class CloseRipsSettings(bpy.types.PropertyGroup):
     )
 
 
+class RestoreSettings(bpy.types.PropertyGroup):
+    use_shape: BoolProperty(
+        name="Shape",
+        description=(
+            "Even out what the edits did to the mesh's rows, seams and layers: the shape they gave it stays, its "
+            "vertices go back to how the snapshot has them laid out in it"
+        ),
+        default=True,
+    )
+    reach: FloatProperty(
+        name="Reach",
+        description=(
+            "What counts as damage: changes of shape wider than this stay as they are, bunched or zigzag rows "
+            "and dents narrower than this go back to the snapshot's structure"
+        ),
+        subtype='DISTANCE',
+        default=0.02,
+        min=0.001,
+        soft_max=0.1,
+    )
+    layer_range: FloatProperty(
+        name="Layer Distance",
+        description=(
+            "Layers this close to each other in the snapshot keep their distance from each other, so one that "
+            "was pushed through another comes back out. 0 leaves layers to themselves"
+        ),
+        subtype='DISTANCE',
+        default=0.005,
+        min=0.0,
+        soft_max=0.02,
+    )
+    use_normals: BoolProperty(
+        name="Normals",
+        description=(
+            "Give the mesh the snapshot's custom normals back, turned with the surface: hand-made normals and "
+            "hard edges that moving or merging vertices lost"
+        ),
+        default=True,
+    )
+
+
 class ClippingSettings(bpy.types.PropertyGroup):
     # Checked against the shared body (`Scene.magic_fit.target`).
     show: BoolProperty(
@@ -1619,6 +1660,7 @@ classes = (
     FitMoveSettings,
     SquishSettings,
     CloseRipsSettings,
+    RestoreSettings,
     ClippingSettings,
 )
 
@@ -1632,6 +1674,13 @@ def register():
     bpy.types.Scene.fit_move = PointerProperty(type=FitMoveSettings)
     bpy.types.Scene.squish = PointerProperty(type=SquishSettings)
     bpy.types.Scene.close_rips = PointerProperty(type=CloseRipsSettings)
+    bpy.types.Scene.magic_fit_restore = PointerProperty(type=RestoreSettings)
+    # The mesh as it was when Take Snapshot was last used on the object (`restoring`).
+    bpy.types.Object.magic_fit_snapshot = PointerProperty(
+        name="Snapshot",
+        description="The mesh as it was when its snapshot was taken, for Restore Structure",
+        type=bpy.types.Mesh,
+    )
     bpy.types.Scene.magic_fit_clipping = PointerProperty(type=ClippingSettings)
     bpy.types.Object.magic_fit_hair = PointerProperty(type=HairWeightsState)
     bpy.types.Object.magic_fit_hair_rig = PointerProperty(type=HairRigState)
@@ -1649,6 +1698,8 @@ def unregister():
     del bpy.types.Object.magic_fit_hair_rig
     del bpy.types.Object.magic_fit_hair
     del bpy.types.Scene.magic_fit_clipping
+    del bpy.types.Object.magic_fit_snapshot
+    del bpy.types.Scene.magic_fit_restore
     del bpy.types.Scene.close_rips
     del bpy.types.Scene.squish
     del bpy.types.Scene.fit_move

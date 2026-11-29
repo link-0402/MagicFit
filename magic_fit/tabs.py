@@ -20,7 +20,8 @@ TABS = (
     ('RESIZE', "Auto Resize", "Reshape meshes made for one body to fit another, or other sizes of it", 5),
     ('LINE_UP', "Line Up", "Line imported models up with the body, and hair up on the head", 2),
     ('REPAIR', "Mesh Repair",
-     "Relax stretched textures, close rips, rebuild messy meshes, and clean up their normals and UVs", 3),
+     "Relax stretched textures, close rips, restore a mesh's structure after edits, rebuild messy meshes, and "
+     "clean up their normals and UVs", 3),
     ('CPLUS', "Customize+", "Show a Customize+ template on the armatures", 4),
 )
 # Drawn where the tabs have room for them.
@@ -43,6 +44,8 @@ FIT_TABS = (
 REPAIR_TABS = (
     ('RELAX', "Texture Relax", "Fix stretched or squashed textures with the Texture Relax brush", 0),
     ('RIPS', "Close Rips", "Find where a mesh was pulled apart, and pull it back together", 1),
+    ('RESTORE', "Restore", "Put back the vertex structure, layers and normals of a mesh after editing it, "
+                           "from a snapshot taken before", 5),
     ('REBUILD', "Mesh Rebuild", "Rebuild messy meshes with clean, even triangles, keeping thin details", 2),
     ('NORMALS', "Normals", "Clean smooth normals, and normal maps that show lines along UV seams", 3),
     ('UV', "UV", "Rebuild UV layouts, move textures onto them, resize UV canvases and make index maps", 4),
