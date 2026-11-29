@@ -1576,8 +1576,9 @@ class RestoreSettings(bpy.types.PropertyGroup):
     reach: FloatProperty(
         name="Reach",
         description=(
-            "What counts as damage: changes of shape wider than this stay as they are, bunched or zigzag rows "
-            "and dents narrower than this go back to the snapshot's structure"
+            "What counts as damage: bunched, shoved or zigzag rows up to about this wide go back to the "
+            "snapshot's layout, a wider change stays as it is. The surface itself is kept more closely, down "
+            "to about a third of this. Raise it for meshes with large faces"
         ),
         subtype='DISTANCE',
         default=0.02,
