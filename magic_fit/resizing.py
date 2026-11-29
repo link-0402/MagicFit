@@ -188,6 +188,30 @@ BRIDGE_BLEND_WIDTH = 0.015
 # other.
 BRIDGE_DEPTH = 0.5
 
+# Hanging clothing: a stretch of clothing farther off the source shape than this (and not rigid or skin)...
+HANG_NEAR = 0.005
+# ...that reaches this far off it (see HANG_LOW), and is held at two or more separate places by the clothing around it
+# closer to the body, hangs between them: it moves as they do, filled in smoothly along its edges, instead of with the
+# body under it. A bikini's bar between the cups, 3 cm in front of the cleavage, moved down a quarter as much as the cups
+# at Omoi (the breastbone under it doesn't move) and bent into a V.
+HANG_FAR = 0.015
+# The places a stretch is held at: its neighbours closer to the body, those within this many of the clothing's median
+# edge length of each other being one.
+HANG_GAP = 3.0
+# Only straps hang: every point of the stretch lies within this of a straight line between two of the places it's held
+# at. Sheets standing off the body between the breasts (a top's front over the cleavage) are held at both breasts too;
+# filled in from them, 61 bench garments clipped into the body at 791 vertices, against 6.
+HANG_WIDTH = 0.01
+# A strap is held at a few places; a stretch held at more (loose clothing touching the body here and there) isn't one.
+HANG_PLACES = 8
+# A stretch reaching less far than HANG_FAR off the body hangs partly, down to not at all at this, and by how far it
+# reaches off the target shape once moved as well as off the source shape, whichever is less. One that comes to lie on
+# the body is no strap in the air at that size, and isn't found as one on the way back: a short low-poly strap from the
+# ribs to the breast, within 7 mm of the body at Small once straightened, came back 15 mm from where it started (5 mm
+# without), 2 of its triangles turned over. With one cut-off instead, a bar 15 mm off the body at one size and 14.9 mm
+# at the next was straight at one and bent at the other.
+HANG_LOW = 0.01
+
 
 class ResizeError(Exception):
     """A resize that can't be done; the message is meant for the user."""
@@ -689,7 +713,8 @@ class ShapeChange:
         ``rigid`` optionally labels points that move together without changing shape (a label per
         point, -1 for none): each such group is moved the rigid way closest to how the others would
         move it. ``edges`` (pairs of point indices: the clothing's edges), when given, turn on Keep
-        Close, see `keep_close`. ``bound`` (a mask, or a share from 0 to 1, per point) marks skin: points
+        Close, see `keep_close`, and clothing hanging between places it's held at moves as they do (see HANG_FAR).
+        ``bound`` (a mask, or a share from 0 to 1, per point) marks skin: points
         lying on the source shape that follow its surface exactly (see `bind`), taking no part in the
         smooth move, in Keep Close or in rigid groups; a share between blends the two moves (see
         `skin_shares`). Clothing near the skin takes the skin's correction (see SKIN_FOLLOW_NEAR).
@@ -777,6 +802,17 @@ class ShapeChange:
             points = points + carried
             points[spots] = points[spots] - carried[spots] + correction
         if edges is not None:
+            pairs = copies[np.asarray(edges, dtype=np.int64).reshape(-1, 2)]
+            # Clothing hanging between places it's held at moves as they do (see HANG_FAR). Rigid parts and skin hold
+            # it, as they move their own way.
+            held = np.zeros(len(points), dtype=bool)
+            if rigid is not None:
+                held[copies[np.asarray(rigid) >= 0]] = True
+            if follow is not None:
+                held[copies[follow[0]]] = True
+            hung = clothing.hanging(self, pairs, held)
+            if hung is not None:
+                points = _hang(first, points, hung, lambda where: _distances(where, self.target, self._tree_tris))
             loose = np.ones(len(points), dtype=bool)
             if rigid is not None:
                 loose[copies[np.asarray(rigid) >= 0]] = False
@@ -787,7 +823,6 @@ class ShapeChange:
                 if progress is not None:
                     progress((self.steps + done * rounds) / total)
             to_co, to_tris = self.to_body if self.to_body is not None else (self.target, None)
-            pairs = copies[np.asarray(edges, dtype=np.int64).reshape(-1, 2)]
             points = keep_close(first, points, pairs, self.source, to_co, self.tris, anchors=loose,
                                 progress=keep_progress, target_tris=to_tris, known=self.known, skin=skin,
                                 measured=clothing.keep_close(self, pairs, loose, skin))
@@ -942,6 +977,7 @@ class _Clothing:
         self._first = {}
         self._kept = {}
         self._followers = {}
+        self._hung = {}
 
     def followers(self, spots):
         """For each point within SKIN_FOLLOW_FAR of the skin (``spots``, indices of these points), the skin points
@@ -986,6 +1022,14 @@ class _Clothing:
         if self.distance is None:
             self.distance = _distances(self.points, change.source, change._tree_tris)
         return self.distance
+
+    def hanging(self, change, pairs, held):
+        """The stretches of these points (joined by ``pairs``) hanging between places they're held at, with
+        the points in ``held`` holding them, as `_hang` takes them (see `_hanging`), or None without any."""
+        key = _digest(pairs, held)
+        if key not in self._hung:
+            self._hung[key] = _hanging(self.points, pairs, self.near(change), held)
+        return self._hung[key]
 
     def first_step(self, change, crease_free):
         """The first step's averages (a _FirstStep) of the points that may move with the body's shapes (all
@@ -1477,6 +1521,109 @@ def _spread_pushes(found, push, pushed, still, points):
     return result
 
 
+def _joins(points, pairs):
+    """The edges ``pairs`` between ``points``, each once and none from a point to itself, and their lengths."""
+    pairs = np.sort(np.asarray(pairs, dtype=np.int64).reshape(-1, 2), axis=1)
+    pairs = np.unique(pairs[pairs[:, 0] != pairs[:, 1]], axis=0) if len(pairs) else pairs
+    return pairs, np.linalg.norm(points[pairs[:, 0]] - points[pairs[:, 1]], axis=1)
+
+
+def _stretches(points, pairs, lengths, distance, held):
+    """The stretches of clothing hanging between places it's held at (see HANG_FAR): of ``points`` (joined by
+    ``pairs`` of ``lengths``, see `_joins`, at ``distance`` from the body), those farther than HANG_NEAR off it and
+    not ``held`` (a mask), connected, reaching past HANG_LOW off it, with their neighbours closer to the body (or held) in
+    two or more places apart, and straps between them (see HANG_WIDTH).
+
+    Returns a list of (the stretch's points, its neighbours holding it, how far off the body it reaches), the points
+    as indices."""
+    from .fitting import _connected
+    from mathutils.kdtree import KDTree
+    distance = np.asarray(distance)
+    free = (distance > HANG_NEAR) & ~np.asarray(held, dtype=bool)
+    found = []
+    if not len(pairs) or not (free & (distance > HANG_LOW)).any():
+        return found
+    label, count = _connected(len(points), pairs[free[pairs[:, 0]] & free[pairs[:, 1]]])
+    farthest = np.zeros(count)
+    np.maximum.at(farthest, label[free], distance[free])
+    across = pairs[free[pairs[:, 0]] != free[pairs[:, 1]]]
+    hanging_end = np.where(free[across[:, 0]], across[:, 0], across[:, 1])
+    holding_end = np.where(free[across[:, 0]], across[:, 1], across[:, 0])
+    gap = HANG_GAP * float(np.median(lengths))
+    for stretch in np.unique(label[hanging_end]):
+        if farthest[stretch] <= HANG_LOW:
+            continue
+        holding = np.unique(holding_end[label[hanging_end] == stretch])
+        # The places it's held at: its holding neighbours, those within the gap of each other being one.
+        tree = KDTree(len(holding))
+        for index, point in enumerate(points[holding].tolist()):
+            tree.insert(point, index)
+        tree.balance()
+        near = [(i, j) for i, point in enumerate(points[holding].tolist())
+                for _co, j, _d in tree.find_range(point, gap) if j > i]
+        place, places = _connected(len(holding), np.array(near, dtype=np.int64).reshape(-1, 2))
+        if not 2 <= places <= HANG_PLACES:
+            continue
+        members = np.flatnonzero(free & (label == stretch))
+        # A strap: every point near a straight line between two of the places (by their middles).
+        middles = np.stack([np.bincount(place, weights=points[holding, k], minlength=places)
+                            for k in range(3)], axis=1) / np.bincount(place, minlength=places)[:, None]
+        closest = np.full(len(members), np.inf)
+        for i in range(places):
+            for j in range(i + 1, places):
+                along = middles[j] - middles[i]
+                t = np.clip((points[members] - middles[i]) @ along / max(float(along @ along), 1e-18), 0.0, 1.0)
+                off = np.linalg.norm(points[members] - (middles[i] + t[:, None] * along), axis=1)
+                closest = np.minimum(closest, off)
+        if closest.max() > HANG_WIDTH:
+            continue
+        found.append((members, holding, float(farthest[stretch])))
+    return found
+
+
+def _hung(pairs, lengths, stretches, count):
+    """``stretches`` (see `_stretches`, of ``count`` points joined by ``pairs`` of ``lengths``) put together for
+    `_hang`: (their points and the neighbours holding them, as indices; which of them hold; the edges among them, as
+    pairs of indices into them; each edge's weight, the inverse of its length; each point's stretch, -1 for the
+    holding ones; how far off the body each stretch reaches), or None without any stretch."""
+    if not stretches:
+        return None
+    owner = np.full(count, -1, dtype=np.int64)
+    for index, (members, _holding, _reach) in enumerate(stretches):
+        owner[members] = index
+    nodes = np.unique(np.concatenate([np.concatenate((members, holding)) for members, holding, _reach in stretches]))
+    local = np.full(count, -1, dtype=np.int64)
+    local[nodes] = np.arange(len(nodes))
+    kept = (local[pairs] >= 0).all(axis=1) & (owner[pairs] >= 0).any(axis=1)
+    return (nodes, owner[nodes] < 0, local[pairs[kept]], 1.0 / np.maximum(lengths[kept], 1e-9), owner[nodes],
+            np.array([reach for _members, _holding, reach in stretches]))
+
+
+def _hanging(points, pairs, distance, held):
+    """The stretches of ``points`` hanging between places they're held at (see `_stretches`), as `_hang` takes
+    them (see `_hung`), or None without any."""
+    pairs, lengths = _joins(points, pairs)
+    return _hung(pairs, lengths, _stretches(points, pairs, lengths, distance, held), len(points))
+
+
+def _hang(start, points, hung, distances):
+    """``points`` (moved from ``start``) with the stretches ``hung`` (see `_hung`) moving as the places they're held
+    at do, filled in smoothly along their edges (the harmonic fill, each edge weighing the inverse of its length, so a
+    straight strap stays straight however its vertices are spread). ``distances(points)`` gives how far points are from
+    the target shape: a stretch reaching less than HANG_FAR off it there, or off the source shape, moves that way only
+    partly (see HANG_LOW)."""
+    nodes, holds, edges, weights, owner, reach = hung
+    moved = points[nodes] - start[nodes]
+    fill = _screened_fill(moved, np.zeros(len(nodes)), edges, len(nodes), 1.0, 0.0, fixed=holds, start=moved,
+                          edge_weights=weights)
+    there = np.zeros(len(reach))
+    np.maximum.at(there, owner[~holds], distances(start[nodes[~holds]] + fill[~holds]))
+    share = _smoothstep(HANG_LOW, HANG_FAR, np.minimum(reach, there))
+    share = np.where(holds, 0.0, share[np.maximum(owner, 0)])[:, None]
+    points = points.copy()
+    points[nodes] = start[nodes] + moved + share * (fill - moved)
+    return points
+
 def keep_rigid(before, after, groups, on_body=None, together=None):
     """Move each group of points (label >= 0 in ``groups``) from ``before`` the rigid way (rotation and
     translation) that comes closest to where they are in ``after``, in place.
@@ -1861,22 +2008,31 @@ def skipped_parts():
 
 
 def _screened_fill(values, weights, edges, count, stiffness, hold, fixed=None, start=None, iterations=2000,
-                   tolerance=1e-7):
+                   tolerance=1e-7, edge_weights=None):
     """Solve (W + stiffness L + hold I) x = W values over a graph of ``count`` vertices (``edges``: pairs; L
-    its uniform Laplacian, W the diagonal of ``weights``), each column by conjugate gradients with a Jacobi
-    preconditioner, from ``start`` (else ``values`` where weighted, 0 elsewhere). That smooths ``values``
-    where they're weighted, and fills in the rest smoothly, fading to 0 over about sqrt(stiffness / hold)
-    edges from the weighted ones. Where ``fixed`` (a mask), x is ``values`` exactly, and the rest is solved
-    around it."""
+    its Laplacian, uniform or with ``edge_weights``, W the diagonal of ``weights``), each column by conjugate
+    gradients with a Jacobi preconditioner, from ``start`` (else ``values`` where weighted, 0 elsewhere). That
+    smooths ``values`` where they're weighted, and fills in the rest smoothly, fading to 0 over about
+    sqrt(stiffness / hold) edges from the weighted ones. Where ``fixed`` (a mask), x is ``values`` exactly, and
+    the rest is solved around it."""
     a, b = edges[:, 0], edges[:, 1]
     values = np.asarray(values, dtype=np.float64).reshape(count, -1)
     weights = np.asarray(weights, dtype=np.float64)
     free = np.ones((count, 1)) if fixed is None else (~np.asarray(fixed, dtype=bool)).astype(np.float64)[:, None]
-    degree = (np.bincount(a, minlength=count) + np.bincount(b, minlength=count)).astype(np.float64)
+    if edge_weights is None:
+        degree = (np.bincount(a, minlength=count) + np.bincount(b, minlength=count)).astype(np.float64)
+    else:
+        edge_weights = np.asarray(edge_weights, dtype=np.float64)
+        degree = np.bincount(a, weights=edge_weights, minlength=count) + \
+            np.bincount(b, weights=edge_weights, minlength=count)
     diagonal = (weights + stiffness * degree + hold)[:, None]
 
     def around(x):
-        return np.stack([np.bincount(a, weights=x[b, k], minlength=count) + np.bincount(b, weights=x[a, k], minlength=count)
+        if edge_weights is None:
+            return np.stack([np.bincount(a, weights=x[b, k], minlength=count) +
+                             np.bincount(b, weights=x[a, k], minlength=count) for k in range(x.shape[1])], axis=1)
+        return np.stack([np.bincount(a, weights=edge_weights * x[b, k], minlength=count) +
+                         np.bincount(b, weights=edge_weights * x[a, k], minlength=count)
                          for k in range(x.shape[1])], axis=1)
 
     def times(x):

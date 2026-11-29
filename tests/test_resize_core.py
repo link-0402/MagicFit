@@ -558,6 +558,76 @@ def test_rigid_parts():
     check(np.allclose(sizes, 0.02 * np.sqrt(3.0)), "loose parts: sized by their bounding box")
 
 
+def test_hanging_strap():
+    # A bar between the two breasts, held where its ends lie on them and 4 cm off the chest between them, its
+    # vertices spread unevenly (10 mm apart on the left, 2.5 mm on the right), quads without diagonals.
+    shape_change, large, small, quads = change()
+    tris = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+    xs = np.concatenate([np.linspace(-0.05, 0.0, 6)[:-1], np.linspace(0.0, 0.05, 21)])
+    bar, bar_quads = resize.grid(xs, np.array([-0.032, -0.028]), lambda x, z: np.full(np.shape(x), -0.131))
+    edge_list = np.concatenate([bar_quads[:, [0, 1]], bar_quads[:, [1, 2]], bar_quads[:, [2, 3]], bar_quads[:, [3, 0]]])
+    distance = resizing._distances(bar, large, tris.tolist())
+    check(distance.min() < resizing.HANG_NEAR and distance.max() > resizing.HANG_FAR,
+          "hanging bar: its ends lie on the breasts ({:.1f} mm), its middle off the chest ({:.0f} mm)".format(
+              distance.min() * 1000, distance.max() * 1000))
+
+    # Its points lying on the breasts hold it (they turn with the breasts' surface): the innermost columns with any.
+    on = distance.reshape(len(xs), 2).min(axis=1) <= resizing.HANG_NEAR
+    left, right = np.flatnonzero(on & (xs < 0.0)).max(), np.flatnonzero(on & (xs > 0.0)).min()
+
+    def bend(moved):
+        """How far the middle of the bar's columns between its holds lies off the line between them."""
+        middle = moved.reshape(len(xs), 2, 3).mean(axis=1)
+        along = (middle[right] - middle[left]) / np.linalg.norm(middle[right] - middle[left])
+        off = middle[left:right + 1] - middle[left]
+        return np.linalg.norm(off - np.outer(off @ along, along), axis=1).max()
+
+    alone = shape_change.apply(bar)
+    hung = shape_change.apply(bar, edges=edge_list)
+    check(bend(alone) > 0.01, "hanging bar: moved with the body under it, it bends ({:.1f} mm)".format(bend(alone) * 1000))
+    check(bend(hung) < 0.001, "hanging bar: held at both ends, it stays straight ({:.2f} mm)".format(bend(hung) * 1000))
+    check(np.abs(hung[:2] - alone[:2]).max() < 0.001 and np.abs(hung[-2:] - alone[-2:]).max() < 0.001,
+          "hanging bar: its ends still go with the breasts")
+    check(float(signed_distance(hung, small, quads).min()) > 0.0, "hanging bar: stays in front of the body")
+    check(resize.flipped(bar, hung, np.concatenate([bar_quads[:, [0, 1, 2]], bar_quads[:, [0, 2, 3]]])) == 0,
+          "hanging bar: no face turned over")
+
+    # Held at one end only (a strap hanging down from a cup), nothing holds it straight: it moves as before.
+    half = xs <= 0.0
+    keep = np.repeat(half, 2)
+    index = np.full(len(bar), -1)
+    index[keep] = np.arange(keep.sum())
+    half_edges = index[edge_list[(keep[edge_list]).all(axis=1)]]
+    check(resizing._hanging(bar[keep], half_edges, distance[keep], np.zeros(keep.sum(), dtype=bool)) is None,
+          "hanging bar: held at one end only, it doesn't hang between holds")
+    found = resizing._hanging(bar, edge_list, distance, np.zeros(len(bar), dtype=bool))
+    check(found is not None and found[1].sum() >= 2 and (~found[1]).sum() == (distance > resizing.HANG_NEAR).sum(),
+          "hanging bar: the whole stretch off the body hangs, from the points on the breasts")
+    # A sheet 3 cm tall standing off the cleavage, held by both breasts (a top's front), isn't a strap: it moves as before.
+    sheet, sheet_quads = resize.grid(xs, np.linspace(-0.045, -0.015, 7), lambda x, z: np.full(np.shape(x), -0.131))
+    sheet_edges = np.concatenate([sheet_quads[:, [0, 1]], sheet_quads[:, [1, 2]], sheet_quads[:, [2, 3]],
+                                  sheet_quads[:, [3, 0]]])
+    sheet_distance = resizing._distances(sheet, large, tris.tolist())
+    check(resizing._hanging(sheet, sheet_edges, sheet_distance, np.zeros(len(sheet), dtype=bool)) is None,
+          "hanging bar: a sheet 3 cm tall in its place doesn't hang (only straps do)")
+    # Held by rigid parts at its ends instead (rings), it hangs from them.
+    held = distance > 0.0
+    held[np.abs(bar[:, 0]) < 0.045] = False
+    found = resizing._hanging(bar, edge_list, np.full(len(bar), 0.04), held)
+    check(found is not None, "hanging bar: rigid parts at its ends hold it too")
+    # A stretch that comes to lie near the body at the target size is no strap in the air there: it moves as before,
+    # one that still stands off it moves with its holds, and one in between partly.
+    found = resizing._hanging(bar, edge_list, distance, np.zeros(len(bar), dtype=bool))
+    low, far = resizing.HANG_LOW, resizing.HANG_FAR
+    near, between, off = (resizing._hang(bar, alone, found, lambda points, at=at: np.full(len(points), at))
+                          for at in (low - 0.001, 0.5 * (low + far), far + 0.001))
+    check(np.abs(near - alone).max() < 1e-9 and bend(off) < 0.001 and bend(off) < bend(between) < bend(alone),
+          "hanging bar: lying near the body at the target size it moves as before ({:.1f} mm bent), half way there "
+          "partly ({:.1f} mm)".format(bend(near) * 1000, bend(between) * 1000))
+    check(resizing._hanging(bar, edge_list, np.minimum(distance, low), np.zeros(len(bar), dtype=bool)) is None,
+          "hanging bar: reaching no farther off the body than HANG_LOW, it doesn't hang")
+
+
 def test_skin_follows_body():
     shape_change, large, small, quads = change()
     tris = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])

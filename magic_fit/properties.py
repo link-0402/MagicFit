@@ -1288,7 +1288,8 @@ class BodyFitBrushSettings(bpy.types.PropertyGroup):
         name="Keep Close",
         description=(
             "Afterwards, move clothing that ended up floating off the new body or sinking into it back to its "
-            "old distance from the skin"
+            "old distance from the skin, and keep clothing hanging off the body between two places it's held at "
+            "(a bar between the cups) stretched between them"
         ),
         default=True,
     )
