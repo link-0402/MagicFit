@@ -352,6 +352,7 @@ class MAGIC_FIT_OT_transfer_weights(bpy.types.Operator):
                 if settings.use_cplus:
                     transfer.lift_buried(target)
                 transfer.balance_sides(target, names)
+                transfer.keep_sides(target, names, settings)
                 if settings.crotch_smoothing:
                     transfer.smooth_crotch(target, settings)
                 transfer.process_weights(target, settings)

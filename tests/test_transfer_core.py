@@ -233,6 +233,63 @@ class NumericalTests(unittest.TestCase):
         self.assertEqual(transfer.split_like_skin(target, ['a_l', 'j_kosi', 'a_r', 'b_l', 'b_r', 'x_l', 'x_r']), 0)
         np.testing.assert_allclose(target['weights'], weights)
 
+    def test_parts_on_one_side_keep_only_its_bones(self):
+        names = ['a_l', 'c', 'a_r', 'b_l', 'b_r']
+        # Loose parts 4 mm apart across x, in a frame 0.1 off the world's: a band on the left (+x) crossing the middle
+        # with one of its 16 columns, its mirror image, a strip across the middle, and a part 2 to 12 cm out with a
+        # quarter of it across.
+        grids = [flat_grid(xs, [0, 0.004], z) for xs, z in (
+            (np.linspace(-0.002, 0.058, 16), 0), (np.linspace(-0.058, 0.002, 16), 0.01),
+            (np.linspace(-0.03, 0.03, 16), 0.02), (np.linspace(-0.03, 0.12, 16), 0.03))]
+        shift = np.array([0.1, 0, 0])
+        vertices = np.vstack([v for v, _f in grids]) + shift
+        triangles = np.vstack([f + 32 * k for k, (_v, f) in enumerate(grids)])
+        frame = np.eye(4)
+        frame[:3, 3] = shift
+        weights = np.tile([0.3, 0.2, 0.2, 0.2, 0.1], (len(vertices), 1))
+        # The body: its _l bones on +x.
+        body = dict(vertices=np.array([[0.05, 0, 0], [-0.05, 0, 0]]) + shift, triangles=np.zeros((0, 3), dtype=int),
+                    weights=np.array([[1.0, 0, 0, 0, 0], [0, 0, 1.0, 0, 0]]))
+        supported = np.ones(len(vertices), dtype=bool)
+        supported[5] = False
+        settings = SimpleNamespace(virtual_merge=False, virtual_merge_distance=0.0)
+        target = dict(vertices=vertices, triangles=triangles, weights=weights.copy(), mirror=frame, source=body,
+                      supported=supported)
+        # Each band's 4 columns across the middle or within SIDE_NEAR of it and the 2 fading out by twice it, but for
+        # Partial Reweight's unsolved vertex.
+        self.assertEqual(transfer.keep_sides(target, names, settings), 23)
+        kept = target['weights']
+        x = vertices[:, 0] - shift[0]
+        share = wt._smoothstep((2 * transfer.SIDE_NEAR - np.where(np.arange(len(x)) < 32, x, -x))
+                               / transfer.SIDE_NEAR)
+        for row in range(64):
+            # The other side's bones move onto their twins on the band's side, as far as share says; farther out,
+            # and where the transfer doesn't solve, it keeps them.
+            other, own = ([2, 4], [0, 3]) if row < 32 else ([0, 3], [2, 4])
+            expected = weights[row].copy()
+            if row != 5:
+                expected[own] += share[row] * weights[row, other]
+                expected[other] *= 1 - share[row]
+            np.testing.assert_allclose(kept[row], expected, atol=1e-9)
+        np.testing.assert_allclose(kept[0], [0.5, 0.2, 0, 0.3, 0], atol=1e-9)
+        np.testing.assert_allclose(kept[31], weights[31])
+        # The strip across the middle and the part too much across: as they were.
+        np.testing.assert_allclose(kept[64:], weights[64:])
+        # An armature scaled 10 times: the same parts, SIDE_OFF in world units.
+        target.update(weights=weights.copy(), mirror=frame @ np.diag([10.0, 10.0, 10.0, 1.0]))
+        self.assertEqual(transfer.keep_sides(target, names, settings), 23)
+        target['mirror'] = frame
+        # The body's _l bones on -x: the left band keeps the _r ones.
+        body['weights'] = body['weights'][::-1]
+        target.update(weights=weights.copy())
+        self.assertEqual(transfer.keep_sides(target, names, settings), 23)
+        np.testing.assert_allclose(target['weights'][0], [0, 0.2, 0.5, 0, 0.3], atol=1e-9)
+        # Not matched in the rest pose, or no paired bones: nothing.
+        target.update(weights=weights.copy())
+        self.assertEqual(transfer.keep_sides(dict(target, mirror=None), names, settings), 0)
+        self.assertEqual(transfer.keep_sides(target, ['a', 'c', 'd', 'b_l', 'e'], settings), 0)
+        np.testing.assert_allclose(target['weights'], weights)
+
     def test_lift_takes_a_buried_bridge_out_of_the_skin(self):
         # Skin at z == 0 with 0.2 of bone b, which the template moves 20 mm up (the skin 4 mm), as it does c_r but not
         # c_l. Vertices with 0.05 of b 2.5 mm over the skin, 2 cm over it and 0.1 mm over it; with 0.15 of it 2 mm
@@ -3056,6 +3113,7 @@ class CreaseSmoothingTests(TransferScene, unittest.TestCase):
         zone = (rest[:, 2] < 0.03) & (np.abs(x) < wt.CROTCH_REACH)
         self.settings.crotch_smoothing = True
         smooth, split, process = transfer.smooth_crotch, transfer.split_like_skin, transfer.process_weights
+        sides, balance = transfer.keep_sides, transfer.balance_sides
         calls, results, stretch = [], {}, {}
 
         def smoothed(*args):
@@ -3066,12 +3124,22 @@ class CreaseSmoothingTests(TransferScene, unittest.TestCase):
             calls.append(('split_like_skin', None))
             return split(*args)
 
+        def kept(*args):
+            calls.append(('keep_sides', None))
+            return sides(*args)
+
+        def balanced(*args):
+            calls.append(('balance_sides', None))
+            return balance(*args)
+
         def limited(*args):
             calls.append(('process_weights', None))
             return process(*args)
         with patch.object(wt, 'HEM_LEGS', ('L', 'R')), \
                 patch.object(transfer, 'smooth_crotch', side_effect=smoothed), \
                 patch.object(transfer, 'split_like_skin', side_effect=splitted), \
+                patch.object(transfer, 'keep_sides', side_effect=kept), \
+                patch.object(transfer, 'balance_sides', side_effect=balanced), \
                 patch.object(transfer, 'process_weights', side_effect=limited):
             for label, passes in (('plain', 0), ('averaged', wt.CROTCH_PASSES)):
                 calls.clear()
@@ -3085,17 +3153,18 @@ class CreaseSmoothingTests(TransferScene, unittest.TestCase):
                 posed = self.posed(gusset)
                 stretch[label] = (np.linalg.norm(posed[edges[:, 1]] - posed[edges[:, 0]], axis=1)
                                   / np.linalg.norm(rest[edges[:, 1]] - rest[edges[:, 0]], axis=1)).max()
-            # Split like the skin, averaged, then limited.
+            # Split like the skin, sides kept (after balance_sides), averaged, then limited.
             self.assertEqual([name for name, _changed in calls],
-                             ['split_like_skin', 'smooth_crotch', 'process_weights'])
-            self.assertGreater(calls[1][1], 0)
+                             ['split_like_skin', 'balance_sides', 'keep_sides', 'smooth_crotch', 'process_weights'])
+            self.assertGreater(calls[3][1], 0)
             bone.rotation_euler = (0, 0, 0)
             bpy.context.view_layer.update()
             # With Smooth Crotch off it isn't run: the weights are what no pass gives.
             calls.clear()
             self.settings.crotch_smoothing = False
             self.assertEqual(bpy.ops.magic_fit.transfer_weights(), {'FINISHED'})
-            self.assertEqual([name for name, _changed in calls], ['split_like_skin', 'process_weights'])
+            self.assertEqual([name for name, _changed in calls],
+                             ['split_like_skin', 'balance_sides', 'keep_sides', 'process_weights'])
             off = self.read(gusset, ['L', 'R'])
             self.settings.crotch_smoothing = True
             self.settings.num_limit_groups = 1

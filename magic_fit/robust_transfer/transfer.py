@@ -11,7 +11,8 @@
 # out where the template's skin would bury it (lift_buried), and meshes matched in the rest pose get
 # mirror-symmetric weights where they are symmetric themselves (balance_sides). Without Customize+, those meshes
 # have the weights of the cloth between the legs averaged with their neighbours' (smooth_crotch). Cloth on the butt
-# first moves the split of each left/right pair partway to the skin's under it (split_like_skin).
+# first moves the split of each left/right pair partway to the skin's under it (split_like_skin); after balancing,
+# loose parts on one side of the body keep only that side's bones near the middle (keep_sides).
 import numpy as np
 from mathutils.bvhtree import BVHTree
 from scipy import sparse
@@ -96,6 +97,16 @@ BALANCE_GAP = (0.002, 0.004)
 CLEFT_BONES = ('iv_shiri_l', 'iv_shiri_r', 'ya_shiri_phys_l', 'ya_shiri_phys_r')
 CLEFT_FLOOR = 0.1
 CLEFT_LEAN = 0.5
+# Sides: a loose part (welded as for the solve) lying on one side of the body, SIDE_SHARE of its vertices on that
+# side of the middle and its median SIDE_OFF or more off it, keeps only that side's bones across the middle and within
+# SIDE_NEAR of it, fading out by twice that: what it has there of the other side's (their _l / _r twins) moves to its
+# own. Farther out it keeps what the skin gave it. On thighs that touch, the inner edge of a lace ring or a stocking top
+# around one thigh crosses the middle by up to 10 mm, matched the other thigh and followed it; authors keep each band
+# on its own thigh. After balance_sides, which blends a vertex near the middle with what lies across from it (the
+# band's own crossing edge) and brought most of the other side back.
+SIDE_SHARE = 0.9
+SIDE_OFF = 0.02
+SIDE_NEAR = 0.01
 
 
 def armature_key(obj, fallback=None):
@@ -594,6 +605,63 @@ def balance_sides(target, names):
     share = 0.5 * weighttransfer._smoothstep((BALANCE_GAP[1] - gaps) / (BALANCE_GAP[1] - BALANCE_GAP[0]))
     weights[rows] = (1 - share[:, np.newaxis]) * weights[rows] + share[:, np.newaxis] * other
     return int(np.count_nonzero(share > 0))
+
+
+def keep_sides(target, names, settings):
+    """Give the loose parts of ``target`` lying on one side of the body only that side's bones near the middle (see
+    SIDE_SHARE), on the vertices the transfer solves and writes, after balance_sides and before the group limit
+    (process_weights), if it was matched in the rest pose of the body's armature
+    (``target['mirror']``, whose x == 0 plane is the middle; which side the ``_l`` bones are on is read from the body,
+    ``target['source']``). ``names``: the weight columns' bones. Returns how many vertices changed."""
+    frame, source = target.get('mirror'), target.get('source')
+    twins = mirror_columns(names)
+    left = np.array([column for column, name in enumerate(names) if name.endswith('_l') and twins[column] != column],
+                    dtype=np.int64)
+    if frame is None or source is None or not len(left):
+        return 0
+    right = twins[left]
+    inverse = np.linalg.inv(np.asarray(frame, dtype=np.float64))
+    body = np.asarray(source['weights'], dtype=np.float64)
+    lean = body[:, left].sum(axis=1) - body[:, right].sum(axis=1)
+    # +1 where the _l bones lie on the +x side of the middle
+    sign = np.sign(np.dot(np.asarray(source['vertices'], dtype=np.float64) @ inverse[0, :3] + inverse[0, 3], lean))
+    if sign == 0:
+        return 0
+    vertices = np.asarray(target['vertices'], dtype=np.float64)
+    # In world units: an armature scaled as a whole scales its x
+    x = sign * (vertices @ inverse[0, :3] + inverse[0, 3]) * np.linalg.norm(np.asarray(frame)[:3, 0])
+    triangles = np.asarray(target['triangles'], dtype=np.int64).reshape(-1, 3)
+    merge = weighttransfer.find_vertex_merge_map(vertices, weld_distance(settings))
+    clusters = int(merge.max()) + 1 if len(merge) else 0
+    joined = merge[triangles]
+    graph = sparse.coo_matrix((np.ones(3 * len(joined)), (np.r_[joined[:, 0], joined[:, 1], joined[:, 2]],
+                                                         np.r_[joined[:, 1], joined[:, 2], joined[:, 0]])),
+                              shape=(clusters, clusters)).tocsr()
+    parts = csgraph.connected_components(graph, directed=False)[1][merge]
+    # Partial Reweight keeps the vertices it can't solve or doesn't reach.
+    solved = np.asarray(target.get('supported', np.ones(len(vertices), dtype=bool)), dtype=bool)
+    if 'strength' in target:
+        solved = solved & (target['strength'] > 0)
+    weights = target['weights']
+    changed = 0
+    order = np.argsort(parts, kind='stable')
+    for rows in np.split(order, np.flatnonzero(np.diff(parts[order])) + 1):
+        middle = float(np.median(x[rows]))
+        if abs(middle) < SIDE_OFF or np.mean(np.sign(x[rows]) == np.sign(middle)) < SIDE_SHARE:
+            continue
+        other = right if middle > 0 else left
+        near = weighttransfer._smoothstep((2 * SIDE_NEAR - np.sign(middle) * x[rows]) / SIDE_NEAR)
+        keep = solved[rows] & (near > 0)
+        rows, near = rows[keep], near[keep]
+        moving = weights[np.ix_(rows, other)] * near[:, np.newaxis]
+        touched = np.any(moving != 0, axis=1)
+        if not touched.any():
+            continue
+        rows, moving = rows[touched], moving[touched]
+        weights[np.ix_(rows, twins[other])] += moving
+        weights[np.ix_(rows, other)] -= moving
+        changed += len(rows)
+    return changed
 
 
 def smooth_crotch(target, settings):
