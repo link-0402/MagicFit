@@ -56,13 +56,19 @@ MAX_DISTANCE = 0.05
 # under a template (butt 2x) the cheeks swell over it and bury it: its weights followed them out 24 mm where the
 # cheek edge beside it went 27 mm, and 11 mm inwards. Where the template's skin would cover a bridging vertex, its
 # weights change as little as they can to move it straight out, LIFT_MARGIN clear of the skin, among the bones it has
-# and their other-side twins (the butt's jiggle bones moved the cleft's middle 66 mm out, the hips 21 mm). At most
-# LIFT_MAX of its weight moves. On 59 garments under the user's template that clipped 1-4 % less and stretched 5-7 %
-# more (up to 22 % without the template); a cap of 0.3, the skin's bones as well or the change spread over three rings
-# of neighbours stretched more. Against the built-in template (template_pose) it hardly helped, so plain Transfer
-# doesn't lift.
+# (the butt's jiggle bones moved the cleft's middle 66 mm out, the hips 21 mm). At most LIFT_MAX of its weight moves.
+# On 59 garments under the user's template that clipped 1-4 % less and stretched 5-7 % more (up to 22 % without the
+# template); a cap of 0.3, the skin's bones as well or the change spread over three rings of neighbours stretched
+# more. Against the built-in template (template_pose) it hardly helped, so plain Transfer doesn't lift. The bones it
+# has are those it has LIFT_FLOOR of or more, and it goes no further out than it was at rest: a dress's chest, 9 mm
+# under the skin at rest and a little deeper under the template, was lifted with a thigh it had 1e-6 of, whose scaling
+# about the hip 30 cm below moved it far per unit of weight, and took 0.1 of it, tearing the dress walking (588 edges
+# growing over 10 mm in 7 plain poses, 5 without the lift); sweatpants' waist tore the same way without the rest limit
+# (60 edges, none with it). Their other-side twins aren't taken: they put one leg's bones on the other foot's shoe
+# (1,967 edges over 10 mm on an outfit, 175 without them), and bikini bottoms clipped as little without them.
 LIFT_MARGIN = 0.001
 LIFT_MAX = 0.1
+LIFT_FLOOR = 1e-3
 # Balance: the body is symmetric, so a mesh matched in the rest pose is given mirror-symmetric weights wherever it is
 # symmetric itself: each vertex averages its weights with the mirrored ones at its mirror image on the mesh, fully
 # within the first distance of the mesh, fading out by the second. Under a template moving a cheek's skin 54 mm
@@ -371,9 +377,9 @@ def follow_hems(batch, domain, settings, partial):
     strides of weighttransfer.hem_follow need, and anywhere as far as sitting needs
     (weighttransfer.flex_follow), and solve again on the same Laplacian. Meshes with a Customize+-like
     template (``target['cplus']``) also follow the skin wherever it would pass through them, with rings of
-    their neighbours (weighttransfer.spread_pull). Without Customize+ (``settings.use_cplus`` off) the
-    template is the built-in one, and its pins mustn't tear the mesh (weighttransfer.FOLLOW_TEAR): it pulls
-    nothing where the mesh bridges a crease, and the pins weighttransfer.torn_pins finds are let go."""
+    their neighbours (weighttransfer.spread_pull). Its pins mustn't tear the mesh (weighttransfer.FOLLOW_TEAR):
+    the pins weighttransfer.torn_pins finds are let go, and without Customize+ (``settings.use_cplus`` off),
+    where the template is the built-in one, it pulls nothing where the mesh bridges a crease."""
     offsets = np.cumsum([0] + [len(t['vertices']) for t in batch])
     pulls = [np.zeros(len(t['vertices'])) for t in batch]
     # Meshes solved together are checked together (their seams aren't hems), each group of them with
@@ -443,15 +449,14 @@ def follow_hems(batch, domain, settings, partial):
     triangles = np.concatenate([t['triangles'] + offset for t, offset in zip(batch, offsets)])
     prior, confidences = held(templates)
     confidence = np.concatenate(confidences)
-    if built_in:
-        before = np.concatenate([target_confidence(t) for t in batch])
-        loose = weighttransfer.torn_pins(
-            triangles, weighttransfer.find_vertex_merge_map(vertices, weld_distance(settings)), prior,
-            np.concatenate([t['weights'] for t in batch]), confidence >= 1, (confidence >= 1) & (before < 1))
-        if np.any(loose):
-            prior, confidences = held([np.where(loose[start:end], 0.0, template)
-                                       for template, start, end in zip(templates, offsets, offsets[1:])])
-            confidence = np.concatenate(confidences)
+    before = np.concatenate([target_confidence(t) for t in batch])
+    loose = weighttransfer.torn_pins(
+        triangles, weighttransfer.find_vertex_merge_map(vertices, weld_distance(settings)), prior,
+        np.concatenate([t['weights'] for t in batch]), confidence >= 1, (confidence >= 1) & (before < 1))
+    if np.any(loose):
+        prior, confidences = held([np.where(loose[start:end], 0.0, template)
+                                   for template, start, end in zip(templates, offsets, offsets[1:])])
+        confidence = np.concatenate(confidences)
     domain = weighttransfer.reweight_domain(domain, vertices, triangles, prior, confidence >= 1, confidence)
     if domain is None:
         return
@@ -490,10 +495,10 @@ def mirror_columns(names):
                      for column, name in enumerate(names)], dtype=np.int64)
 
 
-def lift_buried(target, names):
+def lift_buried(target):
     """Lift the vertices of ``target`` that bridge a crease out of the skin where its template (``target['cplus']``)
-    would bury them (see LIFT_MARGIN), with the body it was matched against (``target['source']``) skinned by it.
-    ``names``: the weight columns' bones. Returns how many vertices were lifted."""
+    would bury them (see LIFT_MARGIN), with the body it was matched against (``target['source']``) skinned by it,
+    as far as it was out of the plain body. Returns how many vertices were lifted."""
     matrices, source, spans = target.get('cplus'), target.get('source'), target.get('spans')
     if matrices is None or source is None or spans is None:
         return 0
@@ -502,10 +507,12 @@ def lift_buried(target, names):
     if not len(rows):
         return 0
     skin = weighttransfer._skin(source['vertices'], weighttransfer._normalized_rows(source['weights']), matrices)
-    tree = BVHTree.FromPolygons(skin.tolist(), np.asarray(source['triangles']).tolist(), all_triangles=True)
+    triangles = np.asarray(source['triangles']).tolist()
+    tree = BVHTree.FromPolygons(skin.tolist(), triangles, all_triangles=True)
+    rest = BVHTree.FromPolygons(np.asarray(source['vertices'], dtype=np.float64).tolist(), triangles,
+                                all_triangles=True)
     current = weighttransfer._normalized_rows(weights[rows])
     posed = weighttransfer._skin(target['vertices'][rows], current, matrices)
-    twins = mirror_columns(names)
     homogeneous = np.append(target['vertices'][rows], np.ones((len(rows), 1)), axis=1)
     lifted = 0
     for k, row in enumerate(rows):
@@ -513,12 +520,15 @@ def lift_buried(target, names):
         if location is None:
             continue
         normal = np.asarray(normal)
-        needed = LIFT_MARGIN - float(np.dot(posed[k] - np.asarray(location), normal))
+        clear = LIFT_MARGIN
+        at, rest_normal, _index, _distance = rest.find_nearest(target['vertices'][row].tolist())
+        if at is not None:
+            clear = min(clear, float(np.dot(target['vertices'][row] - np.asarray(at), np.asarray(rest_normal))))
+        needed = clear - float(np.dot(posed[k] - np.asarray(location), normal))
         if needed <= 0:
             continue
         w = current[k]
-        columns = np.flatnonzero(w > 0)
-        columns = np.union1d(columns, twins[columns])
+        columns = np.flatnonzero(w >= LIFT_FLOOR)
         # Where each bone alone would put the vertex; the change moves it by needed along the normal, not across.
         places = np.einsum('cij,j->ci', matrices[columns][:, :3], homogeneous[k])
         step = solve_lift(w[columns], places, needed * normal)

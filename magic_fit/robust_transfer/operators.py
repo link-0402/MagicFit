@@ -349,7 +349,7 @@ class MAGIC_FIT_OT_transfer_weights(bpy.types.Operator):
             transfer.solve_targets(targets, settings, fallback, partial=settings.partial_reweight)
             for target in targets:
                 if settings.use_cplus:
-                    transfer.lift_buried(target, names)
+                    transfer.lift_buried(target)
                 transfer.balance_sides(target, names)
                 if settings.crotch_smoothing:
                     transfer.smooth_crotch(target, settings)

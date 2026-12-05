@@ -192,27 +192,37 @@ class NumericalTests(unittest.TestCase):
         self.assertEqual(transfer.balance_sides(target, names), 0)
 
     def test_lift_takes_a_buried_bridge_out_of_the_skin(self):
-        # Skin at z == 0 with 0.1 of bone b, which the template moves 20 mm up (the skin 2 mm); vertices with 0.05 of
-        # it 1 mm over the skin (it comes up level with the skin), 2 cm over it, and 2 mm under it.
+        # Skin at z == 0 with 0.2 of bone b, which the template moves 20 mm up (the skin 4 mm), as it does c_r but not
+        # c_l. Vertices with 0.05 of b 2.5 mm over the skin, 2 cm over it and 0.1 mm over it; with 0.15 of it 2 mm
+        # under it; with 0.0005 of it 1 mm over it; with 0.05 of c_l (no b) 1 mm over it.
         skin, faces = flat_grid(np.linspace(-0.02, 0.02, 5), np.linspace(-0.02, 0.02, 5))
         up = np.eye(4)
         up[2, 3] = 0.02
-        names = ['a', 'b']
-        target = dict(vertices=np.array([[0.001, 0.001, 0.001], [0.001, 0.001, 0.02], [0.006, 0.001, -0.002]]),
-                      weights=np.tile([0.95, 0.05], (3, 1)), distances=np.array([0.001, 0.02, 0.002]),
-                      spans=np.ones(3), cplus=np.array([np.eye(4), up]),
-                      source=dict(vertices=skin, triangles=faces, weights=np.tile([0.9, 0.1], (len(skin), 1))))
-        self.assertEqual(transfer.lift_buried(target, names), 2)
+        vertices = np.array([[0.001, 0.001, 0.0025], [0.001, 0.001, 0.02], [0.006, 0.001, 0.0001],
+                             [-0.006, 0.001, -0.002], [0.0, -0.006, 0.001], [-0.006, -0.006, 0.001]])
+        weights = np.array([[0.95, 0.05, 0, 0]] * 3 + [[0.85, 0.15, 0, 0], [0.9995, 0.0005, 0, 0],
+                                                       [0.95, 0, 0.05, 0]])
+        target = dict(vertices=vertices, weights=weights.copy(), distances=np.abs(vertices[:, 2]),
+                      spans=np.ones(len(vertices)), cplus=np.array([np.eye(4), up, np.eye(4), up]),
+                      source=dict(vertices=skin, triangles=faces,
+                                  weights=np.tile([0.8, 0.2, 0, 0], (len(skin), 1))))
+        self.assertEqual(transfer.lift_buried(target), 3)
         lifted = target['weights']
         np.testing.assert_allclose(lifted.sum(axis=1), 1, atol=1e-9)
-        # 1 mm + 20 mm * w_b clears the skin's 2 mm by LIFT_MARGIN, with no more of b than that needs.
-        np.testing.assert_allclose(0.001 + 0.02 * lifted[0, 1], 0.002 + transfer.LIFT_MARGIN, atol=1e-9)
+        # 2.5 mm + 20 mm * w_b clears the skin's 4 mm by LIFT_MARGIN, with no more of b than that needs.
+        np.testing.assert_allclose(0.0025 + 0.02 * lifted[0, 1], 0.004 + transfer.LIFT_MARGIN, atol=1e-9)
         # Clear of the skin: as it was. Too deep: no more than LIFT_MAX moves.
-        np.testing.assert_allclose(lifted[1], [0.95, 0.05])
-        np.testing.assert_allclose(lifted[2], [0.95 - transfer.LIFT_MAX, 0.05 + transfer.LIFT_MAX], atol=1e-9)
+        np.testing.assert_allclose(lifted[1], weights[1])
+        np.testing.assert_allclose(lifted[2], [0.95 - transfer.LIFT_MAX, 0.05 + transfer.LIFT_MAX, 0, 0], atol=1e-9)
+        # Under the skin at rest: only as far out as it was (2 mm under it, as deep as the template's skin moves).
+        np.testing.assert_allclose(-0.002 + 0.02 * lifted[3, 1], 0.004 - 0.002, atol=1e-9)
+        # A bone it has less than LIFT_FLOOR of doesn't lift it, however far it would move it.
+        np.testing.assert_allclose(lifted[4], weights[4])
+        # Nor does the other-side twin of a bone it has (c_r for c_l).
+        np.testing.assert_allclose(lifted[5], weights[5])
         # Without a template (or the body it was matched against), nothing.
         del target['cplus']
-        self.assertEqual(transfer.lift_buried(target, names), 0)
+        self.assertEqual(transfer.lift_buried(target), 0)
 
     def test_the_middle_of_a_crease_takes_both_walls(self):
         # Two walls 14 mm apart facing each other across x == 0, the one at -x weighted to the first bone.
@@ -744,13 +754,15 @@ class NumericalTests(unittest.TestCase):
         _column, _faces, weights = self.follow_strip(use_cplus=False, spans=1.0)
         np.testing.assert_allclose(weights, np.tile([0.0, 0.0, 1.0], (len(weights), 1)), atol=1e-6)
 
-    def test_customize_plus_template_pins_all_hold(self):
-        # With Customize+ the skin of that template is what the mesh has to stay clear of: every pin holds, in
-        # crease bridges too.
+    def test_customize_plus_template_pins_dont_tear_the_mesh_either(self):
+        # With Customize+ the skin of that template is what the mesh has to stay clear of: it pulls crease bridges
+        # too, but the pins that would put the whole difference on one edge are let go there as well.
         for spans in (0.0, 1.0):
-            column, _faces, weights = self.follow_strip(use_cplus=True, spans=spans)
-            np.testing.assert_allclose(weights[column < 0] - [1, 0, 0], 0, atol=1e-6)
-            np.testing.assert_allclose(weights[column >= 0] - [0, 1, 0], 0, atol=1e-6)
+            column, faces, weights = self.follow_strip(use_cplus=True, spans=spans)
+            np.testing.assert_allclose(weights[column <= -4] - [1, 0, 0], 0, atol=1e-6)
+            np.testing.assert_allclose(weights[column >= 4] - [0, 1, 0], 0, atol=1e-6)
+            edges = np.vstack((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+            self.assertLess(np.abs(weights[edges[:, 0]] - weights[edges[:, 1]]).sum(axis=1).max(), 0.8, spans)
 
     def crotch_sheet(self):
         """A sheet hanging between two hip joints 0.2 apart at z == 0 (knees at z == -0.4), cut along x == 0.015

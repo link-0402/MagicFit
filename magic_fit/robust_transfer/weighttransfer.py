@@ -724,18 +724,22 @@ TEMPLATE_BUST_SCALE = 1.3
 # Customize+, 112 % with the rings). Soft rings (trusted 0.95-0.99) lost most of that; 2 rings did a little worse.
 FOLLOW_RINGS = 3
 FOLLOW_RING_SHARE = 0.7
-# Without Customize+ (template_pose), those pins mustn't tear the mesh: two pinned neighbours whose closest points
-# lie on different walls (the two thighs across a crotch) each follow their own, and the edge between them takes
-# the whole difference when posed. So that template pulls nothing where the mesh bridges a crease (crease_bridges),
-# and of two pinned neighbours whose weights differ by FOLLOW_TEAR more (summed over the bones) than the solve's
-# did, both are let go again, with FOLLOW_TEAR_RINGS rings of the pins around them (torn_pins): tight meshes have
-# no crease bridges. Over 7 poses, plain and under a player's template, the inseam edges growing over 5 mm went
-# from 103 % of stock Robust Weight Transfer's to 76 % on 13 shorts and pants, and from 397 % to 91 % on a harness
-# and 4 bikini bottoms, for more clipping into the skin under the mesh (84 % of its to 99 %, and 55 % to 108 %).
-# Against its fork with Crease Smoothing: 133 % to 98 % and 1240 % to 285 %, at 70 % and 59 % of that one's
-# clipping. The bridge rule alone left the bottoms at 187 % of the stock one's; the pin rule alone left a pair of
-# loose shorts 56 edges growing over 10 mm for 14, and by itself tore 12 and 7 % more edges with 0 and 1 rings
-# than with 2, and no fewer with 3. With Customize+ every pin holds, as CPLUS_TRUST found it has to.
+# Those pins mustn't tear the mesh: two pinned neighbours whose closest points lie on different walls (the two thighs
+# across a crotch) each follow their own, and the edge between them takes the whole difference when posed. So without
+# Customize+ (template_pose) the template pulls nothing where the mesh bridges a crease (crease_bridges), and with or
+# without it, of two pinned neighbours whose weights differ by FOLLOW_TEAR more (summed over the bones) than the solve's
+# did, both are let go again, with FOLLOW_TEAR_RINGS rings of the pins around them (torn_pins): tight meshes have no
+# crease bridges. Over 7 poses, plain and under a player's template, the inseam edges growing over 5 mm went from 103 %
+# of stock Robust Weight Transfer's to 76 % on 13 shorts and pants, and from 397 % to 91 % on a harness and 4 bikini
+# bottoms, for more clipping into the skin under the mesh (84 % of its to 99 %, and 55 % to 108 %). Against its fork
+# with Crease Smoothing: 133 % to 98 % and 1240 % to 285 %, at 70 % and 59 % of that one's clipping. The bridge rule
+# alone left the bottoms at 187 % of the stock one's; the pin rule alone left a pair of loose shorts 56 edges growing
+# over 10 mm for 14, and by itself tore 12 and 7 % more edges with 0 and 1 rings than with 2, and no fewer with 3. With
+# Customize+ the crease bridges stay pulled (they bury a thong in the cleft under the template otherwise), but every pin
+# held tore: on 33 bench garments under a player's template the 7 plain poses had 13,109 / 902 / 7,816 edges growing
+# over 10 mm (shorts / bikini bottoms / outfits) against 8,461 / 37 / 2,938 without it. The pin rule there, with
+# lift_buried's limits, brought them to 9,030 / 37 / 3,115, standing in the template clipping 869 / 511 / 734 vertices
+# against 1,063 / 809 / 986 without Customize+.
 FOLLOW_TEAR = 0.15
 FOLLOW_TEAR_RINGS = 2
 # Sitting: each hip and both flexed HEM_FLEX degrees forward are checked on every matched vertex, like the hems
