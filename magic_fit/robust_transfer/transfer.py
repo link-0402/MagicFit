@@ -10,7 +10,8 @@
 # crease take both walls' weights (weighttransfer.between_walls). With Customize+, what bridges a crease is lifted
 # out where the template's skin would bury it (lift_buried), and meshes matched in the rest pose get
 # mirror-symmetric weights where they are symmetric themselves (balance_sides). Without Customize+, those meshes
-# have the weights of the cloth between the legs averaged with their neighbours' (smooth_crotch).
+# have the weights of the cloth between the legs averaged with their neighbours' (smooth_crotch). Cloth on the butt
+# first moves the split of each left/right pair partway to the skin's under it (split_like_skin).
 import numpy as np
 from mathutils.bvhtree import BVHTree
 from scipy import sparse
@@ -75,6 +76,23 @@ LIFT_FLOOR = 1e-3
 # sideways per unit of weight, a thong strip 1 mm off the middle with 0.13 of one cheek and 0.04 of the other slid
 # 7 mm into the other cheek.
 BALANCE_GAP = (0.002, 0.004)
+# Cleft: the skin in the butt cleft leans to its own side (each side's butt and thigh bones hold more of it), but the
+# solve evens that out: within 5 mm of the middle, cloth leaned 0.05 towards its skin's side where the skin leaned
+# 0.15 and authors' weights 0.08, and all the butt clipping of 14 author-weighted bottoms was in the cleft. So where
+# cloth lies on the butt (the skin's weights under it hold CLEFT_FLOOR or more of CLEFT_BONES), every left/right pair
+# of bones keeps its share but moves CLEFT_LEAN of the way to that skin's split, fully within SKIN_REACH of the skin
+# and not at all by twice that. Cloth in the cleft (within 2 cm of the middle) of 45 garments under its own skin or
+# inside the body, in 7 plain poses / standing in the user's template / its 7 poses under it: 462 / 1,767 / 12,637
+# vertices before, 407 / 1,028 / 6,842 after (the authors' 402 / 1,709 / 10,513); With Customize+ 671 / 1,118 / 9,781
+# before, 533 / 416 / 6,079 after. Cleft edges growing over 10 mm in the plain poses: 151 to 209 (183 to 224). All the
+# way (1.0) left nothing under its own skin but pushed the cloth into the other cheek (320 vertices inside the body in
+# plain poses on 12 bottoms for 99, as many as cloth glued to its skin) and twisted thong strips; 0.35 clipped more
+# under the template, 0.65 in the plain poses. First after the solve: lift_buried then lifts what the template still
+# buries (after it, the split undid the lift: 1,223 standing in the template), and balance_sides evens out the vertices
+# on the middle line, which took the skin of whichever wall of the cleft their closest point picked.
+CLEFT_BONES = ('iv_shiri_l', 'iv_shiri_r', 'ya_shiri_phys_l', 'ya_shiri_phys_r')
+CLEFT_FLOOR = 0.1
+CLEFT_LEAN = 0.5
 
 
 def armature_key(obj, fallback=None):
@@ -260,6 +278,8 @@ def match_target(target, source_vertices, source_triangles, source_normals,
         weighttransfer.find_vertex_merge_map(target['vertices'], weld_distance(settings)))
     # Not cast at all for fingers and toes: between_walls leaves vertices spanning nothing as they are.
     spans[digit_share >= weighttransfer.DIGIT_SHARE[0]] = 0.0
+    # The skin's own weights, before the walls are blended in (between_walls returns a copy): split_like_skin.
+    skin_weights = match.weights
     match.weights, _share = weighttransfer.between_walls(
         target['vertices'], match.points, match.distances, match.normals, match.weights, source_vertices,
         source_triangles, source_weights, surface_bvh, MAX_DISTANCE, spans,
@@ -274,7 +294,7 @@ def match_target(target, source_vertices, source_triangles, source_normals,
     # prepare_batch works it out again over meshes sharing a solve.
     target.update(weights=match.weights, masked=masked, outward=outward, digit_share=digit_share,
                   distances=match.distances, cosines=cosines, points=match.points, point_normals=match.normals,
-                  closest_weights=match.weights.copy(), spans=spans)
+                  closest_weights=match.weights.copy(), skin_weights=skin_weights, spans=spans)
     bridge_trust([target], settings)
     if strides is not None:
         # Where the body touches the mesh from outside, there's no leg under it to follow.
@@ -595,6 +615,48 @@ def smooth_crotch(target, settings):
     changed = int(np.count_nonzero(np.any(smoothed != weights, axis=1)))
     weights[:] = smoothed
     return changed
+
+
+def split_like_skin(target, names):
+    """Where ``target`` lies on the butt, move the split of each left/right pair of its weights partway to the skin's
+    under it (see CLEFT_BONES), on the vertices the transfer solves and writes, unless it's Rigid. Before lift_buried
+    and balance_sides (see CLEFT_LEAN), and before the group limit (process_weights): it can add the other side.
+    ``names``: the weight columns' bones. Returns how many vertices it reached."""
+    skin = target.get('skin_weights')
+    butt = [column for column, name in enumerate(names) if name in CLEFT_BONES]
+    if skin is None or not butt or target['obj'].magic_fit_transfer.rigid:
+        return 0
+    skin = np.asarray(skin, dtype=np.float64)
+    reach = weighttransfer.SKIN_REACH
+    fade = weighttransfer._smoothstep((2 * reach - np.asarray(target['distances'])) / reach)
+    totals = skin.sum(axis=1)
+    on_butt = (totals > 0) & (skin[:, butt].sum(axis=1) >= CLEFT_FLOOR * totals)
+    # Partial Reweight keeps the vertices it can't solve or doesn't reach.
+    solved = np.asarray(target.get('supported', np.ones(len(skin), dtype=bool)), dtype=bool)
+    if 'strength' in target:
+        solved = solved & (target['strength'] > 0)
+    rows = np.flatnonzero((fade > 0) & on_butt & solved)
+    if not len(rows):
+        return 0
+    twins = mirror_columns(names)
+    left = np.array([column for column, name in enumerate(names)
+                     if name.endswith('_l') and twins[column] != column], dtype=np.int64)
+    if not len(left):
+        return 0
+    right = twins[left]
+    weights = target['weights']
+    # The solve overshoots a little below nothing here and there (the group limit clips it): what's below goes.
+    lefts = np.clip(weights[np.ix_(rows, left)], 0, None).astype(np.float64)
+    pair = lefts + np.clip(weights[np.ix_(rows, right)], 0, None)
+    own = np.divide(lefts, pair, out=np.zeros_like(pair), where=pair > 0)
+    skin_lefts = skin[np.ix_(rows, left)]
+    skin_pair = skin_lefts + skin[np.ix_(rows, right)]
+    # A pair the skin there doesn't have keeps its split.
+    like = np.divide(skin_lefts, skin_pair, out=own.copy(), where=skin_pair > 0)
+    share = own + CLEFT_LEAN * fade[rows, np.newaxis] * (like - own)
+    weights[np.ix_(rows, left)] = pair * share
+    weights[np.ix_(rows, right)] = pair * (1 - share)
+    return int(len(rows))
 
 
 def solve_lift(weights, places, offset):

@@ -191,6 +191,48 @@ class NumericalTests(unittest.TestCase):
         del target['mirror']
         self.assertEqual(transfer.balance_sides(target, names), 0)
 
+    def test_cloth_on_the_butt_splits_each_pair_like_its_skin(self):
+        names = ['iv_shiri_l', 'j_kosi', 'iv_shiri_r', 'j_asi_a_l', 'j_asi_a_r', 'x_l', 'x_r']
+        # Butt skin leaning left (+x): butt 0.3 / 0.1, thighs 0.2 / 0.1, no x. Hip skin with 0.05 of the butt.
+        butt, hip = [0.3, 0.3, 0.1, 0.2, 0.1, 0, 0], [0.05, 0.8, 0, 0.15, 0, 0, 0]
+        cloth = [0.2, 0.35, 0.2, 0.05, 0.05, 0.1, 0.05]
+        # On the butt 5 mm, 15 mm and 20 mm off it, on the hip, and on the butt where Partial Reweight doesn't solve;
+        # last, on the butt with the solve's overshoot below nothing in a pair.
+        skin = np.array([butt, butt, butt, hip, butt, butt], dtype=np.float64)
+        weights = np.tile(cloth, (6, 1))
+        weights[5, :3] = [-0.01, 0.75, 0.01]
+        reach = wt.SKIN_REACH
+        target = dict(obj=SimpleNamespace(magic_fit_transfer=SimpleNamespace(rigid=False)), skin_weights=skin,
+                      weights=weights.copy(), distances=np.array([0.5, 1.5, 2.0, 0.5, 0.5, 0.5]) * reach,
+                      supported=np.array([True, True, True, True, False, True]))
+        self.assertEqual(transfer.split_like_skin(target, names), 3)
+        split = target['weights']
+        lean = transfer.CLEFT_LEAN
+        # Within SKIN_REACH, each pair moves CLEFT_LEAN of the way to the skin's split (0.75 / 0.25 of the butt pair,
+        # 2/3 / 1/3 of the thighs' from 1/2 / 1/2), keeping its share.
+        left = 0.5 + lean * 0.25
+        np.testing.assert_allclose(split[0, [0, 2]], [0.4 * left, 0.4 * (1 - left)], atol=1e-9)
+        left = 0.5 + lean * (2 / 3 - 0.5)
+        np.testing.assert_allclose(split[0, [3, 4]], [0.1 * left, 0.1 * (1 - left)], atol=1e-9)
+        # A pair the skin doesn't have keeps its split; unpaired bones stay.
+        np.testing.assert_allclose(split[:, [1, 5, 6]], weights[:, [1, 5, 6]])
+        # Halfway out to twice SKIN_REACH, half as far (smoothstep); at twice it, nothing.
+        left = 0.5 + lean * 0.5 * 0.25
+        np.testing.assert_allclose(split[1, [0, 2]], [0.4 * left, 0.4 * (1 - left)], atol=1e-9)
+        np.testing.assert_allclose(split[2], weights[2])
+        # Not on the butt (under CLEFT_FLOOR of its bones), or not solved: as it was.
+        np.testing.assert_allclose(split[3:5], weights[3:5])
+        # The overshoot goes, and what's left (all on the right) is split.
+        np.testing.assert_allclose(split[5, [0, 2]], [0.01 * lean * 0.75, 0.01 * (1 - lean * 0.75)], atol=1e-9)
+        np.testing.assert_allclose(split[:5].sum(axis=1), 1, atol=1e-9)
+        # Rigid meshes, or bones without the butt's: nothing.
+        target.update(weights=weights.copy())
+        target['obj'].magic_fit_transfer.rigid = True
+        self.assertEqual(transfer.split_like_skin(target, names), 0)
+        target['obj'].magic_fit_transfer.rigid = False
+        self.assertEqual(transfer.split_like_skin(target, ['a_l', 'j_kosi', 'a_r', 'b_l', 'b_r', 'x_l', 'x_r']), 0)
+        np.testing.assert_allclose(target['weights'], weights)
+
     def test_lift_takes_a_buried_bridge_out_of_the_skin(self):
         # Skin at z == 0 with 0.2 of bone b, which the template moves 20 mm up (the skin 4 mm), as it does c_r but not
         # c_l. Vertices with 0.05 of b 2.5 mm over the skin, 2 cm over it and 0.1 mm over it; with 0.15 of it 2 mm
@@ -2954,8 +2996,11 @@ class CreaseSmoothingTests(TransferScene, unittest.TestCase):
         fake.pose.bones['L'].scale = (1.4, 1.4, 1.4)
         bpy.context.view_layer.update()
         self.assertIsNone(operators.check_transfer_ready(bpy.context))
-        with patch.object(transfer, 'cplus_follow', wraps=transfer.cplus_follow) as follow:
+        with patch.object(transfer, 'cplus_follow', wraps=transfer.cplus_follow) as follow, \
+                patch.object(transfer, 'split_like_skin', wraps=transfer.split_like_skin) as split:
             self.assertEqual(bpy.ops.magic_fit.transfer_weights(), {'FINISHED'})
+        # Split like the skin With Customize+ too.
+        split.assert_called()
         target = follow.call_args.args[0]
         names = [g.name for g in self.body.vertex_groups]
         # The template's matrices in the body's columns: L scaled, R as it is.
@@ -3010,18 +3055,23 @@ class CreaseSmoothingTests(TransferScene, unittest.TestCase):
         # where it lies lower than them.
         zone = (rest[:, 2] < 0.03) & (np.abs(x) < wt.CROTCH_REACH)
         self.settings.crotch_smoothing = True
-        smooth, process = transfer.smooth_crotch, transfer.process_weights
+        smooth, split, process = transfer.smooth_crotch, transfer.split_like_skin, transfer.process_weights
         calls, results, stretch = [], {}, {}
 
         def smoothed(*args):
             calls.append(('smooth_crotch', smooth(*args)))
             return calls[-1][1]
 
+        def splitted(*args):
+            calls.append(('split_like_skin', None))
+            return split(*args)
+
         def limited(*args):
             calls.append(('process_weights', None))
             return process(*args)
         with patch.object(wt, 'HEM_LEGS', ('L', 'R')), \
                 patch.object(transfer, 'smooth_crotch', side_effect=smoothed), \
+                patch.object(transfer, 'split_like_skin', side_effect=splitted), \
                 patch.object(transfer, 'process_weights', side_effect=limited):
             for label, passes in (('plain', 0), ('averaged', wt.CROTCH_PASSES)):
                 calls.clear()
@@ -3035,16 +3085,17 @@ class CreaseSmoothingTests(TransferScene, unittest.TestCase):
                 posed = self.posed(gusset)
                 stretch[label] = (np.linalg.norm(posed[edges[:, 1]] - posed[edges[:, 0]], axis=1)
                                   / np.linalg.norm(rest[edges[:, 1]] - rest[edges[:, 0]], axis=1)).max()
-            # Averaged first, then limited.
-            self.assertEqual([name for name, _changed in calls], ['smooth_crotch', 'process_weights'])
-            self.assertGreater(calls[0][1], 0)
+            # Split like the skin, averaged, then limited.
+            self.assertEqual([name for name, _changed in calls],
+                             ['split_like_skin', 'smooth_crotch', 'process_weights'])
+            self.assertGreater(calls[1][1], 0)
             bone.rotation_euler = (0, 0, 0)
             bpy.context.view_layer.update()
             # With Smooth Crotch off it isn't run: the weights are what no pass gives.
             calls.clear()
             self.settings.crotch_smoothing = False
             self.assertEqual(bpy.ops.magic_fit.transfer_weights(), {'FINISHED'})
-            self.assertEqual([name for name, _changed in calls], ['process_weights'])
+            self.assertEqual([name for name, _changed in calls], ['split_like_skin', 'process_weights'])
             off = self.read(gusset, ['L', 'R'])
             self.settings.crotch_smoothing = True
             self.settings.num_limit_groups = 1

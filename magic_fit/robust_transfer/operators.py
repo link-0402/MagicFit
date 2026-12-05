@@ -348,6 +348,7 @@ class MAGIC_FIT_OT_transfer_weights(bpy.types.Operator):
             fallback = transfer.source_armature(source_original)
             transfer.solve_targets(targets, settings, fallback, partial=settings.partial_reweight)
             for target in targets:
+                transfer.split_like_skin(target, names)
                 if settings.use_cplus:
                     transfer.lift_buried(target)
                 transfer.balance_sides(target, names)
