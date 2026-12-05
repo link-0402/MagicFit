@@ -103,10 +103,13 @@ CLEFT_LEAN = 0.5
 # own. Farther out it keeps what the skin gave it. On thighs that touch, the inner edge of a lace ring or a stocking top
 # around one thigh crosses the middle by up to 10 mm, matched the other thigh and followed it; authors keep each band
 # on its own thigh. After balance_sides, which blends a vertex near the middle with what lies across from it (the
-# band's own crossing edge) and brought most of the other side back.
+# band's own crossing edge) and brought most of the other side back. A part that reaches the middle and stops within
+# SIDE_SEAM of it is half of a mirrored garment (a Mirror modifier not applied, or a left and a right object), whose
+# seam keeps both sides: left alone.
 SIDE_SHARE = 0.9
 SIDE_OFF = 0.02
 SIDE_NEAR = 0.01
+SIDE_SEAM = 0.0005
 
 
 def armature_key(obj, fallback=None):
@@ -649,8 +652,12 @@ def keep_sides(target, names, settings):
         middle = float(np.median(x[rows]))
         if abs(middle) < SIDE_OFF or np.mean(np.sign(x[rows]) == np.sign(middle)) < SIDE_SHARE:
             continue
+        # How far off the middle on the part's side; under 0 across it.
+        inward = np.sign(middle) * x[rows]
+        if abs(inward.min()) < SIDE_SEAM:
+            continue
         other = right if middle > 0 else left
-        near = weighttransfer._smoothstep((2 * SIDE_NEAR - np.sign(middle) * x[rows]) / SIDE_NEAR)
+        near = weighttransfer._smoothstep((2 * SIDE_NEAR - inward) / SIDE_NEAR)
         keep = solved[rows] & (near > 0)
         rows, near = rows[keep], near[keep]
         moving = weights[np.ix_(rows, other)] * near[:, np.newaxis]

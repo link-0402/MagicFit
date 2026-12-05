@@ -236,14 +236,16 @@ class NumericalTests(unittest.TestCase):
     def test_parts_on_one_side_keep_only_its_bones(self):
         names = ['a_l', 'c', 'a_r', 'b_l', 'b_r']
         # Loose parts 4 mm apart across x, in a frame 0.1 off the world's: a band on the left (+x) crossing the middle
-        # with one of its 16 columns, its mirror image, a strip across the middle, and a part 2 to 12 cm out with a
-        # quarter of it across.
+        # with one of its 16 columns, its mirror image, a strip across the middle, a part 2 to 12 cm out with a
+        # quarter of it across, and half of a mirrored garment, its seam on the middle.
         grids = [flat_grid(xs, [0, 0.004], z) for xs, z in (
             (np.linspace(-0.002, 0.058, 16), 0), (np.linspace(-0.058, 0.002, 16), 0.01),
-            (np.linspace(-0.03, 0.03, 16), 0.02), (np.linspace(-0.03, 0.12, 16), 0.03))]
+            (np.linspace(-0.03, 0.03, 16), 0.02), (np.linspace(-0.03, 0.12, 16), 0.03),
+            (np.linspace(0, 0.06, 31), 0.04))]
         shift = np.array([0.1, 0, 0])
         vertices = np.vstack([v for v, _f in grids]) + shift
-        triangles = np.vstack([f + 32 * k for k, (_v, f) in enumerate(grids)])
+        offsets = np.cumsum([0] + [len(v) for v, _f in grids])
+        triangles = np.vstack([f + offset for (_v, f), offset in zip(grids, offsets)])
         frame = np.eye(4)
         frame[:3, 3] = shift
         weights = np.tile([0.3, 0.2, 0.2, 0.2, 0.1], (len(vertices), 1))
@@ -273,7 +275,7 @@ class NumericalTests(unittest.TestCase):
             np.testing.assert_allclose(kept[row], expected, atol=1e-9)
         np.testing.assert_allclose(kept[0], [0.5, 0.2, 0, 0.3, 0], atol=1e-9)
         np.testing.assert_allclose(kept[31], weights[31])
-        # The strip across the middle and the part too much across: as they were.
+        # The strip across the middle, the part too much across and the half garment: as they were.
         np.testing.assert_allclose(kept[64:], weights[64:])
         # An armature scaled 10 times: the same parts, SIDE_OFF in world units.
         target.update(weights=weights.copy(), mirror=frame @ np.diag([10.0, 10.0, 10.0, 1.0]))
