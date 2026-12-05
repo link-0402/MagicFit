@@ -83,13 +83,16 @@ BALANCE_GAP = (0.002, 0.004)
 # of bones keeps its share but moves CLEFT_LEAN of the way to that skin's split, fully within SKIN_REACH of the skin
 # and not at all by twice that. Cloth in the cleft (within 2 cm of the middle) of 45 garments under its own skin or
 # inside the body, in 7 plain poses / standing in the user's template / its 7 poses under it: 462 / 1,767 / 12,637
-# vertices before, 407 / 1,028 / 6,842 after (the authors' 402 / 1,709 / 10,513); With Customize+ 671 / 1,118 / 9,781
+# vertices before, 407 / 1,028 / 6,842 after (the authors' 402 / 1,709 / 10,513 on the 38 that have them; Sunlit's
+# denim shorts alone got worse standing in the template, 480 to 600 for the whole garment); With Customize+ 671 / 1,118 / 9,781
 # before, 533 / 416 / 6,079 after. Cleft edges growing over 10 mm in the plain poses: 151 to 209 (183 to 224). All the
 # way (1.0) left nothing under its own skin but pushed the cloth into the other cheek (320 vertices inside the body in
 # plain poses on 12 bottoms for 99, as many as cloth glued to its skin) and twisted thong strips; 0.35 clipped more
 # under the template, 0.65 in the plain poses. First after the solve: lift_buried then lifts what the template still
-# buries (after it, the split undid the lift: 1,223 standing in the template), and balance_sides evens out the vertices
-# on the middle line, which took the skin of whichever wall of the cleft their closest point picked.
+# buries (after it, the split undid the lift: 1,223 standing in the template), and balance_sides mostly evens out the
+# vertices on the middle line, which took the skin of whichever wall of the cleft their closest point picked (their
+# lean then differs from their mirror images' by 0.04-0.27, 2.0 unbalanced and under 0.01 without the split).
+# Unmeasured: Smooth Crotch on at this strength, and meshes matched in a pose (not balanced).
 CLEFT_BONES = ('iv_shiri_l', 'iv_shiri_r', 'ya_shiri_phys_l', 'ya_shiri_phys_r')
 CLEFT_FLOOR = 0.1
 CLEFT_LEAN = 0.5
