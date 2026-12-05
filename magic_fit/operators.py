@@ -776,7 +776,7 @@ def check_lineup_ready(context):
         return "Select the model to line up, its meshes or armature"
     state = secondlife.import_state(meshes)
     if state == 'MIXED':
-        if all(secondlife.is_prim(mesh) for mesh in meshes):
+        if all(secondlife.is_piece(mesh) for mesh in meshes):
             return "Only root prims are selected: select the Second Life export's pieces"
         return "Line up the Second Life pieces on their own, without other meshes"
     if state == 'IMPORT' and not secondlife.body_setting():

@@ -63,9 +63,18 @@ class SecondLifeError(Exception):
     pass
 
 
+def is_piece(obj):
+    """Whether ``obj`` can be a piece of a Second Life import: a mesh without vertex groups, Armature modifier
+    or armature parent. A prim as Firestorm exports it, or prims joined into one (Ctrl+J), which Line Up then
+    moves as one piece."""
+    return (obj.type == 'MESH' and not obj.vertex_groups and
+            not any(m.type == 'ARMATURE' for m in obj.modifiers) and
+            not (obj.parent is not None and obj.parent.type == 'ARMATURE'))
+
+
 def is_prim(obj):
-    """Whether ``obj`` is a piece of a Firestorm export: a mesh without vertex groups or Armature modifier,
-    filling the -0.5..0.5 cube."""
+    """Whether ``obj`` is a piece of a Firestorm export as imported: a mesh without vertex groups or Armature
+    modifier, filling the -0.5..0.5 cube."""
     if obj.type != 'MESH' or obj.vertex_groups or any(m.type == 'ARMATURE' for m in obj.modifiers):
         return False
     return _fills_unit_cube(obj)
@@ -106,11 +115,13 @@ def _is_root(obj, prims):
 
 
 def import_state(meshes):
-    """'NONE' when no mesh is a prim, 'IMPORT' when all are and some aren't root prims, else 'MIXED'."""
-    prims = [obj for obj in meshes if is_prim(obj)]
-    if not prims:
+    """'IMPORT' when every mesh is a piece (`is_piece`) and some aren't root prims, as long as one is a prim or
+    the Second Life Body is set (pieces joined into one aren't prims, nor is any mesh without weights); else
+    'MIXED' when some mesh is a prim, else 'NONE'."""
+    pieces = bool(meshes) and all(is_piece(obj) for obj in meshes)
+    if not any(is_prim(obj) for obj in meshes) and not (pieces and body_setting()):
         return 'NONE'
-    if len(prims) == len(meshes) and any(not _is_root(obj, prims) for obj in prims):
+    if pieces and any(not _is_root(obj, meshes) for obj in meshes):
         return 'IMPORT'
     return 'MIXED'
 

@@ -90,6 +90,38 @@ def test_import_state_small_pieces():
           "state: small pieces without their root are an import")
 
 
+def joined(objects):
+    """``objects`` joined into the first (Ctrl+J), which is returned."""
+    fixture.select(objects)
+    bpy.ops.object.join()
+    bpy.context.view_layer.update()
+    return objects[0]
+
+
+def test_import_state_joined():
+    # Pieces moved into place and joined fill no unit cube: they are still pieces of the import, moved as one.
+    body, _rig, _joints, made = pieces()
+    (top, top_centre), (skirt, skirt_centre), (boot, _boot_centre) = made
+    top.location, skirt.location = tuple(top_centre), tuple(skirt_centre)
+    one = joined([top, skirt])
+    root = fixture.root_prim()
+    check(secondlife.is_piece(one) and not secondlife.is_prim(one), "joined: a piece, no prim")
+    check(secondlife.import_state([one, boot, root]) == 'IMPORT', "joined: with prims, an import")
+    check(secondlife.split_import([one, boot, root]) == ([one, boot], [root]), "joined: split from the root")
+    check(secondlife.import_state([one]) == 'NONE', "joined: alone, without the Second Life Body set, not an import")
+    with_setting("anything")
+    try:
+        check(secondlife.import_state([one]) == 'IMPORT', "joined: alone, with the Second Life Body set, an import")
+        check(secondlife.import_state([one, body]) == 'NONE', "joined: with a weighted mesh, not an import")
+        rig = bpy.data.objects.new("Rig", bpy.data.armatures.new("Rig"))
+        bpy.context.scene.collection.objects.link(rig)
+        one.parent = rig
+        check(not secondlife.is_piece(one) and secondlife.import_state([one]) == 'NONE',
+              "joined: carried by an armature, not a piece")
+    finally:
+        with_setting(None)
+
+
 def test_split_import():
     body, _rig, _joints, made = pieces()
     root = fixture.root_prim()
@@ -462,6 +494,37 @@ def test_line_up_import():
         path, body, made, board, root = import_scene()
         with_setting(path)
         check(bpy.ops.magic_fit.line_up() == {'FINISHED'}, "line up: the operator lines up an import")
+    finally:
+        with_setting(None)
+
+
+def test_line_up_joined():
+    # The top and the skirt put in place by hand and joined: Line Up places them as one piece on the Second Life
+    # body, then on the FFXIV body, next to a prim placed on its own.
+    path = body_file()
+    body, _skeleton, _joints = fixture.build_body()
+    bpy.context.scene.magic_fit.target = body
+    sl_body, rig, _sl_joints = fixture.build_second_life_body()
+    regions = [(name, fixture.SL_REGIONS[name]) for name in ("top", "skirt", "boot_l")]
+    (top, top_centre), (skirt, skirt_centre), (boot, _boot_centre) = fixture.prims_from(sl_body, regions, SHARED)
+    for obj in (sl_body, rig):
+        data = obj.data
+        bpy.data.objects.remove(obj)
+        (bpy.data.armatures if isinstance(data, bpy.types.Armature) else bpy.data.meshes).remove(data)
+    top.location, skirt.location = tuple(top_centre), tuple(skirt_centre)
+    one = joined([top, skirt])
+    fixture.select([one, boot])
+    with_setting(path)
+    try:
+        check(operators.lineup_summary(bpy.context) == "2 Second Life pieces",
+              "joined: the panel counts it as one piece ({!s})".format(operators.lineup_summary(bpy.context)))
+        result = secondlife.line_up(bpy.context, [one, boot], body, True, True)
+        check(sorted(result.placed) == sorted([one.name, boot.name]) and not result.failed,
+              "joined: placed {!s}, not placed {!s}".format(result.placed, result.failed))
+        for obj in (one, boot):
+            gap = gap_to(body, obj)
+            check(gap < 0.015, "joined: '{:s}' lies on the FFXIV body ({:.1f} mm median)".format(obj.name,
+                                                                                             1000.0 * gap))
     finally:
         with_setting(None)
 
