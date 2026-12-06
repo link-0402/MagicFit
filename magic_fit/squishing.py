@@ -509,9 +509,6 @@ class Memory:
         self.states.append(np.array(co, dtype=np.float64).reshape(-1, 3))
         self.starts.append(bool(afresh) or len(self.states) == 1)
         while len(self.states) > REMEMBER_MOVES + 1:
-            # The oldest go first: what came before the start the latest move came from, then the moves after it.
-            latest = max(j for j, first in enumerate(self.starts) if first)
-            if latest > 0:
-                del self.states[:latest], self.starts[:latest]
-            else:
-                del self.states[1], self.starts[1]
+            # The oldest goes first, but never the start the moves after it came from.
+            oldest = 0 if self.starts[1] else 1
+            del self.states[oldest], self.starts[oldest]
