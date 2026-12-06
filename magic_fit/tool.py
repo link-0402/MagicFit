@@ -682,6 +682,7 @@ def _draw_squish_settings(context, layout):
         problem = check_squish_ready(context)
         if problem is not None:
             col.box().label(text=problem, icon='ERROR')
+    col.row().prop(settings, "mode", expand=True)
     col.prop(settings, "bulge")
     col.prop(settings, "bulge_width")
     col.prop(settings, "max_gap")
@@ -1329,7 +1330,7 @@ class VIEW3D_PT_squish_sidebar(tabs.TabPanel, bpy.types.Panel):
             return
         settings = context.scene.squish
         col = layout.column()
-        col.label(text="Moves the selection and squishes the body:")
+        col.label(text="Presses or moves the selection and squishes the body:")
         col.label(text="the skin under it goes along, and bulges out around it")
         col.separator()
         row = col.row()
@@ -1967,8 +1968,9 @@ class SquishTool(bpy.types.WorkSpaceTool):
     bl_idname = SQUISH_TOOL_IDNAME
     bl_label = "Squish"
     bl_description = (
-        "Drag or press G to move the selection and squish the body with it: the skin under it\n"
-        "goes along, and the skin around it bulges out by the volume that is pressed in"
+        "Drag or press G to squish the body with the selection. Press: down presses it in along the\n"
+        "skin under it, up takes it out. Move: it moves one way. The skin under it goes along, and\n"
+        "the skin around it bulges out by the volume that is pressed in"
     )
     bl_icon = os.path.join(ICONS_DIR, "squish")
     bl_widget = None

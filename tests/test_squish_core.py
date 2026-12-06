@@ -435,7 +435,7 @@ def test_volume_of_a_closed_body():
         -lost["kept"] * 1e6))
 
 
-def one_after_another(body, cloth, moves):
+def one_after_another(body, cloth, moves, **options):
     """``moves`` of the clothing made one after another as the operator makes them: each worked out on where the
     meshes were before the moves that left them where they are (`squishing.Memory`). Returns the positions before
     the first move, after each move, and whether each move slid the clothing along the skin."""
@@ -447,7 +447,8 @@ def one_after_another(body, cloth, moves):
     memory = squishing.Memory()
     now, after, slid = co, [], []
     for translation in moves:
-        move = squishing.SquishMove(now, edges, tris, selected, movable, n, rest=memory.start("meshes", now))
+        move = squishing.SquishMove(now, edges, tris, selected, movable, n, rest=memory.start("meshes", now),
+                                    **options)
         now = move.positions(translation, np.arange(len(co)))
         slid.append(move.slides(translation))
         memory.moved(now, afresh=slid[-1])
@@ -506,6 +507,56 @@ def test_zigzag_adds_up_to_a_slide():
     check(np.abs(after[-1] - co).max() < 1e-9,
           "a way back to the start that drifts a little gives the start ({:.1e} mm off, slides {})".format(
               np.abs(after[-1] - co).max() * 1000, slid))
+
+
+def band(radius=0.1, half=0.02, count=64):
+    """A band of clothing around the ball's middle, from -``half`` to ``half`` high."""
+    angles = np.linspace(0.0, 2.0 * np.pi, count, endpoint=False)
+    heights = np.linspace(-half, half, 9)
+    around = np.sqrt((radius + GAP) ** 2 - heights ** 2)
+    co = np.array([(r * np.cos(a), r * np.sin(a), z) for a in angles for z, r in zip(heights, around)])
+    index = np.arange(len(co)).reshape(count, len(heights))
+    return co, grid_tris(np.vstack((index, index[:1])))
+
+
+def test_press_on_the_hill():
+    # Where the skin is about flat, pressing in is moving down.
+    body, cloth = skin(), square()
+    pressed, n, co = squished(body, cloth, press=True)
+    moved_down, _, _ = squished(body, cloth)
+    everything = np.arange(len(co))
+    a = pressed.positions(np.array([PRESS, 0.0, 0.0]), everything)
+    b = moved_down.positions(DOWN, everything)
+    check(np.abs(a[:n] - b[:n]).max() < 1e-5 and np.abs(a[n:] - b[n:]).max() < 1e-4,
+          "on the hill a press squishes as a move down does (skin {:.4f} mm off, clothing {:.3f} mm)".format(
+              np.abs(a[:n] - b[:n]).max() * 1000, np.abs(a[n:] - b[n:]).max() * 1000))
+
+
+def test_press_all_around():
+    # A band around the ball goes in all around, which no move one way can do.
+    body, cloth = ball(), band()
+    move, n, co = squished(body, cloth, press=True)
+    depth = 0.003
+    went = move.positions(np.array([depth, 0.0, 0.0]), np.arange(len(co))) - co
+    radial = co / np.linalg.norm(co, axis=1)[:, None]
+    out = np.einsum("ij,ij->i", went, radial)
+    aside = np.linalg.norm(went - out[:, None] * radial, axis=1)
+    under = np.abs(co[:n, 2]) < 0.01
+    beyond = np.abs(co[:n, 2]) > 0.03
+    check(np.abs(out[n:] + depth).max() < 2e-4 and aside[n:].max() < 5e-4,
+          "the band goes in all around ({:.2f} mm off, {:.2f} mm sideways at most)".format(
+              np.abs(out[n:] + depth).max() * 1000, aside[n:].max() * 1000))
+    check(np.abs(out[:n][under] + depth).max() < 2e-4,
+          "the skin under it goes in with it all around ({:.2f} mm off)".format(
+              np.abs(out[:n][under] + depth).max() * 1000))
+    check(out[:n][beyond].min() > -0.1 * depth and out[:n].max() > 0.3 * depth,
+          "the ball bulges out above and below it ({:.1f} mm at most)".format(out[:n].max() * 1000))
+    check(not move.slides(np.array([depth, 0.0, 0.0])), "a press doesn't slide the clothing")
+    co, after, slid = one_after_another(body, cloth, [np.array([d, 0.0, 0.0]) for d in (depth, 0.002, -0.001, -0.004)],
+                                        press=True)
+    check(not any(slid) and np.abs(after[1] - co).max() > 0.004 and np.abs(after[-1] - co).max() < 1e-12,
+          "pressed in twice and taken out in two other steps: the start again ({:.1e} mm off)".format(
+              np.abs(after[-1] - co).max() * 1000))
 
 
 def test_memory():

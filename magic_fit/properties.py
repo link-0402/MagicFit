@@ -1494,8 +1494,22 @@ class FitMoveSettings(bpy.types.PropertyGroup):
     )
 
 
+SQUISH_MODES = (
+    ('PRESS', "Press",
+     "Drag down to press the clothing in, up to take it out: each part goes along the skin under it, so curved "
+     "clothing goes in all around"),
+    ('MOVE', "Move", "Move the clothing one way, as Fit Move does"),
+)
+
+
 class SquishSettings(bpy.types.PropertyGroup):
     # Squish's own. The rest are Fit Move's (`FitMoveSettings`) and Blender's proportional editing.
+    mode: EnumProperty(
+        name="Mode",
+        description="How a drag or G moves the clothing",
+        items=SQUISH_MODES,
+        default='PRESS',
+    )
     body: PointerProperty(
         name="Body",
         description=(

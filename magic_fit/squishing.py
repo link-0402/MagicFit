@@ -9,6 +9,9 @@ slides over it. The skin around takes up the volume: where skin is pressed in, t
 as much, and the other way round. Clothing that isn't moved rides on the skin under it, so it goes out with the bulge
 instead of being run through by it.
 
+A press (``press`` of `SquishMove`) takes the clothing into the skin or out of it instead of one way: each vertex
+along the normal of the skin under it, so curved clothing (a whole top, a band around a thigh) goes in all around.
+
 The bulge is the shape that keeps the skin smooth while carrying the volume as short a way as it can (see
 `SquishMove._respond`): it rises next to what is pressed in and is gone a Bulge Width from it. Everything is
 worked out once, when the move starts, as what a move of one unit along each axis does; a move is then that, times
@@ -53,6 +56,10 @@ PULL = 1.0
 CANCEL = 0.3
 # Cells (half the smoothing radius wide) this many along each axis either way can hold points within the radius.
 CELL_REACH = 2
+# A press takes each clothing vertex in along the normal of the skin under it, averaged over this distance (in
+# space), so clothing that floats over a crease (a strip over the cleavage) goes into it rather than apart toward
+# both sides.
+PRESS_SMOOTH = 0.04
 # Meshes within this of where a remembered move left them (world space, every vertex) are taken to be as it left
 # them, for up to this many moves back (see `Memory`).
 REMEMBER_WITHIN = 1e-5
@@ -107,26 +114,32 @@ def smoothed_normals(body, radius):
     meshed there. Each counts by its area, less with distance. Both sides of a pit or a crease (a navel, under the
     bust) count, so they move the same way, out of it, instead of into each other; where they nearly cancel out
     (something thin), a vertex keeps its own normal."""
-    co = body.co
-    count = len(co)
-    # The normals are gathered in cells half the radius wide, each standing at the middle of its area, so this
-    # takes as long however many vertices lie within the radius.
     area = np.linalg.norm(body.area_normals, axis=1)
-    cells = _Cells(co, 0.5 * radius, area)
-    cell_normal = np.stack([cells.sum(body.area_normals[:, k]) for k in range(3)], axis=1)
-    cell_area = cells.sum(area)
+    return _spread(body.co, body.area_normals, area, radius, body.normals)
+
+
+def _spread(co, vectors, weights, radius, own):
+    """Directions at points ``co`` averaged over ``radius`` around each point, in space: ``vectors`` are the
+    directions times their ``weights``, and each counts less with distance. Where they nearly cancel out, a point
+    keeps its ``own`` direction."""
+    count = len(co)
+    # The vectors are gathered in cells half the radius wide, each standing at the middle of its weight, so this
+    # takes as long however many points lie within the radius.
+    cells = _Cells(co, 0.5 * radius, weights)
+    cell_vector = np.stack([cells.sum(vectors[:, k]) for k in range(3)], axis=1)
+    cell_weight = cells.sum(weights)
     total = np.zeros((count, 3))
     whole = np.zeros(count)
     for there, other in cells.around(co, CELL_REACH):
         distance = np.linalg.norm(co[there] - cells.middle[other], axis=1)
         weight = np.clip(1.0 - (distance / radius) ** 2, 0.0, None) ** 2
-        total[there] += weight[:, None] * cell_normal[other]
-        whole[there] += weight * cell_area[other]
+        total[there] += weight[:, None] * cell_vector[other]
+        whole[there] += weight * cell_weight[other]
     size = np.linalg.norm(total, axis=1)
     kept = size > CANCEL * whole
-    normals = body.normals.copy()
-    normals[kept] = total[kept] / size[kept, None]
-    return normals
+    spread = own.copy()
+    spread[kept] = total[kept] / size[kept, None]
+    return spread
 
 
 def smoothstep(x):
@@ -275,15 +288,20 @@ class SquishMove:
     With ``rest`` (positions like ``co``), the move is worked out on the meshes there and added to ``co``: on where
     they were before the moves that left them at ``co`` (see `Memory`).
 
+    With ``press``, a move's first part is how deep the clothing goes into the skin (less than 0: out of it), each
+    clothing vertex along the normal of the skin under it (averaged over `PRESS_SMOOTH`), and the other two do
+    nothing. The skin under it goes in with it along its own normal, as for a move along that normal.
+
     ``indices`` are the vertices that move at all, ``size`` the proportional size.
     """
 
     def __init__(
             self, co, edges, tris, selected, movable, body_count, *,
             width=0.07, bulge=1.0, max_gap=0.03, proportional_size=None, falloff='SMOOTH',
-            weld_distance=WELD_DISTANCE, fade_distance=0.0, rest=None,
+            weld_distance=WELD_DISTANCE, fade_distance=0.0, rest=None, press=False,
     ):
         self.start = np.array(co, dtype=np.float64).reshape(-1, 3)
+        self.press = bool(press)
         shape = self.start if rest is None else np.array(rest, dtype=np.float64).reshape(-1, 3)
         tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
         movable = np.asarray(movable, dtype=bool)
@@ -313,6 +331,26 @@ class SquishMove:
         self.ride_bary = near.bary
         facing = np.einsum("nk,nkj->nj", near.bary, self.normals[near.corners]) * near.found[:, None]
         self.facing = facing
+        # What one unit of the move does: the skin's move along its normal (``unit`` @ the move), the skin's move
+        # when it goes in or out with that (``along``), the move of skin welded to the clothing (``whole``) and
+        # the clothing's own, by its share (``own``). A press goes into the skin, each vertex along the normal of
+        # the skin under it; its depth is the move's first part.
+        normals = self.normals
+        if self.press:
+            size = np.linalg.norm(facing, axis=1)
+            into = -facing / np.maximum(size, 1e-30)[:, None]
+            if len(into):
+                into = _spread(cloth_co, into, np.ones(len(into)), PRESS_SMOOTH, into)
+            first = np.array([1.0, 0.0, 0.0])
+            self.unit = np.zeros((count, 3))
+            self.unit[:, 0] = -1.0
+            self.along = normals[:, :, None] * self.unit[:, None, :]
+            self.whole = self.along
+            self.own = into[:, :, None] * first
+        else:
+            self.unit = normals
+            self.along = normals[:, :, None] * normals[:, None, :]
+            self.whole = self.own = np.eye(3)
         self.cover = _Cover(body, self.normals, cloth_co, cloth_tris, facing, max_gap)
         # Welded skin moves only when all of it may.
         self.held = np.zeros(count, dtype=bool)
@@ -348,11 +386,12 @@ class SquishMove:
         drive = np.maximum(direct, pressed)
         # What each vertex does per unit of the move, as a matrix: welded skin goes with the move, skin under the
         # clothing with the part of it along the skin's normal, and the rest as worked out.
-        along = self.normals[:, :, None] * self.normals[:, None, :]
-        driven = direct[:, None, None] * np.eye(3) + np.maximum(pressed - direct, 0.0)[:, None, None] * along
+        along = self.along
+        driven = direct[:, None, None] * self.whole + np.maximum(pressed - direct, 0.0)[:, None, None] * along
         free = self._respond(drive, driven, np.where(firm, 0.0, hold), amount)
         skin = driven + free
-        matrices = share[:, None, None] * np.eye(3)
+        matrices = np.empty((len(share), 3, 3))
+        matrices[n:] = share[n:, None, None] * self.own
         matrices[:n] = skin[weld] * ~self.fixed[:n, None, None]
         # The clothing rides on what the skin under it does beyond the clothing's own move: all the way with
         # skin that goes farther in or out than it does, and with the rest of the skin by what its own move
@@ -445,14 +484,14 @@ class SquishMove:
                               [None, None, sheet, volume[2].T],
                               [volume[0], volume[1], volume[2], -(length ** 4 / unit ** 2) * carry]], format="csc")
         # One column for a move of one unit along each axis.
-        along = normals[used, :, None] * normals[used, None, :]
+        along = self.along[used]
         pulled = (spring * target[used[loose]])[:, None, None] * along[loose]
         moved = driven[used[fixed]]
         coupling = stiffness[loose][:, fixed]
         wanted = np.zeros((3 * some + len(used), 3))
         for axis in range(3):
             wanted[axis * some + rows] = pulled[:, axis, :] - coupling @ moved[:, axis, :]
-        wanted[3 * some + fixed] = -self.bulge * area[fixed, None] * drive[used[fixed], None] * normals[used[fixed]]
+        wanted[3 * some + fixed] = -self.bulge * area[fixed, None] * drive[used[fixed], None] * self.unit[used[fixed]]
         solution = splu(system).solve(wanted)
         free[used[loose]] = solution[:3 * some].reshape(3, some, 3).transpose(1, 0, 2)
         return free
@@ -474,8 +513,8 @@ class SquishMove:
         n = self.body_count
         share = self.move.share[n:]
         since = self.positions(translation, np.arange(n, len(self.start))) - self.cloth_rest
-        return (self._along(np.broadcast_to(translation, since.shape), share, REMEMBER_WITHIN) or
-                self._along(since, share, LENGTH * self.width))
+        own = np.broadcast_to(self.own @ translation, since.shape)
+        return self._along(own, share, REMEMBER_WITHIN) or self._along(since, share, LENGTH * self.width)
 
     def _along(self, moved, weight, least):
         """Whether the clothing's moves ``moved`` go more along the skin than in or out of it, each counted by its

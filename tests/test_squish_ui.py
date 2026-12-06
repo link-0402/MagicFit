@@ -188,6 +188,57 @@ def steps():
             label, bulge[around].max() * 1000))
         check(not moved[back].any(), "{:s}: the back of the body stayed put".format(label))
 
+    # --- Press, the default: a drag down presses each part of the clothing in along the skin under it.
+    check(scene.squish.mode == 'PRESS', "Press is the default mode ({})".format(scene.squish.mode))
+    cloth_out = start / np.linalg.norm(start, axis=1)[:, None]
+    middle = len(start) // 2
+    a = env.to_window(grabbed)
+    up = env.rv3d.view_rotation @ Vector((0.0, 1.0, 0.0))
+    pixels = env.to_window(grabbed + 0.006 * np.array(up))[1] - a[1]
+    yield from drag(env, a, (a[0], a[1] - pixels))
+    env.screenshot("squish_00_press.png")
+    went = positions(obj) - start
+    inward = -np.einsum("ij,ij->i", went, cloth_out)
+    aside = np.linalg.norm(went + inward[:, None] * cloth_out, axis=1)
+    depth = inward[middle]
+    check(depth > 0.002 and aside.max() < 0.3 * depth and inward.min() > 0.5 * depth,
+          "Press, a drag down: every part of the clothing went in along the skin under it ({:.1f} mm in the middle, "
+          "{:.1f} to {:.1f} mm, {:.2f} mm sideways at most)".format(depth * 1000, inward.min() * 1000,
+                                                                   inward.max() * 1000, aside.max() * 1000))
+    pressed = -np.einsum("ij,ij->i", positions(body) - skin, out)
+    check(np.abs(pressed[under] - depth).max() < 2e-4,
+          "Press: the skin under it went in as deep ({:.2f} mm off)".format(np.abs(pressed[under] - depth).max() * 1000))
+    with env.override():
+        bpy.ops.ed.undo()
+    yield 0.3
+    obj, body = bpy.data.objects["Cloth"], bpy.data.objects["Body"]
+    scene = bpy.context.scene
+    check(np.array_equal(positions(obj), start) and np.array_equal(positions(body), skin),
+          "undo took the press back")
+    # By a depth (as the redo panel does), then out again by as much in a run of its own.
+    with env.override():
+        bpy.ops.magic_fit.squish(depth=0.004)
+    inward = -np.einsum("ij,ij->i", positions(obj) - start, cloth_out)
+    check(abs(inward[middle] - 0.004) < 1e-4, "Press by a depth of 4 mm ({:.2f} mm in the middle)".format(
+        inward[middle] * 1000))
+    with env.override():
+        bpy.ops.magic_fit.squish(depth=-0.004)
+    off = max(np.abs(positions(obj) - start).max(), np.abs(positions(body) - skin).max())
+    check(off < 1e-6, "pressed in, then out by as much: the start again ({:.4f} mm off)".format(off * 1000))
+    # Runs from a script leave no undo step of their own.
+    with env.override():
+        bpy.ops.ed.undo_push(message="Pressed there and back")
+        bpy.ops.ed.undo()
+    yield 0.3
+    obj, body = bpy.data.objects["Cloth"], bpy.data.objects["Body"]
+    scene = bpy.context.scene
+    check(np.array_equal(positions(obj), start) and np.array_equal(positions(body), skin),
+          "undo took both runs back")
+    # The rest moves the clothing one way.
+    scene.squish.mode = 'MOVE'
+    with env.override():
+        bpy.ops.ed.undo_push(message="Move mode")
+
     # --- A drag moves the clothing with the mouse, and the body squishes.
     a = env.to_window(grabbed)
     b = env.to_window(grabbed + np.array([0.0, 0.012, 0.0]))
@@ -199,8 +250,8 @@ def steps():
     yield 0.3
     obj, body = bpy.data.objects["Cloth"], bpy.data.objects["Body"]
     scene = bpy.context.scene
-    check(np.array_equal(positions(obj), start) and np.array_equal(positions(body), skin),
-          "undo restored the clothing and the body")
+    check(np.array_equal(positions(obj), start) and np.array_equal(positions(body), skin) and
+          scene.squish.mode == 'MOVE', "undo restored the clothing and the body, and Move mode stays")
 
     # --- G, along Y, confirmed with a click.
     key(env, 'G', a)

@@ -20,7 +20,7 @@ from . import (api, connecting, earring, easing, facedata, facing, fitting, goal
                lineup, mending, moving, painting, refining, relaxing, resizing, restoring, secondlife, sizing, skirting,
                sliders, sliding, smoothing, sourcebody, squishing, straighten, tabs)
 from .cplus import rig as cplus_rig
-from .properties import COMING_MODES, sync_sizes
+from .properties import COMING_MODES, SQUISH_MODES, sync_sizes
 from .robust_transfer import dependencies
 
 # Cap on dabs per mouse event, so a fast flick can't stall the viewport.
@@ -1827,6 +1827,10 @@ FIT_MOVE_HINTS = (
     "Confirm: Click, Enter   Cancel: Right-click, Esc   X, Y, Z: along an axis (Shift: not along it)   "
     "C: free   Wheel, Page Up/Down: proportional size   Shift: precise"
 )
+SQUISH_PRESS_HINTS = (
+    "Confirm: Click, Enter   Cancel: Right-click, Esc   Down: press in   Up: take out   "
+    "Wheel, Page Up/Down: proportional size   Shift: precise"
+)
 
 
 def _length_text(context, value):
@@ -1920,13 +1924,26 @@ class FitMoveOperator:
     def _done(self, translation):
         """The move is confirmed, by ``translation``."""
 
+    def _control(self):
+        """The move the operator's properties ask for, as the engine takes it."""
+        return np.array(self.value)
+
+    def _store(self):
+        """Keep the move the mouse made in the operator's properties, for the redo panel."""
+        self.value = self.translation
+
+    def _offset(self):
+        """How far the selection's middle has gone, for what is drawn around it."""
+        return self.translation
+
     def execute(self, context):
         problem = self._setup(context)
         if problem is not None:
             self.report({'WARNING'}, problem)
             return {'CANCELLED'}
-        self._apply(np.array(self.value))
-        self._done(np.array(self.value))
+        control = self._control()
+        self._apply(control)
+        self._done(control)
         return {'FINISHED'}
 
     def invoke(self, context, event):
@@ -1996,7 +2013,7 @@ class FitMoveOperator:
                 self._update(context)
         elif ((kind in {'RET', 'NUMPAD_ENTER', 'SPACE'} and value == 'PRESS') or
               (kind == 'LEFTMOUSE' and value == ('RELEASE' if self.release_confirm else 'PRESS'))):
-            self.value = self.translation
+            self._store()
             self._finish(context)
             self._done(np.array(self.translation))
             return {'FINISHED'}
@@ -2077,7 +2094,8 @@ class FitMoveOperator:
         if bpy.context.region != self.region:
             return
         region, rv3d = self.region, self.rv3d
-        center = view3d_utils.location_3d_to_region_2d(region, rv3d, self.center + self.translation)
+        offset = self._offset()
+        center = view3d_utils.location_3d_to_region_2d(region, rv3d, self.center + offset)
         if center is None:
             return
         ui_scale = bpy.context.preferences.system.ui_scale
@@ -2096,7 +2114,7 @@ class FitMoveOperator:
         if self.move.size is not None:
             side = rv3d.view_rotation @ Vector((1.0, 0.0, 0.0))
             edge = view3d_utils.location_3d_to_region_2d(
-                region, rv3d, self.center + self.translation + side * self.move.size,
+                region, rv3d, self.center + offset + side * self.move.size,
             )
             if edge is not None:
                 radius = (edge - center).length
@@ -2199,10 +2217,79 @@ _squish_memory = squishing.Memory()
 
 
 class MAGIC_FIT_OT_squish(FitMoveOperator, bpy.types.Operator):
-    """Move the selected clothing and squish the body with it: the skin under it goes in or out with it, and the skin around it bulges out by the volume that is pressed in"""
+    """Press the selected clothing into the body or move it, and squish the body with it: the skin under it goes in or out with it, and the skin around it bulges out by the volume that is pressed in"""
     bl_idname = "magic_fit.squish"
     bl_label = "Squish"
     bl_options = {'REGISTER', 'UNDO', 'BLOCKING'}
+
+    # Taken from the Squish settings when a run doesn't say (see `invoke` and `execute`).
+    mode: EnumProperty(name="Mode", items=SQUISH_MODES, options={'SKIP_SAVE'})
+    depth: FloatProperty(
+        name="Depth",
+        description=(
+            "How far the clothing goes into the skin, each part along the skin under it. Less than 0 takes it out"
+        ),
+        subtype='DISTANCE',
+        options={'SKIP_SAVE'},
+    )
+
+    def invoke(self, context, event):
+        if not self.properties.is_property_set("mode"):
+            self.mode = context.scene.squish.mode
+        return super().invoke(context, event)
+
+    def execute(self, context):
+        # A run from a script that gives a depth presses, one that gives a move moves.
+        props = self.properties
+        if not props.is_property_set("mode"):
+            self.mode = ('PRESS' if props.is_property_set("depth") else
+                         'MOVE' if props.is_property_set("value") else context.scene.squish.mode)
+        return super().execute(context)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.prop(self, "mode")
+        layout.prop(self, "depth" if self.mode == 'PRESS' else "value")
+
+    def _control(self):
+        return np.array((self.depth, 0.0, 0.0)) if self.mode == 'PRESS' else super()._control()
+
+    def _store(self):
+        if self.mode == 'PRESS':
+            self.depth = self.translation[0]
+        else:
+            super()._store()
+
+    def _offset(self):
+        # A press takes the clothing in all around: its middle stays.
+        return Vector((0.0, 0.0, 0.0)) if self.mode == 'PRESS' else self.translation
+
+    def _step(self, context, event):
+        # A press goes along the skin under the clothing, not along an axis.
+        if self.mode == 'PRESS' and event.type in {'X', 'Y', 'Z', 'C'}:
+            return {'RUNNING_MODAL'}
+        return super()._step(context, event)
+
+    def _translation(self):
+        if self.mode != 'PRESS':
+            return super()._translation()
+        # How far the mouse went down the view, at the clothing: down presses in, up takes out.
+        a = view3d_utils.region_2d_to_location_3d(self.region, self.rv3d, self.start_xy, self.center)
+        b = view3d_utils.region_2d_to_location_3d(self.region, self.rv3d, self.start_xy + Vector((0.0, 1.0)),
+                                                  self.center)
+        return Vector(((self.start_xy.y - self.xy.y) * (b - a).length, 0.0, 0.0))
+
+    def _show(self, context):
+        if self.mode != 'PRESS':
+            return super()._show(context)
+        depth = self.translation[0]
+        text = "Depth: {:s} {:s}".format(_length_text(context, abs(depth)), "out" if depth < 0.0 else "in")
+        if self.move.size is not None:
+            text += "   Proportional size: " + _length_text(context, self.move.size)
+        self.area.header_text_set(text)
+        self.workspace.status_text_set(SQUISH_PRESS_HINTS)
+        self.area.tag_redraw()
 
     def _read(self, context):
         # The body is edited along with the clothing, and comes first.
@@ -2223,6 +2310,7 @@ class MAGIC_FIT_OT_squish(FitMoveOperator, bpy.types.Operator):
             bulge=settings.bulge,
             max_gap=settings.max_gap,
             rest=_squish_memory.start(self.meshes, co),
+            press=self.mode == 'PRESS',
             **options,
         )
 
