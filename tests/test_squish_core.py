@@ -486,11 +486,11 @@ def test_press_after_a_slide():
 
 
 def test_zigzag_adds_up_to_a_slide():
-    # On the hill, in and out by 8 mm while going 6 mm along each move: no move alone slides, but each two together
-    # go 12 mm along the skin and not in at all.
+    # On the hill, in and out by 10 mm while going 8 mm along each move: no move alone slides, but each two together
+    # go 16 mm along the skin (more than the bulge dies away over) and not in at all.
     body, cloth = skin(), square(half=0.02, step=0.005)
     n = len(body[0])
-    zigzag = [np.array([0.006, 0.0, -0.008 if k % 2 == 0 else 0.008]) for k in range(10)]
+    zigzag = [np.array([0.008, 0.0, -0.01 if k % 2 == 0 else 0.01]) for k in range(10)]
     co, after, slid = one_after_another(body, cloth, zigzag + [DOWN])
     check(slid == [False, True] * 5 + [False],
           "moves that go along the skin and in and back out add up to a slide ({})".format(slid))
@@ -500,6 +500,12 @@ def test_zigzag_adds_up_to_a_slide():
     check(depth[here] > 0.7 * PRESS and depth[there] < 0.2 * PRESS,
           "a press after them dents the skin where the clothing is ({:.2f} mm), not where it was ({:+.2f} mm)".format(
               depth[here] * 1000, depth[there] * 1000))
+    # In with a drift of 5 mm along the skin, most of the way out (now more along than in), then back to the start.
+    co, after, slid = one_after_another(body, cloth, [np.array([0.005, 0.0, -0.01]), np.array([0.0, 0.0, 0.006]),
+                                                      np.array([-0.005, 0.0, 0.004])])
+    check(np.abs(after[-1] - co).max() < 1e-9,
+          "a way back to the start that drifts a little gives the start ({:.1e} mm off, slides {})".format(
+              np.abs(after[-1] - co).max() * 1000, slid))
 
 
 def test_memory():

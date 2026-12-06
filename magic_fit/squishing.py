@@ -466,25 +466,27 @@ class SquishMove:
 
     def slides(self, translation):
         """Whether the clothing that moves goes more along the skin it lies on than in or out of it: in this move,
-        or in all the moves since where it is worked out (``rest``, see `Memory`) together, so moves that each go
-        a little along the skin, in and back out, count as the slide they add up to."""
+        or in all the moves since where it is worked out (``rest``, see `Memory`) together, once they have gone
+        farther along it than the bulge dies away over (`LENGTH` times ``width``). So moves that each go a little
+        along the skin, in and back out, count as the slide they add up to, and a way back to the start that
+        drifts a little on the way still gives the start."""
         translation = np.asarray(translation, dtype=np.float64)
         n = self.body_count
         share = self.move.share[n:]
         since = self.positions(translation, np.arange(n, len(self.start))) - self.cloth_rest
-        return self._along(np.broadcast_to(translation, since.shape), share) or self._along(since, share)
+        return (self._along(np.broadcast_to(translation, since.shape), share, REMEMBER_WITHIN) or
+                self._along(since, share, LENGTH * self.width))
 
-    def _along(self, moved, weight):
+    def _along(self, moved, weight, least):
         """Whether the clothing's moves ``moved`` go more along the skin than in or out of it, each counted by its
-        ``weight``. Moves along it shorter than the memory tells apart (`REMEMBER_WITHIN`) don't count."""
+        ``weight``, and farther along it than ``least`` on average."""
         size = np.linalg.norm(self.facing, axis=1)
         on = (size > 0.0) & (weight > 0.0)
         normals = self.facing[on] / size[on, None]
         out = np.einsum("ij,ij->i", moved[on], normals)
         along = np.linalg.norm(moved[on] - out[:, None] * normals, axis=1)
         weight = weight[on]
-        return bool(along.max(initial=0.0) > REMEMBER_WITHIN and
-                    (weight * along).sum() > (weight * np.abs(out)).sum())
+        return bool((weight * along).sum() > max((weight * np.abs(out)).sum(), least * weight.sum()))
 
 
 class Memory:
