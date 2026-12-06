@@ -107,8 +107,10 @@ def check_skirt_ready(obj, settings):
     if not skirting.has_skirt_bones(armature):
         return "Armature '{:s}' has no skirt bones (j_sk_...)".format(armature.name)
     body = settings.target
-    if settings.skirt_skin_weight > 0.0:
+    if settings.skirt_auto or settings.skirt_skin_weight > 0.0:
         if body is None:
+            if settings.skirt_auto:
+                return "Pick the body the skirt hangs around"
             return "Pick the body the skirt hangs around, or set Skin Weight to 0"
         if body.type != 'MESH':
             return "The body must be a mesh"
@@ -1255,7 +1257,9 @@ class MAGIC_FIT_OT_paint(_BrushStroke, bpy.types.Operator):
             if stroke.unweighted:
                 self.report({'WARNING'}, _unweighted_message(stroke, self.mesh))
             elif not stroke.painted_skirt and stroke.painted_above:
-                self.report({'INFO'}, "Everything painted is above Blend Start: Skirt only changes what hangs below it")
+                where = "the hips" if stroke.auto else "Blend Start"
+                self.report({'INFO'}, "Everything painted is above {:s}: Skirt only changes what hangs below "
+                                      "it".format(where))
         elif isinstance(stroke, heeling.HeelsStroke):
             if not stroke.painted_foot and stroke.painted_leg:
                 self.report({'INFO'}, "Everything painted is above the ankle: Heels only changes the foot and the ankle")
@@ -2506,6 +2510,19 @@ def _unweighted_message(stroke, mesh):
     )
 
 
+def _report_auto(operator, stroke, obj):
+    """What Skirt's Auto kept on the body of ``obj``, and what it couldn't clear."""
+    operator.report({'INFO'}, "'{:s}': {:.0%} of the weight below the hips kept on the body to clear "
+                              "Customize+ scaling".format(obj.name, stroke.kept_on_body()))
+    clipping = stroke.clipping()
+    if clipping:
+        operator.report({'WARNING'}, "{:d} vertices of '{:s}' clip more than 2 mm into the scaled body even with "
+                                     "all their body weight".format(clipping, obj.name))
+    if stroke.untested:
+        operator.report({'WARNING'}, "The body has no {:s} weights, so Auto didn't test them".format(
+            " or ".join(stroke.untested)))
+
+
 def _unhidden_vertices(mesh, masked):
     """Vertices Skirt Weights and Heel Weights may change: not hidden, and selected when ``masked``
     selection masking is on."""
@@ -2549,6 +2566,8 @@ class _WholeMeshWeights:
             stroke.apply(verts, np.ones(len(verts)))
             if getattr(stroke, "unweighted", None):
                 self.report({'WARNING'}, _unweighted_message(stroke, obj.data))
+            if getattr(stroke, "auto", False):
+                _report_auto(self, stroke, obj)
             created = stroke.created_group_names()
             if created:
                 self.report({'INFO'}, "Added vertex groups to '{:s}': {:s}".format(obj.name, ", ".join(created)))

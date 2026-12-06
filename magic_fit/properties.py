@@ -372,6 +372,14 @@ class MagicFitSettings(bpy.types.PropertyGroup):
         min=0.0,
         soft_max=1.0,
     )
+    skirt_auto: BoolProperty(
+        name="Auto",
+        description=(
+            "Keep body weight only where the cloth would go into the body when Customize+ scales the butt and "
+            "thighs, and hang the rest from the skirt bones. Off: set how much hangs from them by height"
+        ),
+        default=True,
+    )
     skirt_blend_start: FloatProperty(
         name="Blend Start",
         description=(

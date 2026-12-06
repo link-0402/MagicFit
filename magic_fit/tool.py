@@ -239,8 +239,16 @@ def _draw_straighten_hint(layout):
     box.label(text="in the pose you see", icon='BLANK1')
 
 
+def _skirt_needs_body(settings):
+    """Whether Skirt needs the body: for Auto and for Skin Weight."""
+    return settings.skirt_auto or settings.skirt_skin_weight > 0.0
+
+
 def _draw_skirt_main(layout, settings):
     """The Skirt settings that decide how much hangs from the skirt bones."""
+    layout.prop(settings, "skirt_auto")
+    if settings.skirt_auto:
+        return
     col = layout.column(align=True)
     col.prop(settings, "skirt_blend_start")
     col.prop(settings, "skirt_blend_length")
@@ -251,7 +259,8 @@ def _draw_skirt_main(layout, settings):
 
 def _draw_skirt_more(layout, settings):
     """The other Skirt settings: body weight everywhere, how the skirt weight is shared out, the group limit."""
-    layout.prop(settings, "skirt_body_weight", slider=True)
+    if not settings.skirt_auto:
+        layout.prop(settings, "skirt_body_weight", slider=True)
     layout.prop(settings, "skirt_spread")
     layout.prop(settings, "skirt_joint_blend")
     layout.prop(settings, "skirt_max_groups")
@@ -433,7 +442,7 @@ def _draw_weight_choices(layout, settings):
     # Heels, Hair, Face, Smooth and Earring need no body
     if settings.mode not in {'HEELS', 'HAIR', 'FACE', 'SMOOTH', 'EARRING', *COMING_MODES}:
         row = layout.row()
-        row.alert = settings.target is None and not (settings.mode == 'SKIRT' and settings.skirt_skin_weight <= 0.0)
+        row.alert = settings.target is None and not (settings.mode == 'SKIRT' and not _skirt_needs_body(settings))
         row.prop(settings, "target", text="Target" if settings.mode == 'COPY' else "Body")
     _draw_choice(layout, settings, "group_mode")
 
@@ -806,11 +815,11 @@ class VIEW3D_PT_magic_fit_tabs(bpy.types.Panel):
         if tab == 'WEIGHTS':
             _draw_line(col)
             _draw_tabs(context, col, settings, "weights_tab", WEIGHTS_TABS)
-            # Heels need no body, and Skirt only for Skin Weight. General always does: Smooth doesn't,
-            # but Weight Transfer, above it, does.
+            # Heels need no body, and Skirt only for Auto and Skin Weight. General always does: Smooth
+            # doesn't, but Weight Transfer, above it, does.
             general = settings.weights_tab == 'GENERAL'
             shown = general or settings.weights_tab == 'SKIRT'
-            needed = general or (settings.weights_tab == 'SKIRT' and settings.skirt_skin_weight > 0.0)
+            needed = general or (settings.weights_tab == 'SKIRT' and _skirt_needs_body(settings))
         elif tab in tabs.SUBTABS:
             prop, items = tabs.SUBTABS[tab]
             _draw_line(col)

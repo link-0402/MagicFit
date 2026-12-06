@@ -80,7 +80,7 @@ def heights(obj):
 
 def use_settings(body, **values):
     settings = bpy.context.scene.magic_fit
-    for prop in ("skirt_blend_start", "skirt_blend_length", "skirt_skin_weight", "skirt_skin_distance",
+    for prop in ("skirt_auto", "skirt_blend_start", "skirt_blend_length", "skirt_skin_weight", "skirt_skin_distance",
                  "skirt_body_weight", "skirt_spread", "skirt_joint_blend", "skirt_max_groups",
                  "skirt_apply_to_selected", "group_mode"):
         settings.property_unset(prop)
@@ -491,6 +491,107 @@ def test_strength():
 
 
 # -----------------------------------------------------------------------------
+# Auto
+
+def auto_stroke(obj, body):
+    """Skirt with Auto and the default settings, as the button and the brush set it up."""
+    return skirting.build_stroke(bpy.context, obj, use_settings(body))
+
+
+def test_auto_kernel():
+    theta = np.radians([-175.9, -124.9, -55.1, -4.1, 55.1, 124.9])
+    circle = np.radians(np.arange(720) / 2.0 - 180.0)
+    around = skirting.chain_weights(theta, circle, 1.5, smooth=True)
+    check(np.allclose(around.sum(axis=1), 1.0) and int((around > 1e-12).sum(axis=1).max()) <= 3,
+          "auto chains: shares add up to 1, at most 3 chains")
+    own = skirting.chain_weights(theta, theta, 1.5, smooth=True)
+    check(float(np.diag(own).min()) > 0.6, "auto chains: a chain has more at its own angle than linearly")
+    step = 1e-3
+
+    def kink(smooth):
+        """How much a chain's share turns at its own angle: the change of its slope there."""
+        at = [np.diag(skirting.chain_weights(theta, theta + offset, 1.5, smooth=smooth)) for offset in (-step, 0.0, step)]
+        return float(np.abs((at[2] - at[1]) - (at[1] - at[0])).max())
+
+    check(kink(True) < 0.05 * kink(False), "auto chains: no kink at the chains ({:.1e} against {:.1e})".format(
+        kink(True), kink(False)))
+
+
+def test_auto():
+    rig, body, obj = skirt.build()
+    stroke = auto_stroke(obj, body)
+    check(stroke.auto and stroke.untested == ["butt"], "auto: the fixture body has thigh weights, no butt ones")
+    paint_everything(stroke, obj)
+    after = by_name(obj)
+    share = skirt_total(after) / bone_total(after)
+    h = heights(obj)
+    co = skirt.rest_co(obj)
+    check(not share[h >= 0.0].any(), "auto: nothing above the hips")
+    # (The fixture's body is a tube: scaled thighs bulge its back too, down to about 0.7, and the needs are
+    # smoothed below that.)
+    low = co[:, 2] < 0.55
+    worst = int(np.flatnonzero(low)[np.argmin(share[low])])
+    check(float(share[low].min()) > 0.99, "auto: the flared skirt hangs from the skirt bones ({:.3f} at {:s})".format(
+        float(share[worst]), str(np.round(co[worst], 3))))
+    tight = (co[:, 2] < 0.95) & (co[:, 2] > skirt.SKIRT_TIGHT) & (np.abs(co[:, 0]) > 0.08)
+    check(tight.any() and float((1.0 - share[tight]).min()) > 0.3,
+          "auto: cloth lying on the thighs keeps body weight ({:.2f})".format(float((1.0 - share[tight]).min())))
+    check(0.0 < stroke.kept_on_body() < 0.5, "auto: reports what it kept on the body ({:.2f})".format(stroke.kept_on_body()))
+
+    # Under its own test, nothing goes into the body.
+    geometries = straighten.rest_geometry(bpy.context, (obj, body), ('INDEXED', 'WEIGHTED'))
+    key = ("rest", body.as_pointer())
+    surface = fitting.BodySurface.from_geometry(key, geometries[1])
+    test = skirting.AutoTest.build(rig, skirting.SkirtRig.from_object(rig), body, geometries[1], surface, key)
+
+    def deepest(weights):
+        part = np.stack([weights.get(name, np.zeros(len(co))) for name in test.names], axis=1)
+        moved = skirting.moved_by(co, part, test.matrices)
+        rest = surface.nearest(co).distance
+        near = test.tested.nearest(moved)
+        miss = np.minimum(skirting.AUTO_MARGIN, rest) - near.distance
+        return float(miss[h < 0.0].max())
+
+    check(deepest(after) < skirting.AUTO_CLIP, "auto: under scaled thighs the cloth stays out of the body "
+                                               "({:.1f} mm)".format(deepest(after) * 1000.0))
+    again = auto_stroke(obj, body)
+    paint_everything(again, obj)
+    check(not again.modified and same_weights(after, by_name(obj), 1e-6), "auto: a second pass changes nothing")
+
+    # (A new scene: the objects above are gone.)
+    _rig, body, plain = skirt.build()
+    paint_everything(new_stroke(plain, body, skin_weight=0.0, blend_start=0.0, blend_length=0.05), plain)
+    check(deepest(by_name(plain)) > 0.004, "auto: without body weight the same cloth goes into the body "
+                                           "({:.1f} mm)".format(deepest(by_name(plain)) * 1000.0))
+
+
+def test_auto_needs():
+    check(np.allclose(skirting.smooth_needs(np.array([0.0, 1.0, 0.0]), np.array([[0, 1], [1, 2]]), 3, 0, 0),
+                      [0.0, 1.0, 0.0]), "auto needs: no smoothing keeps them")
+    smoothed = skirting.smooth_needs(np.array([0.0, 0.0, 1.0, 0.0, 0.0]),
+                                     np.array([[0, 1], [1, 2], [2, 3], [3, 4]]), 5, 1, 4)
+    check(smoothed[2] == 1.0 and 0.0 < smoothed[0] < smoothed[1] <= 1.0,
+          "auto needs: spread and averaged, never below a vertex's own")
+
+    _rig, body, obj = skirt.build()
+    use_settings(None)
+    try:
+        skirting.build_stroke(bpy.context, obj, bpy.context.scene.magic_fit)
+        raised = None
+    except skirting.SkirtError as error:
+        raised = str(error)
+    check(raised == "Pick the body the skirt hangs around", "auto: needs the body")
+    for name in ("j_asi_a_l", "j_asi_a_r"):
+        body.vertex_groups.remove(body.vertex_groups[name])
+    try:
+        auto_stroke(obj, body)
+        raised = None
+    except skirting.SkirtError as error:
+        raised = str(error)
+    check(raised is not None and raised.startswith("Auto needs a body weighted"), "auto: needs butt or thigh weights")
+
+
+# -----------------------------------------------------------------------------
 # The button
 
 def run_button():
@@ -500,7 +601,7 @@ def run_button():
 def test_operator():
     _rig, body, obj = skirt.build()
     settings = use_settings(body)
-    paint_everything(new_stroke(obj, body, **skirting.stroke_params(settings)), obj)
+    paint_everything(skirting.build_stroke(bpy.context, obj, settings), obj)
     engine = by_name(obj)
 
     _rig, body, obj = skirt.build()
@@ -558,11 +659,15 @@ def test_operator():
     _rig, body, obj = skirt.build()
     use_settings(None)
     bpy.ops.object.mode_set(mode='OBJECT')
+    check(not bpy.ops.magic_fit.skirt_weights.poll(), "button: needs a body with Auto")
+    check(operators.check_skirt_ready(obj, bpy.context.scene.magic_fit) == "Pick the body the skirt hangs around",
+          "button: says to pick the body")
+    use_settings(None, skirt_auto=False)
     check(not bpy.ops.magic_fit.skirt_weights.poll(), "button: needs a body with Skin Weight")
     check(operators.check_skirt_ready(obj, bpy.context.scene.magic_fit).startswith("Pick the body"),
-          "button: says to pick the body")
-    use_settings(None, skirt_skin_weight=0.0)
-    check(bpy.ops.magic_fit.skirt_weights.poll(), "button: no body needed without Skin Weight")
+          "button: says to pick the body, or to set Skin Weight to 0")
+    use_settings(None, skirt_auto=False, skirt_skin_weight=0.0)
+    check(bpy.ops.magic_fit.skirt_weights.poll(), "button: no body needed without Auto and Skin Weight")
     plain = skirt.build_rig("Plain", chains={})
     bpy.context.view_layer.objects.active = obj
     obj.modifiers["Armature"].object = plain
@@ -614,6 +719,7 @@ def test_defaults():
     engine = inspect.signature(skirting.SkirtStroke.__init__).parameters
     check(all(abs(engine[name[6:]].default - value) < 1e-6 for name, value in expected.items()),
           "defaults: the engine's match the settings'")
+    check(rna["skirt_auto"].default is True, "defaults: Auto is on")
 
 
 def test_registered():

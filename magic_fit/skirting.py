@@ -25,6 +25,12 @@ The body share is made of the vertex's own body bone weights, as fractions of on
 again changes nothing, and it goes on top of whatever transfer gave the mesh its body weights. A vertex
 that has none takes them from the body at its closest point.
 
+Auto works the body share out from clipping instead of height: the butt and thigh bones are scaled the
+way Customize+ might (`customize_plus_test`), the body with them, and each vertex keeps the smallest body
+share that keeps it out of the scaled body (`needed_body_share`), smoothed over the mesh
+(`smooth_needs`). The skirt bones take the rest, but at most a smoothstep over `AUTO_RAMP` below the hip
+bone, and their chains blend with a smoothstep instead of linearly.
+
 Like `painting` and `straighten`, nothing here depends on the 3D view.
 """
 
@@ -48,6 +54,23 @@ ARMS_AND_HEAD = re.compile(r"^(j_sako|j_ude_[ab]|j_te|n_hkata|n_hhiji|n_hte)_[lr
 MAX_TILT = math.radians(30.0)
 # Shares below this don't count.
 SHARE_EPSILON = 1e-6
+
+# Auto. The butt and thigh bones, scaled by AUTO_SCALE about their heads without their children
+# following, as Customize+ applies scale: the butt in every direction, the thighs across the up axis.
+BUTT_BONE = re.compile(r"^(iv_shiri|ya_shiri_phys)_[lr]$")
+THIGH_BONE = re.compile(r"^(j_asi_a|iv_daitai_phys|ya_daitai_phys)_[lr]$")
+AUTO_SCALE = 1.3
+# The cloth has to stay this far out of the scaled body, or as far as it is in the rest pose if less.
+AUTO_MARGIN = 0.003
+# Vertices that miss that by more than this even with all their body weight are reported as clipping.
+AUTO_CLIP = 0.002
+# Body shares tried per vertex: 0, 1 / AUTO_STEPS ... 1.
+AUTO_STEPS = 10
+# The needs are spread AUTO_DILATE edge rings, then averaged with the neighbors AUTO_SMOOTH times.
+AUTO_DILATE = 3
+AUTO_SMOOTH = 16
+# The skirt bones take over at most a smoothstep over this far below the hip bone.
+AUTO_RAMP = 0.25
 
 
 class SkirtError(Exception):
@@ -92,14 +115,15 @@ def body_fraction(skirt_share, distance, *, skin_weight, skin_distance, body_wei
     return np.where(skirt_share <= 0.0, 1.0, kept)
 
 
-def chain_weights(chain_angles, angle, spread):
+def chain_weights(chain_angles, angle, spread, smooth=False):
     """Each chain's share ((n, k), rows adding up to 1) for vertices at ``angle`` around the hips.
 
     ``chain_angles`` are the chains' angles, (k,) or per vertex (n, k), in their order around the hips
     (increasing angle). A vertex's place between the two chains around it is measured as a fraction of
     the gap between them; each chain then reaches ``spread`` gaps to either side, fading linearly. With
     a spread of 1 a vertex is blended between the two chains around it only; 1.5 gives a chain 0.6 at
-    its own angle and each neighbour 0.2, and at most 3 chains share a vertex.
+    its own angle and each neighbour 0.2, and at most 3 chains share a vertex. With ``smooth`` each
+    chain fades out with a smoothstep instead, so the shares have no kink at the chains.
     """
     angle = np.asarray(angle, dtype=np.float64).reshape(-1)
     count = len(angle)
@@ -120,6 +144,8 @@ def chain_weights(chain_angles, angle, spread):
     place = first + fraction  # in chains, 0 at the first chain
     offset = np.abs(np.mod(place[:, None] - np.arange(chains) + 0.5 * chains, chains) - 0.5 * chains)
     weights = np.maximum(0.0, 1.0 - offset / max(spread, 1.0))
+    if smooth:
+        weights = smoothstep(weights)
     return weights / weights.sum(axis=1, keepdims=True)
 
 
@@ -236,10 +262,11 @@ class SkirtRig:
             np.interp(height, chain.heights[::-1], chain.angles[::-1]) for chain in self.chains
         ], axis=1)
 
-    def distribution(self, height, angle, *, spread, joint_blend):
-        """Each skirt bone's share ((n, len(bone_names)), rows adding up to 1) at ``height``, ``angle``."""
+    def distribution(self, height, angle, *, spread, joint_blend, smooth=False):
+        """Each skirt bone's share ((n, len(bone_names)), rows adding up to 1) at ``height``, ``angle``
+        (``smooth``: see `chain_weights`)."""
         height = np.asarray(height, dtype=np.float64).reshape(-1)
-        chains = chain_weights(self.chain_angles(height), angle, spread)
+        chains = chain_weights(self.chain_angles(height), angle, spread, smooth)
         result = np.empty((len(height), len(self.bone_names)))
         column = 0
         for index, chain in enumerate(self.chains):
@@ -295,6 +322,135 @@ class BodyWeights:
 
 
 # -----------------------------------------------------------------------------
+# Auto
+
+def customize_plus_test(armature_object, up, scale=AUTO_SCALE):
+    """{bone name: 4x4 world space matrix} scaling the deforming butt and thigh bones of
+    ``armature_object`` in its rest pose, each about its head and alone (its children don't follow): the
+    butt in every direction, the thighs across ``up`` only."""
+    matrix = np.array(armature_object.matrix_world)
+    up = np.asarray(up, dtype=np.float64)
+    across = scale * np.eye(3) + (1.0 - scale) * np.outer(up, up)
+    result = {}
+    for bone in armature_object.data.bones:
+        if not bone.use_deform:
+            continue
+        if BUTT_BONE.match(bone.name):
+            linear = scale * np.eye(3)
+        elif THIGH_BONE.match(bone.name):
+            linear = across
+        else:
+            continue
+        head = (matrix @ np.append(np.array(bone.head_local), 1.0))[:3]
+        test = np.eye(4)
+        test[:3, :3] = linear
+        test[:3, 3] = head - linear @ head
+        result[bone.name] = test
+    return result
+
+
+def moved_by(points, weights, matrices):
+    """``points`` (n, 3) moved by bone ``matrices`` ((k, 4, 4)) with ``weights`` (n, k); weight on other
+    bones stays put."""
+    points = np.asarray(points, dtype=np.float64)
+    result = points.copy()
+    for column, matrix in enumerate(matrices):
+        weight = weights[:, column]
+        if weight.any():
+            result += weight[:, None] * (points @ matrix[:3, :3].T + matrix[:3, 3] - points)
+    return result
+
+
+def needed_body_share(rest, moved, rest_distance, tested, steps=AUTO_STEPS, margin=AUTO_MARGIN):
+    """The smallest body share each of the ``rest`` points (n, 3) needs to stay out of the ``tested``
+    body (a `fitting.BodySurface`). With body share b a point sits at rest + b * (moved - rest), ``moved``
+    being where its body weights alone take it; it has to stay ``margin`` out of the body, or as far out as
+    ``rest_distance`` (its signed distance in the rest pose, NaN when unknown) if that is less. Tries b = 0,
+    1 / ``steps`` ... 1. Returns (needs, stuck): the need is 1 where even all of it isn't enough, and
+    stuck where it then still misses by more than `AUTO_CLIP`."""
+    target = np.minimum(margin, np.where(np.isfinite(rest_distance), rest_distance, margin)) - 1e-6
+    need = np.full(len(rest), np.nan)
+    short = np.zeros(len(rest))  # how far short of the target with all body weight
+    for share in np.linspace(0.0, 1.0, steps + 1):
+        todo = np.flatnonzero(np.isnan(need))
+        if not len(todo):
+            break
+        near = tested.nearest(rest[todo] + share * (moved[todo] - rest[todo]))
+        clear = ~near.found | (near.distance >= target[todo])
+        need[todo[clear]] = share
+        short[todo] = np.where(near.found, target[todo] - near.distance, 0.0)
+    unresolved = np.isnan(need)
+    need[unresolved] = 1.0
+    return need, unresolved & (short > AUTO_CLIP)
+
+
+def smooth_needs(needs, edges, count, dilate=AUTO_DILATE, smooth=AUTO_SMOOTH):
+    """``needs`` of ``count`` vertices spread ``dilate`` edge rings over ``edges`` ((m, 2)), then averaged
+    with their neighbors ``smooth`` times; never below a vertex's own need."""
+    needs = np.asarray(needs, dtype=np.float64)
+    value = needs.copy()
+    if not len(edges):
+        return value
+    a, b = edges[:, 0], edges[:, 1]
+    for _ in range(dilate):
+        grown = value.copy()
+        np.maximum.at(grown, a, value[b])
+        np.maximum.at(grown, b, value[a])
+        value = grown
+    degree = np.bincount(edges.reshape(-1), minlength=count).astype(np.float64)
+    for _ in range(smooth):
+        total = np.bincount(a, value[b], count) + np.bincount(b, value[a], count)
+        value = np.where(degree > 0.0, 0.5 * value + 0.5 * total / np.maximum(degree, 1.0), value)
+    return np.maximum(needs, value)
+
+
+class AutoTest:
+    """What Auto tests a skirt against: the body in its rest pose (``rest``, a `fitting.BodySurface`) and
+    with its butt and thighs scaled (``tested``), and the scaled bones (``names``, their ``matrices``).
+    ``missing`` lists the parts ('butt', 'thighs') the body has no weights on, so weren't tested."""
+
+    def __init__(self, rest, tested, names, matrices, missing):
+        self.rest = rest
+        self.tested = tested
+        self.names = names
+        self.matrices = matrices
+        self.missing = missing
+
+    @classmethod
+    def build(cls, armature_object, rig, body, geometry, rest, key):
+        """The test for the body ``body`` (its rest ``geometry`` as `read_geometry` with source 'WEIGHTED'
+        read it, ``rest`` its `fitting.BodySurface`, ``key`` that one's cache key) and the bones of
+        ``armature_object`` (``rig`` its `SkirtRig`). Raises `SkirtError` when the body has no weights on
+        any of the bones."""
+        tests = customize_plus_test(armature_object, rig.up)
+        names = list(tests)
+        column = {group.index: names.index(group.name) for group in body.vertex_groups if group.name in tests}
+        count = len(geometry.co)
+        weights = np.zeros((count, len(names)))
+        if geometry.weights is not None:
+            rows = geometry.weights
+        elif len(body.data.vertices) == count:
+            rows = (((elem.group, elem.weight) for elem in vert.groups) for vert in body.data.vertices)
+        else:
+            rows = ()
+        for index, row in enumerate(rows):
+            for group, weight in row:
+                k = column.get(group)
+                if k is not None:
+                    weights[index, k] = weight
+        used = [name for k, name in enumerate(names) if weights[:, k].any()]
+        if not used:
+            raise SkirtError("Auto needs a body weighted to the butt or thighs (iv_shiri, j_asi_a...)")
+        missing = [part for part, pattern in (("butt", BUTT_BONE), ("thighs", THIGH_BONE))
+                   if not any(pattern.match(name) for name in used)]
+        matrices = np.array([tests[name] for name in names])
+        co = moved_by(geometry.co, weights, matrices)
+        tested = fitting.BodySurface(co, geometry.tris, painting.surface_bvh(("skirt auto", key), co, geometry.tris),
+                                     like=rest, same_welds=True)
+        return cls(rest, tested, names, matrices, missing)
+
+
+# -----------------------------------------------------------------------------
 # Stroke
 
 class SkirtStroke(goals.GoalStroke):
@@ -303,7 +459,9 @@ class SkirtStroke(goals.GoalStroke):
     ``rest_co`` are the world space vertex positions in the rest pose, ``rig`` the `SkirtRig` of the
     armature deforming the mesh, ``body`` the `fitting.BodySurface` of the body in its rest pose (for
     Skin Weight) and ``body_weights`` a `BodyWeights` of it (for vertices without body weights of their
-    own); both may be None. See `goals.GoalStroke` for how the weights change.
+    own); both may be None. With an `AutoTest` as ``test``, the body share comes from it (Auto) and Blend
+    Start, Blend Length, Skin Weight, Skin Distance and Body Weight don't count. See `goals.GoalStroke`
+    for how the weights change.
     """
 
     def __init__(
@@ -319,14 +477,16 @@ class SkirtStroke(goals.GoalStroke):
             joint_blend=0.10,
             max_groups=DEFAULT_MAX_GROUPS,
             group_mode='ALL',
+            test=None,
     ):
         super().__init__(obj, rest_co, max_groups=max_groups, group_mode=group_mode)
         self.rig = rig
         self.body = body
         self.body_weights = body_weights
-        self.skin_weight = skin_weight if body is not None else 0.0
+        self.auto = test is not None
+        self.skin_weight = skin_weight if body is not None and not self.auto else 0.0
         self.skin_distance = skin_distance
-        self.body_weight = body_weight
+        self.body_weight = body_weight if not self.auto else 0.0
 
         self.skirt_names = set(rig.bone_names)
         self.skirt_groups = {group.index for group in self.groups if group.name in self.skirt_names}
@@ -334,12 +494,19 @@ class SkirtStroke(goals.GoalStroke):
 
         height, angle = rig.cylindrical(self.rest)
         self.height = height
-        self.skirt_share = height_fraction(height, blend_start, blend_length)
-        self.shares = rig.distribution(height, angle, spread=spread, joint_blend=joint_blend)
+        self.shares = rig.distribution(height, angle, spread=spread, joint_blend=joint_blend, smooth=self.auto)
         # Distance to the body in the rest pose, measured when first needed.
         self.distance = np.full(self.weld_count, np.nan)
         self.measured = np.zeros(self.weld_count, dtype=bool)
         self.body_samples = {}
+        # Auto: welded vertices below the hips that clip even with all their body weight, and the parts
+        # of the body it couldn't test.
+        self.stuck = np.zeros(self.weld_count, dtype=bool)
+        self.untested = test.missing if self.auto else []
+        if self.auto:
+            self.skirt_share, self.stuck = self._auto_shares(test)
+        else:
+            self.skirt_share = height_fraction(height, blend_start, blend_length)
 
         # What the stroke ran into, for the operator to report.
         self.painted_above = False
@@ -358,12 +525,70 @@ class SkirtStroke(goals.GoalStroke):
         """The body bones' share of welded ``groups``, with their skirt share times ``scale`` (the part of
         their body weight not on the arms and the head)."""
         skirt_share = self.skirt_share[groups] * scale
+        if self.auto:
+            return np.where(skirt_share <= 0.0, 1.0, np.clip(1.0 - skirt_share, 0.0, 1.0))
         if self.skin_weight > 0.0:
             self._measure(np.unique(groups[skirt_share > 0.0]))
         return body_fraction(
             skirt_share, self.distance[groups] if self.skin_weight > 0.0 else None,
             skin_weight=self.skin_weight, skin_distance=self.skin_distance, body_weight=self.body_weight,
         )
+
+    def kept_on_body(self):
+        """How much of the vertices below the hips stays on the body bones, on average (0..1)."""
+        below = self.height[self.weld] < 0.0
+        if not below.any():
+            return 0.0
+        return float(1.0 - self.skirt_share[self.weld][below].mean())
+
+    def clipping(self):
+        """How many vertices below the hips clip into Auto's scaled body even with all their body weight."""
+        return int(np.count_nonzero((self.stuck & (self.height < 0.0))[self.weld]))
+
+    # -------------------------------------------------------------------------
+    # Auto
+
+    def _auto_shares(self, test):
+        """The skirt share of each welded vertex, and where it clips anyway, from ``test``."""
+        part = self._test_parts(test.names)
+        moved = moved_by(self.rest, part, test.matrices)
+        near = test.rest.nearest(self.rest)
+        needs, stuck = needed_body_share(self.rest, moved, np.where(near.found, near.distance, np.nan), test.tested)
+        needs = smooth_needs(needs, self._welded_edges(), self.weld_count)
+        ramp = smoothstep(-self.height / AUTO_RAMP)
+        return np.minimum(1.0 - needs, ramp), stuck & (ramp > 0.0)
+
+    def _test_parts(self, names):
+        """Per welded vertex, the share of its body weight on each of the bones ``names``: of its own body
+        weights, else of the body's at its closest point."""
+        column = {self.name_to_group[name]: k for k, name in enumerate(names) if name in self.name_to_group}
+        body = self.bone_groups - self.skirt_groups
+        part = np.zeros((self.weld_count, len(names)))
+        total = np.zeros(self.weld_count)
+        for vert in self.mesh.vertices:
+            group = self.weld[vert.index]
+            for elem in vert.groups:
+                if elem.weight > 0.0 and elem.group in body:
+                    total[group] += elem.weight
+                    k = column.get(elem.group)
+                    if k is not None:
+                        part[group, k] += elem.weight
+        part /= np.maximum(total, 1e-12)[:, None]
+        index = {name: k for k, name in enumerate(names)}
+        for group in np.flatnonzero(total <= 1e-9).tolist():
+            for key, share in self._body_shares(group, {}).items():
+                k = index.get(key if isinstance(key, str) else self.group_names.get(key))
+                if k is not None:
+                    part[group, k] += share
+        return part
+
+    def _welded_edges(self):
+        """The mesh's edges between welded vertices ((m, 2), each once)."""
+        ends = np.empty(len(self.mesh.edges) * 2, dtype=np.int32)
+        self.mesh.edges.foreach_get("vertices", ends)
+        edges = self.weld[ends.reshape(-1, 2).astype(np.int64)]
+        edges = np.sort(edges[edges[:, 0] != edges[:, 1]], axis=1)
+        return np.unique(edges, axis=0) if len(edges) else edges.reshape(0, 2)
 
     # -------------------------------------------------------------------------
     # Goals
@@ -490,9 +715,12 @@ def build_stroke(context, obj, settings):
     if rig is None:
         raise SkirtError("Armature '{:s}' has no skirt bones (j_sk_...)".format(modifier.object.name))
     params = stroke_params(settings)
+    auto = settings.skirt_auto
     body = settings.target
     if body is not None and (body == obj or body.type != 'MESH'):
         body = None
+    if body is None and auto:
+        raise SkirtError("Pick the body the skirt hangs around")
     if body is None and params["skin_weight"] > 0.0:
         raise SkirtError("Pick the body the skirt hangs around, or set Skin Weight to 0")
 
@@ -503,8 +731,9 @@ def build_stroke(context, obj, settings):
         key = ("rest", body.as_pointer())
         surface = fitting.BodySurface.from_geometry(key, geometries[1])
         if surface is None:
-            if params["skin_weight"] > 0.0:
+            if auto or params["skin_weight"] > 0.0:
                 raise SkirtError("The body mesh has no faces")
         else:
             weights = BodyWeights(body, geometries[1], key)
-    return SkirtStroke(obj, geometries[0].co, rig, body=surface, body_weights=weights, **params)
+    test = AutoTest.build(modifier.object, rig, body, geometries[1], surface, key) if auto else None
+    return SkirtStroke(obj, geometries[0].co, rig, body=surface, body_weights=weights, test=test, **params)

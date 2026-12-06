@@ -187,8 +187,9 @@ def steps():
     check(result == {'FINISHED'}, "button: finished")
     share = skirt.skirt_share(obj)
     h = skirt.rest_co(obj)[:, 2] - skirt.HIP[2]
-    # The flared part hangs from the skirt bones; the tight part keeps some body weight (Skin Weight).
-    hem = skirt.rest_co(obj)[:, 2] < 0.6
+    # The flared part hangs from the skirt bones; the tight part keeps some body weight (Auto). The fixture's
+    # body is a tube, whose back the scaled thighs bulge down to about 0.7, and the needs are smoothed below.
+    hem = skirt.rest_co(obj)[:, 2] < 0.55
     check(float(share[hem].min()) > 0.99 and not share[h > 0.10].any(), "button: the whole skirt, below the hips")
     with env.override():
         bpy.ops.ed.undo()
