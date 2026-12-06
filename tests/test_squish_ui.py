@@ -267,6 +267,32 @@ def steps():
     select_only(body, [])
     select_only(obj, range(len(co)))
 
+    # --- Skin selected along with the clothing changes nothing: the drag is worked out where the clothing is (in a
+    # perspective view, how far a drag goes depends on how deep that is).
+    env.rv3d.view_perspective = 'PERSP'
+    yield 0.1
+    a, b = env.to_window(grabbed), env.to_window(grabbed + np.array([0.0, 0.012, 0.0]))
+    dragged = []
+    for skin_selected in ([], np.flatnonzero(back)):
+        select_only(body, skin_selected)
+        yield from drag(env, a, b)
+        dragged.append((positions(obj), positions(body)))
+        with env.override():
+            bpy.ops.ed.undo()
+        yield 0.3
+        obj, body = bpy.data.objects["Cloth"], bpy.data.objects["Body"]
+        scene = bpy.context.scene
+        select_only(body, [])
+        select_only(obj, range(len(co)))
+    off = max(np.abs(dragged[1][k] - dragged[0][k]).max() for k in range(2))
+    check(np.abs(dragged[0][0] - start).max() > 0.003 and off < 1e-6,
+          "skin selected along with the clothing: the drag goes as far as with the clothing alone ({:.4f} mm off)".format(
+              off * 1000))
+    env.rv3d.view_perspective = 'ORTHO'
+    yield 0.1
+    check(np.array_equal(positions(obj), start) and np.array_equal(positions(body), skin),
+          "undo restored the clothing and the body")
+
     # --- Skin that is hidden stays where it is.
     bm = bmesh.from_edit_mesh(body.data)
     for vert in bm.verts:

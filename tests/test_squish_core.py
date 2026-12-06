@@ -374,9 +374,19 @@ def test_skin_welded_to_the_clothing():
     check(np.abs(went[twin] - rode).max() < 1e-9 and np.abs(rode[:, 0]).max() > 0.9 * PRESS,
           "skin welded to the clothing goes with it, along the skin too, so the seam stays closed")
     past = (beside(co[:n]) > 0.005) & (beside(co[:n]) < 0.03)
-    check(np.abs(went[past]).max() < 5e-5,
-          "the proportional falloff doesn't run on along the skin past the clothing ({:.3f} mm at most)".format(
+    # The seam takes the skin next to it along a little (left behind, it folds); the falloff itself doesn't run on,
+    # as the skin without the sheet shows.
+    check(np.abs(went[past]).max() < 0.1 * PRESS,
+          "the skin past the clothing is taken along only a little by the seam ({:.3f} mm at most)".format(
               np.abs(went[past]).max() * 1000))
+    missing = squishing.dependencies.missing
+    squishing.dependencies.missing = lambda: ["SciPy"]
+    try:
+        alone, n, co = squished(body, cloth, selected, proportional_size=0.08)
+    finally:
+        squishing.dependencies.missing = missing
+    check(not moved(alone, n, co, aside)[past].any(),
+          "the proportional falloff doesn't run on along the skin past the clothing")
 
 
 def ball(radius=0.1, count=64):

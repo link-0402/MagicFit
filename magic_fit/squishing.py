@@ -335,13 +335,12 @@ class SquishMove:
         firm = hold >= FIRM
         pressed = np.where(firm, amount, 0.0)
         drive = np.maximum(direct, pressed)
-        free = self._respond(drive, np.where(firm, 0.0, hold), amount)
-
         # What each vertex does per unit of the move, as a matrix: welded skin goes with the move, skin under the
         # clothing with the part of it along the skin's normal, and the rest as worked out.
         along = self.normals[:, :, None] * self.normals[:, None, :]
-        skin = (direct[:, None, None] * np.eye(3) + np.maximum(pressed - direct, 0.0)[:, None, None] * along +
-                free)
+        driven = direct[:, None, None] * np.eye(3) + np.maximum(pressed - direct, 0.0)[:, None, None] * along
+        free = self._respond(drive, driven, np.where(firm, 0.0, hold), amount)
+        skin = driven + free
         matrices = share[:, None, None] * np.eye(3)
         matrices[:n] = skin[weld] * ~self.fixed[:n, None, None]
         # The clothing rides on what the skin under it does beyond the clothing's own move: all the way with
@@ -358,13 +357,14 @@ class SquishMove:
         self._row[self.indices] = np.arange(len(self.indices))
         self._matrices = np.concatenate((matrices[self.indices], np.zeros((1, 3, 3))))
 
-    def _respond(self, drive, pull, target):
-        """What the skin that isn't moved does when the skin that is goes ``drive`` (per welded vertex) times the
-        move's part along its normal in or out: a matrix per welded vertex (n, 3, 3), to multiply with the move.
-        Skin welded to the clothing also goes along the skin with it, but that doesn't count here: the skin
-        around doesn't follow a move along it. Skin with a ``pull`` (0 to 1, beside the clothing's edge) is drawn
-        towards going ``target`` times the move's part along its normal, the harder the closer its pull is to 1,
-        against what its neighbours make of it.
+    def _respond(self, drive, driven, pull, target):
+        """What the skin that isn't moved does when the skin that is goes ``driven`` (a matrix per welded vertex)
+        times the move, which takes it in or out by ``drive`` times the move's part along its normal: a matrix per
+        welded vertex (n, 3, 3), to multiply with the move. Skin under the clothing goes only in or out, so the
+        skin around doesn't follow clothing slid along it; skin welded to the clothing goes all the way and takes
+        the skin next to it along a little, as a seam would (left behind, that skin folded). Skin with a ``pull``
+        (0 to 1, beside the clothing's edge) is drawn towards going ``target`` times the move's part along its
+        normal, the harder the closer its pull is to 1, against what its neighbours make of it.
 
         The skin is a sheet that resists stretching and bending, over flesh that keeps its volume and resists
         being carried sideways: its moves ``u`` make ``u L u + bend^2 u L M^-1 L u + v S^-1 v / length^4`` as
@@ -436,7 +436,7 @@ class SquishMove:
         # One column for a move of one unit along each axis.
         along = normals[used, :, None] * normals[used, None, :]
         pulled = (spring * target[used[loose]])[:, None, None] * along[loose]
-        moved = drive[used[fixed], None, None] * along[fixed]
+        moved = driven[used[fixed]]
         coupling = stiffness[loose][:, fixed]
         wanted = np.zeros((3 * some + len(used), 3))
         for axis in range(3):
