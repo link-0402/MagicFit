@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(ROOT, "deps"))  # SciPy, for placing pieces
 
 import lineup as fixture  # noqa: E402
 import magic_fit  # noqa: E402
-from magic_fit import lineup, operators, secondlife  # noqa: E402
+from magic_fit import lineup, operators, secondlife, sourcebody  # noqa: E402
 
 FAILURES = []
 SHARED = (0.3, -0.2, 0.05)
@@ -700,6 +700,147 @@ def test_line_up_failure_cleans_up():
         check(snapshot() == before, "failure: nothing of the Second Life body stays behind")
     finally:
         lineup.plan = real_plan
+        with_setting(None)
+
+
+def test_hands_only():
+    # Cloth past the wrist borrows from the hand only: every finger group's weight goes to its hand's main group.
+    thumb_l, index_r = lineup.digit_name("thumb", 1, "l"), lineup.digit_name("index", 2, "r")
+    hand_l, hand_r = lineup.part_name("hand", "l"), lineup.part_name("hand", "r")
+    deform = {"mWristLeft": hand_l, "mHandThumb1Left": thumb_l, "mWristRight": hand_r, "mHandIndex2Right": index_r,
+              "mChest": lineup.TORSO}
+    main = {hand_l: "mWristLeft", hand_r: "mWristRight", lineup.TORSO: "mChest"}
+    groups = {"mWristLeft": np.array([1.0, 0.2, 0.0]), "mHandThumb1Left": np.array([0.0, 0.8, 0.0]),
+              "mHandIndex2Right": np.array([0.0, 0.0, 0.9]), "mChest": np.array([0.0, 0.0, 0.1])}
+    out = secondlife.hands_only(groups, ({}, deform, main, set()))
+    check(sorted(out) == ["mChest", "mWristLeft", "mWristRight"], "hands: no finger groups left ({!s})".format(
+        sorted(out)))
+    check(np.allclose(out["mWristLeft"], [1.0, 1.0, 0.0]) and np.allclose(out["mWristRight"], [0.0, 0.0, 0.9]) and
+          np.allclose(out["mChest"], groups["mChest"]), "hands: each finger's weight goes to its own hand")
+
+
+def test_smaller_copies():
+    fixture.clear()
+    dress = fixture.box_prim("Dress", (0.4, 1.1, 0.75), SHARED)
+    small = fixture.box_prim("Small Dress", (0.12, 0.33, 0.22), SHARED)  # 0.29 times as large, as the Brielle Dress's
+    near = fixture.box_prim("Layer", (0.3, 0.8, 0.6), SHARED)  # 0.75 times: a layer of the garment
+    other = fixture.mesh_object("Other", [(x, y, z) for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)] +
+                                [(0.0, 0.0, 0.5)], [], [])
+    other.scale = (0.05, 0.05, 0.05)
+    bpy.context.view_layer.update()
+    copies = secondlife.smaller_copies([dress, small, near, other])
+    check(copies == {small: dress}, "copies: only the piece at under half the size of another with its mesh ({!s})"
+          .format({a.name: b.name for a, b in copies.items()}))
+
+
+def test_push_out():
+    # A flat body (the floor z = 0, facing up), cloth lying in two layers 2 mm apart, partly sunk into it.
+    grid = np.array([(x, y) for x in np.linspace(-0.2, 0.2, 41) for y in np.linspace(-0.2, 0.2, 41)])
+    body_points = np.column_stack([grid, np.zeros(len(grid))])
+    n = 41
+    body_tris = np.array([(i * n + j, (i + 1) * n + j + 1, i * n + j + 1) for i in range(n - 1) for j in range(n - 1)] +
+                         [(i * n + j, (i + 1) * n + j, (i + 1) * n + j + 1) for i in range(n - 1) for j in range(n - 1)])
+    xs = np.linspace(-0.1, 0.1, 81)
+    outer = np.column_stack([xs, np.zeros_like(xs), np.where(np.abs(xs) < 0.02, -0.002, 0.004)])
+    inner = outer - (0.0, 0.0, 0.002)
+    far = np.array([[0.0, 0.1, 0.004]])
+    points = np.concatenate([outer, inner, far])
+    out = secondlife.push_out(points, body_points, body_tris)
+    gap = out[:, 2]
+    check(gap.min() >= secondlife.OUT - 1e-9, "push: no cloth closer to the body than OUT ({:.2f} mm)".format(
+        1000.0 * gap.min()))
+    # Over the sunk cloth the layers move together; around it the fade is measured in 3D, so the outer layer, 2 mm
+    # farther from the sunk points, takes a little less.
+    apart = out[:81, 2] - out[81:162, 2]
+    check(np.allclose(apart[np.abs(xs) < 0.02], 0.002) and np.abs(apart - 0.002).max() < 0.001,
+          "push: the layers keep their distance ({:.2f} mm off at most)".format(1000.0 * np.abs(apart - 0.002).max()))
+    check(np.allclose(out[:, :2], points[:, :2]), "push: along the body's normal only")
+    check(np.allclose(out[-1], far[0]) and np.allclose(out[:81][np.abs(xs) > 0.065], outer[np.abs(xs) > 0.065]),
+          "push: cloth farther than SPREAD from a sunk point stays")
+    step = np.abs(np.diff(out[:81, 2] - outer[:, 2])).max()
+    check(step < 0.002, "push: fades out over the cloth around ({:.2f} mm between neighbours at most)".format(
+        1000.0 * step))
+    check(np.allclose(secondlife.push_out(outer + (0, 0, 0.01), body_points, body_tris), outer + (0, 0, 0.01)),
+          "push: cloth out of the body stays")
+    # Cloth sloping 46 mm into the body: no push is over DEEPEST, and the cloth stays in one piece (pushing only cloth
+    # within reach of the search made a step where the deep cloth was left behind).
+    deep = np.column_stack([xs, np.zeros_like(xs), 0.004 - 0.05 * np.clip(1.0 - np.abs(xs) / 0.05, 0.0, 1.0)])
+    out = secondlife.push_out(deep, body_points, body_tris)
+    rise = out[:, 2] - deep[:, 2]
+    stretch = (np.linalg.norm(np.diff(out, axis=0), axis=1) / np.linalg.norm(np.diff(deep, axis=0), axis=1)).max()
+    check(rise.max() <= secondlife.DEEPEST + 1e-9 and np.isclose(rise[40], secondlife.DEEPEST) and stretch < 1.5,
+          "push: deep cloth rises DEEPEST at most, in one piece ({:.1f} mm, edges {:.2f}x at most)".format(
+              1000.0 * rise.max(), stretch))
+    # A roof (ridge along Y, slopes of 26.6°) with cloth 4 mm under it across the ridge: the nearest skin changes sides
+    # there, and the cloth must not be torn apart along it (each point along its own normal stretched it 2.8x).
+    roof_points = np.column_stack([grid, -0.5 * np.abs(grid[:, 0])])
+    cloth = np.column_stack([xs, np.zeros_like(xs), -0.5 * np.abs(xs) - 0.004])
+    out = secondlife.push_out(cloth, roof_points, body_tris)
+    stretch = (np.linalg.norm(np.diff(out, axis=0), axis=1) / np.linalg.norm(np.diff(cloth, axis=0), axis=1)).max()
+    above = (out[:, 2] + 0.5 * np.abs(out[:, 0])).min()
+    check(stretch < 1.3 and above > 0.0, "push: cloth across a ridge stays in one piece and comes out ({:.2f}x at most, "
+          "{:.2f} mm over the roof at least)".format(stretch, 1000.0 * above))
+
+
+def test_line_up_around():
+    # With Fit Shape, the pieces are carried from the Second Life body by shape; without, or when the carry is
+    # refused, they are lined up as before and the result says why.
+    path, body, made, board, root = import_scene()
+    with_setting(path)
+    try:
+        result = secondlife.line_up(bpy.context, made + [board, root], body, False, True)
+        check(result.around == "SL Body" and not result.not_around,
+              "around: carried from the Second Life body ({!r}, {!r})".format(result.around, result.not_around))
+        for obj in made:
+            gap = gap_to(body, obj)
+            check(gap < 0.015, "around: '{:s}' lies on the FFXIV body ({:.1f} mm median)".format(obj.name, 1000.0 * gap))
+        check(result.plan.eased is not None and result.plan.meshes == made,
+              "around: the placed pieces are eased; the board isn't planned")
+        path, body, made, board, root = import_scene()
+        result = secondlife.line_up(bpy.context, made + [board, root], body, False, True, around=False)
+        check(result.around == "" and result.not_around == "", "around: not when it isn't asked for")
+        path, body, made, board, root = import_scene()
+        real_carry = sourcebody.carry
+
+        def refused(*_args, **_kwargs):
+            raise sourcebody.Refused("the bodies are too different")
+
+        sourcebody.carry = refused
+        try:
+            result = secondlife.line_up(bpy.context, made + [board, root], body, False, True)
+        finally:
+            sourcebody.carry = real_carry
+        check(result.around == "" and result.not_around == "the bodies are too different" and
+              sorted(result.placed) == sorted(obj.name for obj in made) and all(gap_to(body, obj) < 0.015 for obj in made),
+              "around: refused, lined up as without it ({!r})".format(result.not_around))
+    finally:
+        with_setting(None)
+
+
+def test_line_up_copies():
+    # A smaller copy of a piece is left as it was, and named; the board, not placed, moves with the torso.
+    path, body, made, board, root = import_scene()
+    small = made[0].copy()
+    small.data = made[0].data.copy()
+    small.name = "Small Top"
+    bpy.context.scene.collection.objects.link(small)
+    small.scale = tuple(0.3 * s for s in made[0].scale)
+    bpy.context.view_layer.update()
+    matrix, points = small.matrix_world.copy(), world_points(small)
+    with_setting(path)
+    try:
+        result = secondlife.line_up(bpy.context, made + [small, board, root], body, False, True)
+        check(result.copies == [("Small Top", made[0].name)] and "Small Top" not in result.placed + result.failed,
+              "copies: left out and named ({!s})".format(result.copies))
+        check(small.matrix_world == matrix and np.abs(world_points(small) - points).max() < 1e-9 and
+              not small.vertex_groups, "copies: the copy stays as it was")
+        target = result.plan.target_joints
+        middle = (np.asarray(target[lineup.TORSO]) + np.asarray(target[lineup.NECK])) / 2.0
+        off = np.linalg.norm(centre(world_points(board)) - middle)
+        check(result.failed == ["Board"] and off < 0.05,
+              "copies: the board went to the torso and moved with it ({:.1f} mm from the FFXIV torso's middle)".format(
+                  1000.0 * off))
+    finally:
         with_setting(None)
 
 

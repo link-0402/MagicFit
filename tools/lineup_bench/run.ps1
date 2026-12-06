@@ -33,8 +33,17 @@
     models.json, which body file of "bodies" its joints match, and whether Line Up would use it. Output in
     <Out>\matches.log.
 
+.PARAMETER SecondLife
+    Runs secondlife.py instead of the bench: every Firestorm .dae under the "exports" folder of the
+    "second_life" block of models.json (with -Only, those whose file name contains one of the words), each
+    lined up through the operator in a Blender of its own. Prints how each piece sat on the Second Life Body
+    and how it sits on the body after; numbers only. -NoFit runs it with Fit Shape off.
+
 .EXAMPLE
     .\tools\lineup_bench\run.ps1
+
+.EXAMPLE
+    .\tools\lineup_bench\run.ps1 -SecondLife -Only Brielle
 
 .EXAMPLE
     .\tools\lineup_bench\run.ps1 -Only first,second -Stretch
@@ -51,6 +60,8 @@ param(
     [switch] $Stretch,
     # Not $Matches: PowerShell keeps the results of -match in that variable.
     [Alias('Matches')] [switch] $RigMatches,
+    [switch] $SecondLife,
+    [switch] $NoFit,
     [string] $BlenderPath = ''
 )
 
@@ -113,6 +124,25 @@ if ($RigMatches) {
     Write-Host ''
     Write-Host "Results in $Out"
     exit $code
+}
+
+if ($SecondLife) {
+    $setup = (Get-Content $models -Raw | ConvertFrom-Json).second_life
+    if (-not $setup) { throw "No second_life block in $models (see README.md)." }
+    $exports = @(Get-ChildItem $setup.exports -Recurse -Filter *.dae | Sort-Object FullName)
+    if ($Only.Count) { $exports = @($exports | Where-Object { $n = $_.Name; @($Only | Where-Object { $n -like "*$_*" }).Count }) }
+    $failed = @()
+    foreach ($export in $exports) {
+        $name = ($export.BaseName -replace '[^A-Za-z0-9]+', '_').Trim('_')
+        $arguments = @($models, $Out, $export.FullName, '--checkout', $Checkout, '--deps', $deps)
+        if ($NoFit) { $arguments += @('--fit', 'off') }
+        Invoke-Blender (Join-Path $here 'secondlife.py') $arguments $name
+        if ($code -ne 0) { $failed += $export.Name }
+    }
+    Write-Host ''
+    Write-Host "Results in $Out"
+    if ($failed) { Write-Host "Not lined up: $($failed -join ', ')"; exit 1 }
+    exit 0
 }
 
 $names = @((Get-Content $models -Raw | ConvertFrom-Json).models.PSObject.Properties.Name)

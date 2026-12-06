@@ -811,18 +811,18 @@ def lineup_summary(context):
 
 
 def source_body_note(context, problem=UNREAD):
-    """The line under Line Up's Use Source Body: the listed body Line Up would fit the model around, or why
-    none; None when Line Up isn't ready or the model is a Second Life import. ``problem`` is what
+    """The line under Line Up's Use Source Body: the listed body Line Up would fit the model around (for a Second
+    Life import, the Second Life Body), or why none; None when Line Up isn't ready. ``problem`` is what
     `check_lineup_ready` gave, when the caller has it already."""
     if problem is UNREAD:
         problem = check_lineup_ready(context)
     if problem is not None:
         return None
     meshes, armatures = lineup_model(context)
-    if secondlife.import_state(meshes) == 'IMPORT':
-        return None
     if not context.scene.body_fit_brush.lineup_fit_shape:
         return "Needs Fit Shape"
+    if secondlife.import_state(meshes) == 'IMPORT':
+        return "The Second Life Body"
     missing = easing.unavailable()
     if missing is not None:
         return missing
@@ -4835,14 +4835,21 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
     def _line_up_second_life(self, context, body, meshes, started):
         """Line up a Second Life import (see `secondlife.line_up`)."""
         try:
-            done = secondlife.line_up(context, meshes, body, self.stretch, self.fit_shape)
+            done = secondlife.line_up(context, meshes, body, self.stretch, self.fit_shape, around=self.use_source_body)
         except (secondlife.SecondLifeError, lineup.LineUpError) as error:
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
         count = len(done.placed) + len(done.failed)
-        self._report_lined_up(done.plan, "{:d} Second Life pieces".format(count), body, started)
+        around = (done.around, "the Second Life Body") if done.around else None
+        self._report_lined_up(done.plan, "{:d} Second Life pieces".format(count), body, started, around)
+        if done.not_around:
+            self.report({'WARNING'}, "Not fitted around the Second Life Body: {:s}".format(done.not_around))
         if done.failed:
             self.report({'WARNING'}, "Not placed, put at the torso: {:s}".format(", ".join(done.failed)))
+        if done.copies:
+            self.report({'WARNING'}, "Left as they were, smaller copies of another piece and not part of the garment: "
+                                     "{:s} (select one alone to line it up)".format(
+                                         ", ".join("{:s} (of {:s})".format(*pair) for pair in done.copies)))
         if done.skipped:
             self.report({'INFO'}, "Skipped: {:s}".format(", ".join(done.skipped)))
         return {'FINISHED'}

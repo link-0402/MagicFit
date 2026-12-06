@@ -10,6 +10,7 @@ body, the pieces along with it (see `line_up`).
 """
 
 import os
+import traceback
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -17,7 +18,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
-from . import lineup
+from . import lineup, sourcebody
 
 # How exactly a prim's mesh fills the -0.5..0.5 cube.
 PRIM_TOLERANCE = 1e-4
@@ -130,6 +131,31 @@ def split_import(meshes):
     """(pieces, root prims) of an import's prims."""
     roots = [obj for obj in meshes if _is_root(obj, meshes)]
     return [obj for obj in meshes if obj not in roots], roots
+
+
+# A piece with as many vertices and faces as another piece of the import that is at least COPY_SIZE times as large on
+# every axis is a smaller copy of it, not part of the garment. The Brielle Dress's export (2026-12-06) holds the dress, a
+# copy of it at 0.29 times its size, and a band 0.6 m wide with two copies at 0.36: Line Up put the small dress on the
+# back of the hips and the small bands on a thigh, and Fit Shape moved the dress by up to 21.6 mm to fit them. Pieces of
+# one garment that share a mesh do so at about one size: in 34 exports, mirrored boots and layered copies at 1.0x,
+# storm skirt layers at 1.27x, hair in two sizes at 1.38x.
+COPY_SIZE = 2.0
+
+
+def smaller_copies(pieces):
+    """Piece -> the larger piece of ``pieces`` it is a copy of (see COPY_SIZE)."""
+    shapes = []
+    for obj in pieces:
+        low, high = _world_box(obj) if len(obj.data.vertices) else (np.zeros(3), np.zeros(3))
+        shapes.append((len(obj.data.vertices), len(obj.data.polygons), np.sort(high - low)))
+    copies = {}
+    for obj, (count, faces, size) in zip(pieces, shapes):
+        larger = [other for other, (other_count, other_faces, other_size) in zip(pieces, shapes)
+                  if other is not obj and count and (other_count, other_faces) == (count, faces) and
+                  np.all(other_size >= COPY_SIZE * size)]
+        if larger:
+            copies[obj] = max(larger, key=lambda other: np.prod(shapes[pieces.index(other)][2]))
+    return copies
 
 
 def bake(obj):
@@ -521,6 +547,24 @@ def even_sides(points, tris, names, weights, width=None):
     return out
 
 
+def hands_only(groups, rig):
+    """``groups`` (group name -> weight per body point) with each finger group's weight added to its hand's main
+    group (``rig``: what `lineup.rig_parts` gives for the body's armature), so cloth past the wrist borrows from the
+    hand only. A cuff hanging over the thumb took the thumb's weights (up to 0.91 on a dress, 2026-12-06), and Line
+    Up turned it with the thumb: every cuff edge stretched over 2x joined a vertex the thumb ruled."""
+    _parts, deform, main, _guessed = rig
+    out = dict(groups)
+    for name, part in deform.items():
+        if name not in out or part not in lineup.DIGIT_PARTS:
+            continue
+        hand = main.get(lineup.part_name("hand", lineup.DIGIT_PARTS[part][2]))
+        if hand is None or hand == name:
+            continue
+        column = out.pop(name)
+        out[hand] = out[hand] + column if hand in out else column
+    return out
+
+
 def borrow_groups(piece, body_points, body_groups):
     """Give each vertex of ``piece`` the weights of the nearest of ``body_points`` in ``body_groups`` (name ->
     weight per body point), with left and right evened out where the piece spans both sides (`even_sides`), as
@@ -548,11 +592,17 @@ def borrow_groups(piece, body_points, body_groups):
 @dataclass
 class SecondLifeResult:
     """What `line_up` did: the names of the pieces it ``placed`` on the Second Life body, those that ``failed``
-    (put at its torso), the root prims it ``skipped``, and Line Up's ``plan``."""
+    (put at its torso), the root prims it ``skipped``, and Line Up's ``plan``. ``around``: the Second Life body's
+    name when the pieces were carried from it to the body by shape; else ``not_around`` says why not ("" when it
+    wasn't asked for). ``copies``: (name, name of the larger piece) of the pieces left as they were because they are
+    smaller copies of another (see COPY_SIZE)."""
     placed: list
     failed: list
     skipped: list
     plan: object
+    around: str = ""
+    not_around: str = ""
+    copies: list = field(default_factory=list)
 
 
 def _surface(objects):
@@ -577,16 +627,112 @@ def _surface(objects):
     return np.concatenate(points), np.concatenate(tris), columns
 
 
-def line_up(context, meshes, body, stretch, fit):
+def _plan(pieces, loaded, body, depsgraph, stretch, fit, around):
+    """Line Up's Plan for the placed ``pieces`` on the Second Life body ``loaded``, and the Second Life body's name
+    when they were carried from it by shape (`plan_around`), else "" and why not ("" when not asked for)."""
+    if fit and around:
+        try:
+            return plan_around(pieces, loaded, body, depsgraph, stretch), loaded.body.name, ""
+        except Exception as error:
+            if not isinstance(error, (sourcebody.SourceBodyError, lineup.LineUpError)):
+                traceback.print_exc()  # not one of the route's own reasons: for whoever traces the report
+            why = str(error) or type(error).__name__
+    else:
+        why = ""
+    return lineup.plan(pieces, loaded.armature, body, depsgraph, stretch=stretch, fit=fit), "", why
+
+
+# Carried by shape, cloth keeps its gap to the Second Life body, also where it lay inside it: the Brielle Dress's
+# bodice lay up to 10 mm inside the eBody's bust (22 % of it inside, 2026-12-06), and carried, 15 % of it ended inside
+# the FFXIV body. So cloth inside the body, or closer to it than OUT, is pushed out along the skin's normal to OUT.
+# The push of a point is given whole to the cloth within LAYERS of it (the layers over it: a lining 2 mm under the outer
+# panel stays under it) and fades out from there to SPREAD, so the cloth around comes along smoothly. It goes the way
+# of the pushes around (their normals, weighted by push and fade), not along each point's own nearest normal: those
+# turn 25-75° between neighbours where the nearest skin changes sides, and edges 1-5 mm long stretched up to 30x on
+# the Arctic boots (2026-12-06). Where the pushes around disagree, the point moves less. No push is over DEEPEST,
+# the width of the fade, so the cloth around a push tilts by 45° at most.
+OUT = 0.001
+LAYERS = 0.005
+SPREAD = 0.02
+DEEPEST = SPREAD - LAYERS
+# Pushed points spread to the cloth around in batches: one sparse matrix of a 300,000-vertex hair ran out of memory.
+BATCH = 1024
+
+
+def push_out(points, body_points, body_tris):
+    """``points`` (n x 3, world) pushed out of the body (``body_points``, ``body_tris``): see OUT."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    from .robust_transfer import dependencies
+    dependencies.add_dll_directories()
+    from scipy.spatial import cKDTree
+
+    points = np.asarray(points, dtype=np.float64)
+    tree = BVHTree.FromPolygons(np.asarray(body_points, dtype=np.float64).tolist(),
+                                np.asarray(body_tris, dtype=np.int64).reshape(-1, 3).tolist())
+    gaps = np.full(len(points), np.inf)
+    normals = np.zeros_like(points)
+    for k, point in enumerate(points):
+        location, normal, _index, _distance = tree.find_nearest(Vector(point))
+        if location is not None:
+            gaps[k] = (Vector(point) - location).dot(normal)
+            normals[k] = normal
+    short = np.flatnonzero(gaps < OUT)
+    if not len(short):
+        return points.copy()
+    needed = np.minimum(OUT - gaps[short], DEEPEST)
+    # Each point takes the largest push near it (whole within LAYERS, fading linearly to nothing at SPREAD), the way
+    # the pushes near it go on average: the weighted mean of their normals, of length 1 where they agree.
+    everything = cKDTree(points)
+    push = np.zeros(len(points))
+    way = np.zeros_like(points)
+    weight = np.zeros(len(points))
+    for first in range(0, len(short), BATCH):
+        batch = slice(first, first + BATCH)
+        pairs = cKDTree(points[short[batch]]).sparse_distance_matrix(everything, SPREAD, output_type="coo_matrix")
+        each = needed[batch][pairs.row] * np.clip((SPREAD - pairs.data) / (SPREAD - LAYERS), 0.0, 1.0)
+        np.maximum.at(push, pairs.col, each)
+        np.add.at(way, pairs.col, normals[short[batch]][pairs.row] * each[:, None])
+        np.add.at(weight, pairs.col, each)
+    # The pushes at the pushed points themselves (a point is at distance 0 from itself, which the matrix leaves out).
+    np.maximum.at(push, short, needed)
+    np.add.at(way, short, normals[short] * needed[:, None])
+    np.add.at(weight, short, needed)
+    moving = weight > 0.0
+    out = points.copy()
+    out[moving] += way[moving] / weight[moving, None] * push[moving, None]
+    return out
+
+
+def plan_around(pieces, loaded, body, depsgraph, stretch):
+    """Line Up's Plan for the placed ``pieces``, fitted around the Second Life body as the route with a source body
+    does (`sourcebody.fit`): planned together with that body, then carried from it to ``body`` by Resize's by-shape
+    field, pushed out of the body (`push_out`) and eased, so they keep the room they had on it. Fit Shape alone aims
+    every piece at the skin: a dress that sat 4 mm off the eBody's thighs ended 32 mm off the FFXIV body's, and 8 % of
+    it inside (2026-12-06). Raises when the route can't be taken (sourcebody.Refused: the bodies can't be matched by
+    shape)."""
+    result = lineup.plan(pieces, loaded.armature, body, depsgraph, stretch=stretch, fit=True, reference=loaded.body)
+    carried = sourcebody.carry(result, body, depsgraph, loaded.body.name)
+    carried = push_out(carried, *lineup.body_surface(body, depsgraph))
+    lineup.ease(result, body, depsgraph, fitted=carried)
+    result.reference = None
+    return result
+
+
+def line_up(context, meshes, body, stretch, fit, around=True):
     """Line up the Second Life import ``meshes`` with ``body``: each piece put on the Second Life body by moving
-    it, then that body lined up with ``body`` and the pieces along with it (`lineup.plan`). Root prims stay as
-    they are. Returns a SecondLifeResult; raises SecondLifeError or lineup.LineUpError, leaving the pieces as
-    they were."""
+    it, then that body lined up with ``body`` and the pieces along with it (`lineup.plan`); with ``fit`` and
+    ``around``, the pieces carried from that body to ``body`` by shape (`plan_around`; when that can't be done,
+    lined up as without it). Root prims and smaller copies of other pieces (`smaller_copies`) stay as they are;
+    pieces that can't be placed go to the torso and move with it. Returns a SecondLifeResult; raises SecondLifeError
+    or lineup.LineUpError, leaving the pieces as they were."""
     from .robust_transfer import dependencies
     problem = dependencies.problem()  # placing pieces needs SciPy, evening sides robust-laplacian too
     if problem is not None:
         raise SecondLifeError(problem)
     pieces, roots = split_import(meshes)
+    copies = smaller_copies(pieces)
+    pieces = [obj for obj in pieces if obj not in copies]
     saved = []
     for obj in pieces:
         co = np.empty(len(obj.data.vertices) * 3)
@@ -604,7 +750,7 @@ def line_up(context, meshes, body, stretch, fit):
             normals = surface_normals(points, tris)
             rig = lineup.rig_parts(loaded.armature)
             deforming = rig[1]
-            groups = {name: column for name, column in groups.items() if name in deforming}
+            groups = hands_only({name: column for name, column in groups.items() if name in deforming}, rig)
             torso = torso_centre(lineup.armature_rig(loaded.armature, rig=rig)[2])
             placed, failed = [], []
             spread = [lineup.mesh_positions(obj) for obj in pieces]
@@ -621,9 +767,16 @@ def line_up(context, meshes, body, stretch, fit):
                 obj.data.transform(Matrix.Translation(Vector(offset)))
             for obj in placed:
                 borrow_groups(obj, points, groups)
-            result = lineup.plan(pieces, loaded.armature, body, context.evaluated_depsgraph_get(), stretch=stretch,
-                                 fit=fit)
+            depsgraph = context.evaluated_depsgraph_get()
+            # Pieces left at the torso move with it and take no part in the fit (nor in the carry, which would take
+            # them for clothes inside the body); with nothing placed, they are all Line Up has to go by.
+            planned = placed or failed
+            result, around_name, not_around = _plan(planned, loaded, body, depsgraph, stretch, fit, around)
             lineup.write_meshes(result)
+            if placed:
+                torso = Matrix(result.solution.transforms[lineup.TORSO].tolist())
+                for obj in failed:
+                    obj.data.transform(torso)
     except Exception:
         for obj, matrix, co, mesh in saved:
             if obj.data != mesh:
@@ -640,4 +793,5 @@ def line_up(context, meshes, body, stretch, fit):
             obj.vertex_groups.clear()
     result.armature = None  # the Second Life rig is gone; its rest pose never moves
     return SecondLifeResult([obj.name for obj in placed], [obj.name for obj in failed],
-                            [obj.name for obj in roots], result)
+                            [obj.name for obj in roots], result, around_name, not_around,
+                            [(obj.name, larger.name) for obj, larger in copies.items()])
