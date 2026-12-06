@@ -658,8 +658,9 @@ DEEPEST = SPREAD - LAYERS
 # Pushed points spread to the cloth around in batches: one sparse matrix of a 300,000-vertex hair ran out of memory.
 # The batches run in THREADS threads. Hair is dense: the Magika Admire hair (436,336 vertices, on the eBody's hips
 # since it has no head) had 114,582 points to push with 2.8 billion pairs within SPREAD, and took 363 s with
-# np.add.at; with each spot once (half its vertices share one), sparse products and 8 threads, 15 s (1 thread: 65 s).
-BATCH = 1024
+# np.add.at; with each spot once (half its vertices share one), sparse products and 8 threads, 11 s (1 thread: 65 s).
+# The process's peak working set: 0.94 GB before; with batches of 1,024 in 8 threads 5.8 GB, of 32 0.89 GB.
+BATCH = 32
 THREADS = 8
 
 
