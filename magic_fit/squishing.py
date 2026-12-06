@@ -296,7 +296,7 @@ class SquishMove:
             shape, np.asarray(edges, dtype=np.int64).reshape(-1, 2), selected, movable,
             tris=tris, weld_distance=weld_distance, fade_distance=fade_distance,
         )
-        cloth_co = shape[n:]
+        self.cloth_rest = cloth_co = shape[n:]
         cloth_tris = tris[tris[:, 0] >= n] - n
         self.body, self.weld = body, weld = _welded_surface(shape[:n], tris[tris[:, 0] < n], weld_distance)
         self.normals = smoothed_normals(body, NORMAL_SMOOTH)
@@ -465,14 +465,26 @@ class SquishMove:
         return self.start[indices] + self._matrices[self._row[indices]] @ np.asarray(translation, dtype=np.float64)
 
     def slides(self, translation):
-        """Whether the clothing that moves goes more along the skin it lies on than in or out of it."""
-        moved = self.move.share[self.body_count:, None] * np.asarray(translation, dtype=np.float64)
+        """Whether the clothing that moves goes more along the skin it lies on than in or out of it: in this move,
+        or in all the moves since where it is worked out (``rest``, see `Memory`) together, so moves that each go
+        a little along the skin, in and back out, count as the slide they add up to."""
+        translation = np.asarray(translation, dtype=np.float64)
+        n = self.body_count
+        share = self.move.share[n:]
+        since = self.positions(translation, np.arange(n, len(self.start))) - self.cloth_rest
+        return self._along(np.broadcast_to(translation, since.shape), share) or self._along(since, share)
+
+    def _along(self, moved, weight):
+        """Whether the clothing's moves ``moved`` go more along the skin than in or out of it, each counted by its
+        ``weight``. Moves along it shorter than the memory tells apart (`REMEMBER_WITHIN`) don't count."""
         size = np.linalg.norm(self.facing, axis=1)
-        on = size > 0.0
+        on = (size > 0.0) & (weight > 0.0)
         normals = self.facing[on] / size[on, None]
         out = np.einsum("ij,ij->i", moved[on], normals)
         along = np.linalg.norm(moved[on] - out[:, None] * normals, axis=1)
-        return bool(along.sum() > np.abs(out).sum())
+        weight = weight[on]
+        return bool(along.max(initial=0.0) > REMEMBER_WITHIN and
+                    (weight * along).sum() > (weight * np.abs(out)).sum())
 
 
 class Memory:
