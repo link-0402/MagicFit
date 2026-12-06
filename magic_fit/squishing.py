@@ -5,9 +5,9 @@
 Squish moves the selected clothing like Fit Move (see `moving`). The body's own selection doesn't count: the skin
 moves only with the clothing. The skin under clothing that moves goes in or out with it, by as much as the
 clothing moves along the skin's normal, so the gap between them stays as it is; clothing moved along the skin
-slides over it. The skin around takes up the volume along its normals: where skin is pressed in, the skin next to
-it bulges out by as much, and the other way round. Clothing that isn't moved rides on the skin under it, so it goes
-out with the bulge instead of being run through by it.
+slides over it. The skin around takes up the volume: where skin is pressed in, the skin next to it bulges out by
+as much, and the other way round. Clothing that isn't moved rides on the skin under it, so it goes out with the bulge
+instead of being run through by it.
 
 The bulge is the shape that keeps the skin smooth while carrying the volume as short a way as it can (see
 `SquishMove._respond`): it rises next to what is pressed in and is gone a Bulge Width from it. Everything is
@@ -99,43 +99,28 @@ def smoothed_normals(body, radius):
     """The body's normals (a `fitting.BodySurface`, welded) averaged over ``radius`` around each vertex (in space,
     not along the body), so neighbours move along nearly the same line and never cross, however finely the body is
     meshed there. Each counts by its area, less with distance. Both sides of a pit or a crease (a navel, under the
-    bust) count, so they move the same way, out of it, instead of into each other. Where they nearly cancel out
-    (a crease folded shut, as under the bust of a devkit body, whose sides would then move across each other),
-    they're averaged over twice and then four times the radius; where they still do (something thin: a finger,
-    the far side of an arm), a vertex keeps its own normal."""
-    normals = body.normals.copy()
-    left = np.arange(len(body.co))
-    for wider in (radius, 2.0 * radius, 4.0 * radius):
-        total, kept = _summed_normals(body, wider, left)
-        normals[left[kept]] = total[kept]
-        left = left[~kept]
-        if not len(left):
-            break
-    return normals
-
-
-def _summed_normals(body, radius, which):
-    """The body's normals averaged over ``radius`` around its vertices ``which`` (see `smoothed_normals`), and
-    whether they add up to enough not to count as cancelling out."""
+    bust) count, so they move the same way, out of it, instead of into each other; where they nearly cancel out
+    (something thin), a vertex keeps its own normal."""
     co = body.co
+    count = len(co)
     # The normals are gathered in cells half the radius wide, each standing at the middle of its area, so this
     # takes as long however many vertices lie within the radius.
     area = np.linalg.norm(body.area_normals, axis=1)
     cells = _Cells(co, 0.5 * radius, area)
     cell_normal = np.stack([cells.sum(body.area_normals[:, k]) for k in range(3)], axis=1)
     cell_area = cells.sum(area)
-    points = co[which]
-    total = np.zeros((len(points), 3))
-    whole = np.zeros(len(points))
-    for there, other in cells.around(points, CELL_REACH):
-        distance = np.linalg.norm(points[there] - cells.middle[other], axis=1)
+    total = np.zeros((count, 3))
+    whole = np.zeros(count)
+    for there, other in cells.around(co, CELL_REACH):
+        distance = np.linalg.norm(co[there] - cells.middle[other], axis=1)
         weight = np.clip(1.0 - (distance / radius) ** 2, 0.0, None) ** 2
         total[there] += weight[:, None] * cell_normal[other]
         whole[there] += weight * cell_area[other]
     size = np.linalg.norm(total, axis=1)
     kept = size > CANCEL * whole
-    total[kept] /= size[kept, None]
-    return total, kept
+    normals = body.normals.copy()
+    normals[kept] = total[kept] / size[kept, None]
+    return normals
 
 
 def smoothstep(x):
@@ -374,21 +359,24 @@ class SquishMove:
         self._matrices = np.concatenate((matrices[self.indices], np.zeros((1, 3, 3))))
 
     def _respond(self, drive, pull, target):
-        """What the skin that isn't moved does when the skin that is rises ``drive`` (per welded vertex) times the
-        move's part along its normal: a matrix per welded vertex (n, 3, 3), to multiply with the move. The skin
-        moves along its normals only. Skin with a ``pull`` (0 to 1, beside the clothing's edge) is drawn towards
-        rising ``target`` times the move's part along its normal, the harder the closer its pull is to 1, against
-        what its neighbours make of it.
+        """What the skin that isn't moved does when the skin that is goes ``drive`` (per welded vertex) times the
+        move's part along its normal in or out: a matrix per welded vertex (n, 3, 3), to multiply with the move.
+        Skin welded to the clothing also goes along the skin with it, but that doesn't count here: the skin
+        around doesn't follow a move along it. Skin with a ``pull`` (0 to 1, beside the clothing's edge) is drawn
+        towards going ``target`` times the move's part along its normal, the harder the closer its pull is to 1,
+        against what its neighbours make of it.
 
         The skin is a sheet that resists stretching and bending, over flesh that keeps its volume and resists
-        being carried sideways: its heights ``h`` along the normals make
-        ``h L h + bend^2 h L M^-1 L h + v S^-1 v / length^4`` as small as it gets, with ``L`` the body's
-        Laplacian, ``M`` the area around each vertex, ``v`` the volume each vertex displaces as it rises
-        (``bulge`` times that for the skin that is moved) and ``S = L`` (plus a little of ``M``, see `LEAK`). The
-        last part is what makes pressed skin bulge out next to it: volume can't go away (``S^-1`` of a net volume
-        is huge), and the farther it is carried, the more it costs. In the open, such a sheet satisfies
-        ``length^4 * laplacian^2 h + h = 0``: a wave that dies away over a few lengths. Without SciPy and
-        robust-laplacian, only the skin that is moved moves.
+        being carried sideways: its moves ``u`` make ``u L u + bend^2 u L M^-1 L u + v S^-1 v / length^4`` as
+        small as it gets (the first two for each axis), with ``L`` the body's Laplacian, ``M`` the area around
+        each vertex, ``v`` the volume each vertex displaces as it goes along its normal (``bulge`` times that for
+        the skin that is moved) and ``S = L`` (plus a little of ``M``, see `LEAK`). The last part is what makes
+        pressed skin bulge out next to it: volume can't go away (``S^-1`` of a net volume is huge), and the
+        farther it is carried, the more it costs. In the open, the height of such a sheet satisfies
+        ``length^4 * laplacian^2 d + d = 0``: a wave that dies away over a few lengths. This skin moves any way,
+        not along its own normal only: where the normals of neighbouring vertices point every which way (the
+        crotch), moving each along its own folds the skin. Without SciPy and robust-laplacian, only the skin
+        that is moved moves.
         """
         body, normals = self.body, self.normals
         count = len(body.co)
@@ -432,23 +420,30 @@ class SquishMove:
         area = area / unit
         carry = laplacian + sparse.diags(mass / (LEAK * REACH * self.width) ** 2)
         some = len(loose)
-        # The volume the loose vertices displace as they rise.
-        volume = sparse.coo_matrix((area[loose], (loose, np.arange(some))), shape=(len(used), some))
+        rows = np.arange(some)
+        # The volume the loose vertices displace, by the axis they move along.
+        volume = [sparse.coo_matrix((area[loose] * normals[used[loose], k], (loose, rows)), shape=(len(used), some))
+                  for k in range(3)]
         sheet = stiffness[loose][:, loose]
         # Skin beside the clothing's edge, on a spring to where the clothing would take it.
         firmness = pull[used[loose]]
         spring = PULL * sheet.diagonal() * firmness / (1.0 - firmness)
         sheet = sheet + sparse.diags(spring)
-        system = sparse.bmat([[sheet, volume.T], [volume, -(length ** 4 / unit ** 2) * carry]], format="csc")
-        # One column for a move of one unit along each axis: the skin that is moved rises by its drive times the
-        # move's part along its normal.
-        moved = drive[used[fixed], None] * normals[used[fixed]]
-        wanted = np.zeros((some + len(used), 3))
-        wanted[:some] = ((spring * target[used[loose]])[:, None] * normals[used[loose]] -
-                         stiffness[loose][:, fixed] @ moved)
-        wanted[some + fixed] = -self.bulge * area[fixed, None] * moved
-        heights = splu(system).solve(wanted)[:some]
-        free[used[loose]] = normals[used[loose], :, None] * heights[:, None, :]
+        system = sparse.bmat([[sheet, None, None, volume[0].T],
+                              [None, sheet, None, volume[1].T],
+                              [None, None, sheet, volume[2].T],
+                              [volume[0], volume[1], volume[2], -(length ** 4 / unit ** 2) * carry]], format="csc")
+        # One column for a move of one unit along each axis.
+        along = normals[used, :, None] * normals[used, None, :]
+        pulled = (spring * target[used[loose]])[:, None, None] * along[loose]
+        moved = drive[used[fixed], None, None] * along[fixed]
+        coupling = stiffness[loose][:, fixed]
+        wanted = np.zeros((3 * some + len(used), 3))
+        for axis in range(3):
+            wanted[axis * some + rows] = pulled[:, axis, :] - coupling @ moved[:, axis, :]
+        wanted[3 * some + fixed] = -self.bulge * area[fixed, None] * drive[used[fixed], None] * normals[used[fixed]]
+        solution = splu(system).solve(wanted)
+        free[used[loose]] = solution[:3 * some].reshape(3, some, 3).transpose(1, 0, 2)
         return free
 
     def positions(self, translation, indices=None):
