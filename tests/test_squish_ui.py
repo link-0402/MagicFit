@@ -166,6 +166,14 @@ def steps():
     back = skin[:, 1] > 0.05
     grabbed = start[len(start) // 2]
 
+    def pressed_in(label, moved, where, went):
+        # The skin under the clothing goes in with it along its normal (the ball's, about), not sideways.
+        depth = np.einsum("ij,ij->i", moved[where], out[where])
+        aside = np.linalg.norm(moved[where] - depth[:, None] * out[where], axis=1)
+        check(np.abs(depth - out[where] @ went).max() < 1e-4 and aside.max() < 5e-4,
+              "{:s}: the skin under it went in with it ({:.2f} mm off, {:.2f} mm sideways at most)".format(
+                  label, np.abs(depth - out[where] @ went).max() * 1000, aside.max() * 1000))
+
     def squish_checks(label, cloth, body_co, along=None):
         went = (cloth - start).mean(axis=0)
         check(np.abs(cloth - start - went).max() < 1e-6 and went[1] > 0.003,
@@ -174,7 +182,7 @@ def steps():
             check(abs(went[0]) < 1e-6 and abs(went[2]) < 1e-6 and abs(went[1] - along) < 0.002,
                   "{:s}: along Y only ({:.1f} of {:.0f} mm)".format(label, went[1] * 1000, along * 1000))
         moved = body_co - skin
-        check(np.abs(moved[under] - went).max() < 1e-5, "{:s}: the skin under it went with it".format(label))
+        pressed_in(label, moved, under, went)
         bulge = np.einsum("ij,ij->i", moved, out)
         check(bulge[around].max() > 0.3 * went[1] * 0.5, "{:s}: the skin around it bulged out ({:.1f} mm)".format(
             label, bulge[around].max() * 1000))
@@ -230,14 +238,17 @@ def steps():
         bpy.ops.magic_fit.squish(value=(0.0, 0.006, 0.0))
     squish_checks("by value", positions(obj), positions(body), along=0.006)
     bulge = np.einsum("ij,ij->i", positions(body) - skin, out)[around].max()
+    squished = (np.linalg.norm(positions(body) - skin, axis=1) > 0.0005).sum()
     with env.override():
         bpy.ops.magic_fit.squish(value=(0.0, -0.006, 0.0))
     # A move of its own works from the squished body, so it isn't the exact opposite (as moving back within
-    # one move is, see test_squish_core).
-    left = np.abs(positions(body) - skin).max()
-    check(np.abs(positions(obj) - start).max() < 1e-6 and left < 0.4 * bulge,
-          "moving the clothing back in a move of its own takes most of the squish out again ({:.1f} of the bulge's "
-          "{:.1f} mm left at most)".format(left * 1000, bulge * 1000))
+    # one move is, see test_squish_core): the clothing slid along the skin on the way in, so its edge pulls out
+    # skin it didn't press in.
+    left = np.linalg.norm(positions(body) - skin, axis=1)
+    check(np.abs(positions(obj) - start).max() < 1e-6 and (left > 0.0005).sum() < 0.5 * squished,
+          "moving the clothing back in a move of its own takes most of the squish out again ({} of {} vertices "
+          "still off by over 0.5 mm, {:.1f} mm at most; the bulge was {:.1f} mm)".format(
+              (left > 0.0005).sum(), squished, left.max() * 1000, bulge * 1000))
     with env.override():
         bpy.ops.ed.undo_push(message="There and back")
         bpy.ops.ed.undo()
@@ -245,6 +256,16 @@ def steps():
     obj, body = bpy.data.objects["Cloth"], bpy.data.objects["Body"]
     scene = bpy.context.scene
     check(np.array_equal(positions(body), skin), "undo restored the body exactly")
+
+    # --- Only skin selected: nothing moves, the skin moves only with the clothing.
+    select_only(obj, [])
+    select_only(body, np.flatnonzero(under))
+    with env.override():
+        result = bpy.ops.magic_fit.squish(value=(0.0, 0.006, 0.0))
+    check(result == {'CANCELLED'} and np.array_equal(positions(body), skin) and np.array_equal(positions(obj), start),
+          "only skin selected: nothing moves ({})".format(result))
+    select_only(body, [])
+    select_only(obj, range(len(co)))
 
     # --- Skin that is hidden stays where it is.
     bm = bmesh.from_edit_mesh(body.data)
@@ -257,10 +278,7 @@ def steps():
     moved = positions(body) - skin
     check(not moved[hidden].any(), "hidden skin stays where it is ({:.2f} mm)".format(
         np.abs(moved[hidden]).max() * 1000))
-    rest = under & (skin[:, 0] < -0.02)
-    check(np.abs(moved[rest] - [0.0, 0.006, 0.0]).max() < 1e-5,
-          "the rest of the skin under the clothing still goes with it (off by {:.2f} mm)".format(
-              np.abs(moved[rest] - [0.0, 0.006, 0.0]).max() * 1000))
+    pressed_in("hidden skin beside it", moved, under & (skin[:, 0] < -0.02), np.array([0.0, 0.006, 0.0]))
     with env.override():
         bpy.ops.mesh.reveal(select=False)
         bpy.ops.magic_fit.squish(value=(0.0, -0.006, 0.0))
@@ -278,9 +296,9 @@ def steps():
         bpy.ops.object.mode_set(mode='EDIT')
         bpy.ops.magic_fit.squish(value=(0.0, 0.006, 0.0))
     basis, tight = positions(body, "Basis"), positions(body, "Tight")
-    check(np.array_equal(basis, skin.astype(np.float32).astype(np.float64)) and
-          np.abs(tight[under] - basis[under] - [0.0, 0.006, 0.0]).max() < 1e-5,
-          "with a shape key active on the body, the squish goes into it and Basis stays as it is")
+    check(np.array_equal(basis, skin.astype(np.float32).astype(np.float64)),
+          "with a shape key active on the body, Basis stays as it is")
+    pressed_in("the active shape key", tight - basis, under, np.array([0.0, 0.006, 0.0]))
 
     # --- What the tool needs.
     scene = bpy.context.scene

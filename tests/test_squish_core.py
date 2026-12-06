@@ -90,6 +90,13 @@ def moved(move, n, co, translation=DOWN):
     return move.positions(translation, np.arange(n)) - co[:n]
 
 
+def normal_part(move, n, translation=DOWN):
+    """How far each of the body's vertices goes when it goes with the clothing over it: the move's part along
+    the skin's (smoothed) normal."""
+    normals = move.normals[move.weld[:n]]
+    return (normals @ translation)[:, None] * normals
+
+
 def beside(co, half=0.05):
     """How far each point lies beside the square of clothing, seen from above (0 under it)."""
     return np.linalg.norm(np.maximum(np.abs(co[:, :2]) - half, 0.0), axis=1)
@@ -110,7 +117,8 @@ def test_press_and_bulge():
     d = went[:, 2]
     off = beside(co[:n])
     under = np.linalg.norm(co[:n, :2], axis=1) < 0.04
-    check(np.abs(went[under] - DOWN).max() < 1e-12, "the skin under the clothing goes with it, all the way")
+    check(np.abs(went[under] - normal_part(move, n)[under]).max() < 1e-12 and np.abs(went[under] - DOWN).max() < 1e-4,
+          "the skin under the clothing goes in with it, all the way along its normal")
     row = (np.abs(co[:n, 1]) < STEP / 2) & (co[:n, 0] > 0.05)
     peak = off[row][np.argmax(d[row])]
     check(0.5 * PRESS < d.max() < 1.2 * PRESS and 0.2 * WIDTH < peak < 0.7 * WIDTH,
@@ -144,11 +152,17 @@ def test_sideways_move():
     aside = np.array([PRESS, 0.0, 0.0])
     went = moved(move, n, co, aside)
     under = np.linalg.norm(co[:n, :2], axis=1) < 0.04
-    check(np.abs(went[under] - aside).max() < 1e-12, "clothing moved along the skin takes the skin under it along")
-    check(np.abs(went[:, 2]).max() < 0.0005, "which makes no bulge ({:.2f} mm at most)".format(
-        np.abs(went[:, 2]).max() * 1000))
+    check(np.abs(went[under] - normal_part(move, n, aside)[under]).max() < 1e-12 and np.abs(went).max() < 0.0001,
+          "clothing moved along the skin slides over it: no skin goes along ({:.3f} mm at most)".format(
+              np.abs(went).max() * 1000))
     far = moved(move, n, co, 3.0 * aside)
-    check(turned(co[:n], body[1], far) == 0, "nor folds the skin beside it, 15 mm along")
+    check(turned(co[:n], body[1], far) == 0, "nor folds, 15 mm along")
+    slanted = aside + DOWN
+    went = moved(move, n, co, slanted)
+    check(np.abs(went[under] - normal_part(move, n, slanted)[under]).max() < 1e-12 and
+          np.abs(went[under] - DOWN).max() < 0.0001,
+          "a slanted move presses the skin under it in by the part along its normal ({:.2f} mm sideways at most)".format(
+              np.abs(went[under, :2]).max() * 1000))
 
 
 def test_edge_follows_the_clothing():
@@ -158,7 +172,7 @@ def test_edge_follows_the_clothing():
     d = moved(move, n, co)[:, 2]
     middle = np.abs(co[:n, 1]) < STEP / 2
     at = {round(x * 1000): value for x, value in zip(co[:n][middle, 0], d[middle])}
-    check(abs(at[50] + PRESS) < 1e-12, "the last row under the clothing goes all the way")
+    check(abs(at[50] + PRESS) < 2e-6, "the last row under the clothing goes all the way")
     check(-PRESS < at[55] < -0.3 * PRESS, "the row just beside its edge goes part of the way ({:.1f} of {:.0f} mm)".format(
         -at[55] * 1000, PRESS * 1000))
     check(at[55] < at[60] < at[65], "and the skin rises from there")
@@ -218,25 +232,24 @@ def test_hidden_skin_stays():
     move, n, co = squished(body, square(), movable=movable)
     went = moved(move, n, co)
     check(np.abs(went[hidden]).max() == 0.0, "hidden skin stays where it is, under the clothing too")
-    check(np.abs(went[np.linalg.norm(co[:n, :2] + [0.02, 0.0], axis=1) < 0.02] - DOWN).max() < 1e-12,
+    rest = np.linalg.norm(co[:n, :2] + [0.02, 0.0], axis=1) < 0.02
+    check(np.abs(went[rest] - normal_part(move, n)[rest]).max() < 1e-12,
           "the rest of the skin under the clothing still goes with it")
     move, n, co = squished(body, square(), movable=movable, fade_distance=0.03)
     d = moved(move, n, co)[:, 2]
     row = np.abs(co[:n, 1]) < STEP / 2
     at = {round(x * 1000): value for x, value in zip(co[:n][row, 0], d[row])}
-    check(-0.6 * PRESS < at[20] < -0.05 * PRESS and abs(at[-30] + PRESS) < 1e-9,
+    check(-0.6 * PRESS < at[20] < -0.05 * PRESS and abs(at[-30] + PRESS) < 1e-6,
           "Fade at Hidden: skin near the hidden part goes less far ({:.1f} mm), skin away from it all the way".format(
               -at[20] * 1000))
 
 
-def test_skin_moved_itself():
+def test_selected_skin_stays():
     body = skin()
     selected = np.linalg.norm(body[0][:, :2], axis=1) < 0.03
     move, n, co = squished(body, selected=selected)
-    went = moved(move, n, co)
-    check(np.abs(went[selected] - DOWN).max() < 1e-12, "selected skin moves like anything else, with no clothing at all")
-    check(went[~selected, 2].max() > 0.0005, "and the skin around it bulges out ({:.1f} mm)".format(
-        went[~selected, 2].max() * 1000))
+    check(not len(move.indices) and np.abs(moved(move, n, co)).max() == 0.0,
+          "selected skin doesn't move by itself: only the clothing moves it")
 
 
 def test_bulge_and_width():
@@ -290,10 +303,13 @@ def test_layers():
     move, n, co = squished(body, cloth, selected)
     went = moved(move, n, co)
     under = np.linalg.norm(co[:n, :2], axis=1) < 0.04
-    check(np.abs(went[under] - DOWN).max() < 1e-12, "a layer that isn't moved isn't in the way of one that is")
+    check(np.abs(went[under] - normal_part(move, n)[under]).max() < 1e-12,
+          "a layer that isn't moved isn't in the way of one that is")
     lining = n + np.flatnonzero(np.linalg.norm(inner[0][:, :2], axis=1) < 0.04)
     rode = move.positions(DOWN, lining) - co[lining]
-    check(np.abs(rode - DOWN).max() < 1e-9, "and goes in with the skin, between the two")
+    nearest = np.argmin(np.linalg.norm(co[:n, None, :2] - co[None, lining, :2], axis=2), axis=0)
+    off = np.abs(rode - went[nearest]).max()
+    check(off < 2e-5, "and goes in with the skin, between the two (off by {:.3f} mm)".format(off * 1000))
 
 
 def test_other_side_untouched():
@@ -329,32 +345,38 @@ def test_seam_with_a_hidden_side():
         rode[~seam, 2].max() * 1000))
 
 
-def test_skin_selected_under_the_clothing():
-    # Proportional editing with a skin vertex selected too: the skin around it takes shares of its own.
+def test_skin_selected_with_the_clothing():
+    # Proportional editing with a skin vertex selected too.
     body, cloth = skin(), square()
     n = len(body[0])
-    selected = np.arange(n + len(cloth[0])) >= n
+    clothing = np.arange(n + len(cloth[0])) >= n
+    selected = clothing.copy()
     selected[np.argmin(np.linalg.norm(body[0][:, :2] - [0.03, 0.0], axis=1))] = True
+    plain, n, co = squished(body, cloth, clothing, proportional_size=0.04)
     move, n, co = squished(body, cloth, selected, proportional_size=0.04)
-    went = moved(move, n, co)
-    under = np.abs(co[:n, :2]).max(axis=1) < 0.045
-    check(np.abs(went[under] - DOWN).max() < 1e-9,
-          "skin with a share of its own still goes all the way with the clothing over it")
+    everything = np.arange(len(co))
+    check(np.array_equal(move.positions(DOWN, everything), plain.positions(DOWN, everything)),
+          "a skin vertex selected along with the clothing changes nothing")
 
 
-def test_clothing_keeps_up_with_selected_skin():
-    # Selected skin under clothing that proportional editing takes only part of the way.
-    body, cloth = skin(), square(step=0.005)
+def test_skin_welded_to_the_clothing():
+    # Clothing made of the skin's own vertices (welded to them), its middle vertex selected, and a proportional
+    # falloff that reaches 3 cm past it along the skin.
+    body, cloth = skin(), sheet(-0.05, 0.05, -0.05, 0.05)
     n = len(body[0])
     selected = np.zeros(n + len(cloth[0]), dtype=bool)
-    selected[:n] = np.linalg.norm(body[0][:, :2], axis=1) < 0.03
     selected[n + np.argmin(np.linalg.norm(cloth[0][:, :2], axis=1))] = True
-    move, n, co = squished(body, cloth, selected, proportional_size=0.04)
-    over = n + np.flatnonzero(np.linalg.norm(cloth[0][:, :2], axis=1) < 0.02)
-    rose = (move.positions(-DOWN, over) - co[over])[:, 2]
-    check(rose.min() > PRESS - 1e-9,
-          "clothing over skin that moves farther than it goes out with the skin ({:.2f} of {:.0f} mm at the least)".format(
-              rose.min() * 1000, PRESS * 1000))
+    move, n, co = squished(body, cloth, selected, proportional_size=0.08)
+    aside = np.array([PRESS, 0.0, 0.0])
+    went = moved(move, n, co, aside)
+    rode = move.positions(aside, np.arange(n, len(co))) - co[n:]
+    twin = np.argmin(np.linalg.norm(co[n:, None, :2] - co[None, :n, :2], axis=2), axis=1)
+    check(np.abs(went[twin] - rode).max() < 1e-9 and np.abs(rode[:, 0]).max() > 0.9 * PRESS,
+          "skin welded to the clothing goes with it, along the skin too, so the seam stays closed")
+    past = (beside(co[:n]) > 0.005) & (beside(co[:n]) < 0.03)
+    check(np.abs(went[past]).max() < 5e-5,
+          "the proportional falloff doesn't run on along the skin past the clothing ({:.3f} mm at most)".format(
+              np.abs(went[past]).max() * 1000))
 
 
 def ball(radius=0.1, count=64):
@@ -412,7 +434,8 @@ def test_without_scipy():
         squishing.dependencies.missing = missing
     went = moved(move, n, co)
     under = np.linalg.norm(co[:n, :2], axis=1) < 0.04
-    check(np.abs(went[under] - DOWN).max() < 1e-12 and np.abs(went[beside(co[:n]) > 0.01]).max() == 0.0,
+    check(np.abs(went[under] - normal_part(move, n)[under]).max() < 1e-12 and
+          np.abs(went[beside(co[:n]) > 0.01]).max() == 0.0,
           "without SciPy the skin under the clothing still goes with it; nothing bulges")
 
 

@@ -2186,7 +2186,7 @@ class MAGIC_FIT_OT_fit_slide(FitMoveOperator, bpy.types.Operator):
 
 
 class MAGIC_FIT_OT_squish(FitMoveOperator, bpy.types.Operator):
-    """Move the selected vertices and squish the body with them: the skin under them goes along, and the skin around it bulges out by the volume that is pressed in"""
+    """Move the selected clothing and squish the body with it: the skin under it goes in or out with it, and the skin around it bulges out by the volume that is pressed in"""
     bl_idname = "magic_fit.squish"
     bl_label = "Squish"
     bl_options = {'REGISTER', 'UNDO', 'BLOCKING'}
@@ -2199,6 +2199,8 @@ class MAGIC_FIT_OT_squish(FitMoveOperator, bpy.types.Operator):
 
     def _engine(self, context, co, edges, selected, movable, *, tris, **options):
         settings = context.scene.squish
+        n = self.body_count
+        self.clothing_selected = bool((selected[n:] & movable[n:]).any())
         return squishing.SquishMove(
             co, edges, tris, selected, movable, self.body_count,
             width=settings.bulge_width,
@@ -2211,9 +2213,11 @@ class MAGIC_FIT_OT_squish(FitMoveOperator, bpy.types.Operator):
         problem = check_squish_ready(context)
         if problem is not None:
             return problem
+        self.clothing_selected = True
         problem = super()._setup(context)
         if problem is not None:
-            return problem
+            # Only skin selected: the skin moves only with the clothing.
+            return problem if self.clothing_selected else "Select the clothing to move: the body moves only with it"
         if dependencies.missing():
             self.report({'WARNING'}, "The skin around doesn't bulge: {:s}".format(dependencies.problem()))
         return None
