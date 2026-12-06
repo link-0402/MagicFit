@@ -12,7 +12,9 @@ instead of being run through by it.
 The bulge is the shape that keeps the skin smooth while carrying the volume as short a way as it can (see
 `SquishMove._respond`): it rises next to what is pressed in and is gone a Bulge Width from it. Everything is
 worked out once, when the move starts, as what a move of one unit along each axis does; a move is then that, times
-how far it goes. So moving back takes the squish out again.
+how far it goes. So moving back takes the squish out again. A move of its own is worked out on the skin and the
+clothing as they were before the moves that brought them where they are (see `Memory`), so moving the clothing
+back in a later move gives that start again too.
 
 Like `fitting`, nothing here depends on Blender's data: positions are world space.
 """
@@ -51,6 +53,10 @@ PULL = 1.0
 CANCEL = 0.3
 # Cells (half the smoothing radius wide) this many along each axis either way can hold points within the radius.
 CELL_REACH = 2
+# Meshes within this of where a remembered move left them (world space, every vertex) are taken to be as it left
+# them, for up to this many moves back (see `Memory`).
+REMEMBER_WITHIN = 1e-5
+REMEMBER_MOVES = 32
 
 
 class _Cells:
@@ -262,9 +268,12 @@ class SquishMove:
       or out with the clothing over it: as far as the clothing goes along the skin's normal. Clothing moved along
       the skin slides over it.
     - The rest of the skin takes up ``bulge`` times the volume that displaces (1: all of it), within about
-      ``width``, moving along its normals (see `_respond`). Vertices that aren't ``movable`` (hidden ones) stay put, and so do the skin's
+      ``width`` (see `_respond`). Vertices that aren't ``movable`` (hidden ones) stay put, and so do the skin's
       open borders where no clothing covers them: there it meets the skin of other models.
     - Clothing that doesn't move itself rides on the skin under it, by how close it lies (as above).
+
+    With ``rest`` (positions like ``co``), the move is worked out on the meshes there and added to ``co``: on where
+    they were before the moves that left them at ``co`` (see `Memory`).
 
     ``indices`` are the vertices that move at all, ``size`` the proportional size.
     """
@@ -272,9 +281,10 @@ class SquishMove:
     def __init__(
             self, co, edges, tris, selected, movable, body_count, *,
             width=0.07, bulge=1.0, max_gap=0.03, proportional_size=None, falloff='SMOOTH',
-            weld_distance=WELD_DISTANCE, fade_distance=0.0,
+            weld_distance=WELD_DISTANCE, fade_distance=0.0, rest=None,
     ):
         self.start = np.array(co, dtype=np.float64).reshape(-1, 3)
+        shape = self.start if rest is None else np.array(rest, dtype=np.float64).reshape(-1, 3)
         tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
         movable = np.asarray(movable, dtype=bool)
         n = self.body_count = int(body_count)
@@ -283,12 +293,12 @@ class SquishMove:
         selected = np.array(selected, dtype=bool)
         selected[:n] = False
         self.move = FitMove(
-            self.start, np.asarray(edges, dtype=np.int64).reshape(-1, 2), selected, movable,
+            shape, np.asarray(edges, dtype=np.int64).reshape(-1, 2), selected, movable,
             tris=tris, weld_distance=weld_distance, fade_distance=fade_distance,
         )
-        cloth_co = self.start[n:]
+        cloth_co = shape[n:]
         cloth_tris = tris[tris[:, 0] >= n] - n
-        self.body, self.weld = body, weld = _welded_surface(self.start[:n], tris[tris[:, 0] < n], weld_distance)
+        self.body, self.weld = body, weld = _welded_surface(shape[:n], tris[tris[:, 0] < n], weld_distance)
         self.normals = smoothed_normals(body, NORMAL_SMOOTH)
         count = len(body.co)
         # The vertices that stay put: those that may not move, and the ones welded to them (see `moving.FitMove`).
@@ -302,6 +312,7 @@ class SquishMove:
         self.ride_corners = near.corners
         self.ride_bary = near.bary
         facing = np.einsum("nk,nkj->nj", near.bary, self.normals[near.corners]) * near.found[:, None]
+        self.facing = facing
         self.cover = _Cover(body, self.normals, cloth_co, cloth_tris, facing, max_gap)
         # Welded skin moves only when all of it may.
         self.held = np.zeros(count, dtype=bool)
@@ -452,3 +463,51 @@ class SquishMove:
         if indices is None:
             indices = self.indices
         return self.start[indices] + self._matrices[self._row[indices]] @ np.asarray(translation, dtype=np.float64)
+
+    def slides(self, translation):
+        """Whether the clothing that moves goes more along the skin it lies on than in or out of it."""
+        moved = self.move.share[self.body_count:, None] * np.asarray(translation, dtype=np.float64)
+        size = np.linalg.norm(self.facing, axis=1)
+        on = size > 0.0
+        normals = self.facing[on] / size[on, None]
+        out = np.einsum("ij,ij->i", moved[on], normals)
+        along = np.linalg.norm(moved[on] - out[:, None] * normals, axis=1)
+        return bool(along.sum() > np.abs(out).sum())
+
+
+class Memory:
+    """Where the meshes were before the Squish moves that left them where they are, to work the next move out on
+    (``rest`` of `SquishMove`). A move works the squish out on the skin it finds, and the dent and the bulge make
+    that skin another one, so a second move back from there leaves a ridge where the first had reached; worked out
+    on the start, it gives that start back exactly.
+
+    It holds one set of meshes (``key``) and the positions each remembered move left them at, so an undo goes back
+    along them. Meshes anywhere else (edited otherwise, another set of meshes, an undo past the start) start
+    afresh, and so does the move after one that slid the clothing along the skin: worked out on the start, the
+    next press would dent the skin the clothing slid off. Kept while Blender runs, nothing goes into the file.
+    """
+
+    def __init__(self):
+        self.key, self.states = None, []
+
+    def start(self, key, co):
+        """The positions to work a move out on, for the meshes ``key`` at world positions ``co``."""
+        co = np.array(co, dtype=np.float64).reshape(-1, 3)
+        if key == self.key:
+            for k in range(len(self.states) - 1, -1, -1):
+                state = self.states[k]
+                if state.shape == co.shape and np.abs(state - co).max(initial=0.0) <= REMEMBER_WITHIN:
+                    del self.states[k + 1:]
+                    return self.states[0]
+        self.key, self.states = key, [co]
+        return co
+
+    def moved(self, co, afresh=False):
+        """A move left the meshes at ``co``; with ``afresh``, the next one starts from there."""
+        co = np.array(co, dtype=np.float64).reshape(-1, 3)
+        if afresh or not self.states:
+            self.states = [co]
+            return
+        self.states.append(co)
+        if len(self.states) > REMEMBER_MOVES + 1:
+            del self.states[1:-REMEMBER_MOVES]

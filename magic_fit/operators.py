@@ -1917,12 +1917,16 @@ class FitMoveOperator:
         self.touched = np.union1d(self.touched, self.move.indices)
         write_edited(self.parts, self.touched, self.move.positions(translation, self.touched))
 
+    def _done(self, translation):
+        """The move is confirmed, by ``translation``."""
+
     def execute(self, context):
         problem = self._setup(context)
         if problem is not None:
             self.report({'WARNING'}, problem)
             return {'CANCELLED'}
         self._apply(np.array(self.value))
+        self._done(np.array(self.value))
         return {'FINISHED'}
 
     def invoke(self, context, event):
@@ -1994,6 +1998,7 @@ class FitMoveOperator:
               (kind == 'LEFTMOUSE' and value == ('RELEASE' if self.release_confirm else 'PRESS'))):
             self.value = self.translation
             self._finish(context)
+            self._done(np.array(self.translation))
             return {'FINISHED'}
         elif kind in {'RIGHTMOUSE', 'ESC'} and value == 'PRESS':
             self._abort(context)
@@ -2189,6 +2194,10 @@ class MAGIC_FIT_OT_fit_slide(FitMoveOperator, bpy.types.Operator):
         write_edited(self.parts, self.touched, slide.co[self.touched])
 
 
+# Where the meshes were before the Squish moves that left them where they are (see `squishing.Memory`).
+_squish_memory = squishing.Memory()
+
+
 class MAGIC_FIT_OT_squish(FitMoveOperator, bpy.types.Operator):
     """Move the selected clothing and squish the body with it: the skin under it goes in or out with it, and the skin around it bulges out by the volume that is pressed in"""
     bl_idname = "magic_fit.squish"
@@ -2199,6 +2208,7 @@ class MAGIC_FIT_OT_squish(FitMoveOperator, bpy.types.Operator):
         # The body is edited along with the clothing, and comes first.
         edited = read_edited_meshes(context, context.scene.squish.body, include_body=True)
         self.body_count = edited.parts[0].count
+        self.meshes = tuple((part.obj.name, part.count) for part in edited.parts)
         return edited
 
     def _engine(self, context, co, edges, selected, movable, *, tris, **options):
@@ -2212,8 +2222,15 @@ class MAGIC_FIT_OT_squish(FitMoveOperator, bpy.types.Operator):
             width=settings.bulge_width,
             bulge=settings.bulge,
             max_gap=settings.max_gap,
+            rest=_squish_memory.start(self.meshes, co),
             **options,
         )
+
+    def _done(self, translation):
+        # Where the move left the meshes, for the next move to be worked out on where they were before it.
+        after = self.move.start.copy()
+        after[self.touched] = self.move.positions(translation, self.touched)
+        _squish_memory.moved(after, afresh=self.move.slides(translation))
 
     def _setup(self, context):
         problem = check_squish_ready(context)

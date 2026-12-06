@@ -396,9 +396,9 @@ def ball(radius=0.1, count=64):
     return co, grid_tris(np.arange(len(co)).reshape(len(theta), len(phi)))
 
 
-def patch(radius=0.1):
+def patch(radius=0.1, half=0.04):
     """A patch of clothing on the front (-Y) of the ball."""
-    xs = np.linspace(-0.04, 0.04, 21)
+    xs = np.linspace(-half, half, 21)
     out = np.array([(x, -radius, z) for x in xs for z in xs])
     out *= (radius + GAP) / np.linalg.norm(out, axis=1)[:, None]
     return out, grid_tris(np.arange(len(out)).reshape(len(xs), len(xs)))
@@ -433,6 +433,82 @@ def test_volume_of_a_closed_body():
     check(lost["none"] > 15e-6, "Bulge 0 on a ball: the dent takes {:.1f} cm3 out of it".format(lost["none"] * 1e6))
     check(abs(lost["kept"]) < 0.15 * lost["none"], "Bulge 1: the ball keeps its volume ({:+.1f} cm3)".format(
         -lost["kept"] * 1e6))
+
+
+def one_after_another(body, cloth, moves):
+    """``moves`` of the clothing made one after another as the operator makes them: each worked out on where the
+    meshes were before the moves that left them where they are (`squishing.Memory`). Returns the positions before
+    the first move, after each move, and whether each move slid the clothing along the skin."""
+    n = len(body[0])
+    co, tris = joined(body, cloth)
+    edges = edges_of(tris)
+    selected = np.arange(len(co)) >= n
+    movable = np.ones(len(co), dtype=bool)
+    memory = squishing.Memory()
+    now, after, slid = co, [], []
+    for translation in moves:
+        move = squishing.SquishMove(now, edges, tris, selected, movable, n, rest=memory.start("meshes", now))
+        now = move.positions(translation, np.arange(len(co)))
+        slid.append(move.slides(translation))
+        memory.moved(now, afresh=slid[-1])
+        after.append(now)
+    return co, after, slid
+
+
+def test_moving_back_in_moves_of_their_own():
+    body, cloth = ball(), patch()
+    n = len(body[0])
+    push = np.array([0.0, PRESS, 0.0])
+    co, (there, back), slid = one_after_another(body, cloth, (push, -push))
+    check(not any(slid) and np.abs(there[:n] - co[:n]).max() > 0.004 and np.abs(back - co).max() < 1e-12,
+          "a move of its own back gives the start again ({:.1e} mm off)".format(np.abs(back - co).max() * 1000))
+    co, after, slid = one_after_another(body, cloth, (push, push, -0.5 * push, -1.5 * push))
+    check(not any(slid) and np.abs(after[1] - co).max() > 0.008 and np.abs(after[-1] - co).max() < 1e-12,
+          "in twice and back in two other steps: the start again ({:.1e} mm off)".format(
+              np.abs(after[-1] - co).max() * 1000))
+
+
+def test_press_after_a_slide():
+    # A smaller patch, slid up past where it was.
+    body, cloth = ball(), patch(half=0.02)
+    n = len(body[0])
+    press, slide = np.array([0.0, PRESS, 0.0]), np.array([0.0, 0.0, 0.05])
+    co, (_pressed, slid_to, again), slid = one_after_another(body, cloth, (press, slide, press))
+    check(slid == [False, True, False], "a move along the skin slides the clothing, a press doesn't ({})".format(slid))
+    out = co[:n] / np.linalg.norm(co[:n], axis=1)[:, None]
+    depth = -np.einsum("ij,ij->i", again[:n] - slid_to[:n], out)
+    middle = again[n:].mean(axis=0)
+    here = np.argmin(np.linalg.norm(out - middle / np.linalg.norm(middle), axis=1))
+    there = np.argmin(np.linalg.norm(out - np.array([0.0, -1.0, 0.0]), axis=1))
+    check(depth[here] > 0.7 * PRESS and depth[there] < 0.2 * PRESS,
+          "a press after a slide dents the skin where the clothing is ({:.2f} mm), not where it was ({:+.2f} "
+          "mm)".format(depth[here] * 1000, depth[there] * 1000))
+
+
+def test_memory():
+    memory = squishing.Memory()
+    a, b, c = np.zeros((4, 3)), np.ones((4, 3)), np.full((4, 3), 2.0)
+    first = memory.start("meshes", a)
+    memory.moved(b)
+    second = memory.start("meshes", b + 1e-7)
+    memory.moved(c)
+    # Undone to before the last move: back to the move before, which is still remembered.
+    undone = memory.start("meshes", b)
+    kept = len(memory.states)
+    check(np.array_equal(first, a) and np.array_equal(second, a) and np.array_equal(undone, a) and kept == 2,
+          "moves are worked out on where the first started, also after an undo of the last ({} kept)".format(kept))
+    check(np.array_equal(memory.start("meshes", c), c), "the move undone is forgotten: from there it starts afresh")
+    memory.moved(a)
+    check(np.array_equal(memory.start("meshes", b), b), "meshes edited otherwise start afresh")
+    check(np.array_equal(memory.start("other meshes", b), b), "other meshes start afresh")
+    memory.moved(c, afresh=True)
+    check(np.array_equal(memory.start("other meshes", c), c), "after a slide, the next move starts from there")
+    check(np.array_equal(memory.start("other meshes", np.zeros((5, 3))), np.zeros((5, 3))),
+          "meshes with other vertices start afresh")
+    for _ in range(squishing.REMEMBER_MOVES + 5):
+        memory.moved(a)
+    check(len(memory.states) == squishing.REMEMBER_MOVES + 1 and np.array_equal(memory.states[0], np.zeros((5, 3))),
+          "at most {} moves are remembered, and where they started".format(squishing.REMEMBER_MOVES))
 
 
 def test_without_scipy():

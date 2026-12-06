@@ -241,14 +241,12 @@ def steps():
     squished = (np.linalg.norm(positions(body) - skin, axis=1) > 0.0005).sum()
     with env.override():
         bpy.ops.magic_fit.squish(value=(0.0, -0.006, 0.0))
-    # A move of its own works from the squished body, so it isn't the exact opposite (as moving back within
-    # one move is, see test_squish_core): the clothing slid along the skin on the way in, so its edge pulls out
-    # skin it didn't press in.
+    # A move of its own is worked out on where the meshes were before the move that left them there, so it is the
+    # exact opposite, as moving back within one move is.
     left = np.linalg.norm(positions(body) - skin, axis=1)
-    check(np.abs(positions(obj) - start).max() < 1e-6 and (left > 0.0005).sum() < 0.5 * squished,
-          "moving the clothing back in a move of its own takes most of the squish out again ({} of {} vertices "
-          "still off by over 0.5 mm, {:.1f} mm at most; the bulge was {:.1f} mm)".format(
-              (left > 0.0005).sum(), squished, left.max() * 1000, bulge * 1000))
+    check(np.abs(positions(obj) - start).max() < 1e-6 and left.max() < 1e-6,
+          "moving the clothing back in a move of its own gives the start again ({:.4f} mm off at most; {} vertices "
+          "were squished, the bulge {:.1f} mm)".format(left.max() * 1000, squished, bulge * 1000))
     with env.override():
         bpy.ops.ed.undo_push(message="There and back")
         bpy.ops.ed.undo()
