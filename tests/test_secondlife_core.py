@@ -772,7 +772,8 @@ def test_push_out():
           "push: deep cloth rises DEEPEST at most, in one piece ({:.1f} mm, edges {:.2f}x at most)".format(
               1000.0 * rise.max(), stretch))
     # A roof (ridge along Y, slopes of 26.6°) with cloth 4 mm under it across the ridge: the nearest skin changes sides
-    # there, and the cloth must not be torn apart along it (each point along its own normal stretched it 2.8x).
+    # there, and the cloth must not be torn apart along it (each point moved along its own normal would part the two
+    # points at the ridge by about 4.5 mm on a 2.5 mm edge).
     roof_points = np.column_stack([grid, -0.5 * np.abs(grid[:, 0])])
     cloth = np.column_stack([xs, np.zeros_like(xs), -0.5 * np.abs(xs) - 0.004])
     out = secondlife.push_out(cloth, roof_points, body_tris)

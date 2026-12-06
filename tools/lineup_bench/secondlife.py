@@ -40,7 +40,7 @@ for folder in (HERE, ARGS.deps or os.path.join(ARGS.checkout, "deps"), ARGS.chec
 
 import magic_fit  # noqa: E402
 import metrics  # noqa: E402
-from magic_fit import lineup, operators, secondlife  # noqa: E402
+from magic_fit import lineup, secondlife  # noqa: E402
 
 FINGERS = ("Thumb", "Index", "Middle", "Ring", "Pinky")
 
