@@ -559,6 +559,25 @@ def test_press_all_around():
               np.abs(after[-1] - co).max() * 1000))
 
 
+def test_press_keeps_welded_seams_closed():
+    # Clothing made of the ball's own vertices (welded to them) over a cap in front: pressed in, each pair goes
+    # the same way, at the cap's edge too, where the skin's normals and the clothing's averaged ones differ.
+    body = ball()
+    n = len(body[0])
+    cap = body[0][:, 1] < -0.07
+    tris = body[1][cap[body[1]].all(axis=1)]
+    used = np.unique(tris)
+    index = np.full(n, -1, dtype=np.int64)
+    index[used] = np.arange(len(used))
+    move, n, co = squished(body, (body[0][used], index[tris]), press=True)
+    after = move.positions(np.array([PRESS, 0.0, 0.0]), np.arange(len(co)))
+    gap = np.linalg.norm(after[n:] - after[used], axis=1)
+    went = np.linalg.norm(after[n:] - co[n:], axis=1)
+    check(gap.max() < 1e-9 and went.min() > 0.9 * PRESS,
+          "pressed in, skin welded to the clothing goes with it: the seam stays closed ({:.4f} mm apart at most)".format(
+              gap.max() * 1000))
+
+
 def test_memory():
     memory = squishing.Memory()
     a, b, c = np.zeros((4, 3)), np.ones((4, 3)), np.full((4, 3), 2.0)

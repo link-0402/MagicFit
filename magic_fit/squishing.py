@@ -56,9 +56,9 @@ PULL = 1.0
 CANCEL = 0.3
 # Cells (half the smoothing radius wide) this many along each axis either way can hold points within the radius.
 CELL_REACH = 2
-# A press takes each clothing vertex in along the normal of the skin under it, averaged over this distance (in
-# space), so clothing that floats over a crease (a strip over the cleavage) goes into it rather than apart toward
-# both sides.
+# A press takes each clothing vertex in along the normal of the skin under it. For clothing that floats off the
+# skin, that is averaged over this distance (in space), all of it from `NORMAL_SMOOTH` off: a strip over the
+# cleavage then goes into it rather than apart toward both sides, while stockings on two thighs keep their own.
 PRESS_SMOOTH = 0.04
 # Meshes within this of where a remembered move left them (world space, every vertex) are taken to be as it left
 # them, for up to this many moves back (see `Memory`).
@@ -289,8 +289,8 @@ class SquishMove:
     they were before the moves that left them at ``co`` (see `Memory`).
 
     With ``press``, a move's first part is how deep the clothing goes into the skin (less than 0: out of it), each
-    clothing vertex along the normal of the skin under it (averaged over `PRESS_SMOOTH`), and the other two do
-    nothing. The skin under it goes in with it along its own normal, as for a move along that normal.
+    clothing vertex along the normal of the skin under it (averaged for clothing that floats off it, see
+    `PRESS_SMOOTH`), and the other two do nothing. Skin welded to the clothing goes the clothing's way. The skin under it goes in with it along its own normal, as for a move along that normal.
 
     ``indices`` are the vertices that move at all, ``size`` the proportional size.
     """
@@ -340,13 +340,27 @@ class SquishMove:
             size = np.linalg.norm(facing, axis=1)
             into = -facing / np.maximum(size, 1e-30)[:, None]
             if len(into):
-                into = _spread(cloth_co, into, np.ones(len(into)), PRESS_SMOOTH, into)
+                # On the skin, the skin under it says which way is in. Farther off, its closest point can jump
+                # between the sides of a crease, so the way the clothing around it goes counts more and more.
+                spread = _spread(cloth_co, into, np.ones(len(into)), PRESS_SMOOTH, into)
+                off = smoothstep(np.abs(near.distance) / NORMAL_SMOOTH)[:, None]
+                into = (1.0 - off) * into + off * spread
+                into /= np.maximum(np.linalg.norm(into, axis=1, keepdims=True), 1e-30)
             first = np.array([1.0, 0.0, 0.0])
             self.unit = np.zeros((count, 3))
             self.unit[:, 0] = -1.0
             self.along = normals[:, :, None] * self.unit[:, None, :]
-            self.whole = self.along
             self.own = into[:, :, None] * first
+            # Skin welded to clothing goes the clothing's way, so the seam stays closed.
+            group = self.move.weld
+            way = np.zeros((len(self.move.points), 3))
+            way[group[n:]] = into
+            welded = np.zeros(len(self.move.points), dtype=bool)
+            welded[group[n:]] = True
+            skin_way = -normals
+            on = welded[group[:n]]
+            skin_way[weld[on]] = way[group[:n][on]]
+            self.whole = skin_way[:, :, None] * first
         else:
             self.unit = normals
             self.along = normals[:, :, None] * normals[:, None, :]
