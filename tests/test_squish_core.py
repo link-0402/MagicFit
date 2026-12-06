@@ -509,6 +509,22 @@ def test_memory():
         memory.moved(a)
     check(len(memory.states) == squishing.REMEMBER_MOVES + 1 and np.array_equal(memory.states[0], np.zeros((5, 3))),
           "at most {} moves are remembered, and where they started".format(squishing.REMEMBER_MOVES))
+    # A press, then a slide: the next move starts where the slide left the meshes, but undone to before the slide,
+    # from where the press started.
+    memory = squishing.Memory()
+    memory.start("meshes", a)
+    memory.moved(b)
+    memory.moved(c, afresh=True)
+    after_slide = memory.start("meshes", c)
+    undone = memory.start("meshes", b)
+    check(np.array_equal(after_slide, c) and np.array_equal(undone, a),
+          "after a slide the next move starts there; undone to before it, where the press started")
+    memory.moved(c, afresh=True)
+    for k in range(squishing.REMEMBER_MOVES + 8):
+        memory.moved(np.full((4, 3), 3.0 + k))
+    latest = memory.start("meshes", np.full((4, 3), 3.0 + squishing.REMEMBER_MOVES + 7))
+    check(len(memory.states) == squishing.REMEMBER_MOVES + 1 and np.array_equal(latest, c),
+          "the start the latest moves came from stays when the oldest are let go")
 
 
 def test_without_scipy():

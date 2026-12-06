@@ -214,10 +214,20 @@ def steps():
     key(env, 'LEFTMOUSE', b)
     yield 0.5
     squish_checks("G, Y", positions(obj), positions(body), along=0.012)
+    # Moved back by as much in a move of its own (worked out on where the confirmed move started).
+    went = (positions(obj) - start).mean(axis=0)
     with env.override():
-        bpy.ops.ed.undo()
-    yield 0.3
-    obj, body = bpy.data.objects["Cloth"], bpy.data.objects["Body"]
+        bpy.ops.magic_fit.squish(value=tuple(-went))
+    off = max(np.abs(positions(obj) - start).max(), np.abs(positions(body) - skin).max())
+    check(off < 1e-6, "G, Y, then moved back by as much: the start again ({:.4f} mm off)".format(off * 1000))
+    # Undone to before G (the move back may be an undo step of its own).
+    for _ in range(2):
+        with env.override():
+            bpy.ops.ed.undo()
+        yield 0.3
+        obj, body = bpy.data.objects["Cloth"], bpy.data.objects["Body"]
+        if np.array_equal(positions(obj), start) and np.array_equal(positions(body), skin):
+            break
     scene = bpy.context.scene
 
     # --- Esc puts everything back.
@@ -323,6 +333,12 @@ def steps():
     check(np.array_equal(basis, skin.astype(np.float32).astype(np.float64)),
           "with a shape key active on the body, Basis stays as it is")
     pressed_in("the active shape key", tight - basis, under, np.array([0.0, 0.006, 0.0]))
+    with env.override():
+        bpy.ops.magic_fit.squish(value=(0.0, -0.006, 0.0))
+    basis, tight = positions(body, "Basis"), positions(body, "Tight")
+    check(np.abs(tight - basis).max() < 1e-6,
+          "the active shape key, moved back in a move of its own: the start again ({:.4f} mm off)".format(
+              np.abs(tight - basis).max() * 1000))
 
     # --- What the tool needs.
     scene = bpy.context.scene

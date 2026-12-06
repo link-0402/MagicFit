@@ -481,14 +481,16 @@ class Memory:
     that skin another one, so a second move back from there leaves a ridge where the first had reached; worked out
     on the start, it gives that start back exactly.
 
-    It holds one set of meshes (``key``) and the positions each remembered move left them at, so an undo goes back
-    along them. Meshes anywhere else (edited otherwise, another set of meshes, an undo past the start) start
-    afresh, and so does the move after one that slid the clothing along the skin: worked out on the start, the
-    next press would dent the skin the clothing slid off. Kept while Blender runs, nothing goes into the file.
+    It holds one set of meshes (``key``) and the positions each remembered move left them at (``states``), so an
+    undo goes back along them. Meshes anywhere else (edited otherwise, another set of meshes, an undo past the
+    first) start afresh, and so does the move after one that slid the clothing along the skin: worked out on the
+    start, the next press would dent the skin the clothing slid off. Where it left them is a start of its own
+    (``starts``), while what came before stays for an undo to go back to. Kept while Blender runs, nothing goes
+    into the file.
     """
 
     def __init__(self):
-        self.key, self.states = None, []
+        self.key, self.states, self.starts = None, [], []
 
     def start(self, key, co):
         """The positions to work a move out on, for the meshes ``key`` at world positions ``co``."""
@@ -497,17 +499,19 @@ class Memory:
             for k in range(len(self.states) - 1, -1, -1):
                 state = self.states[k]
                 if state.shape == co.shape and np.abs(state - co).max(initial=0.0) <= REMEMBER_WITHIN:
-                    del self.states[k + 1:]
-                    return self.states[0]
-        self.key, self.states = key, [co]
+                    del self.states[k + 1:], self.starts[k + 1:]
+                    return self.states[max(j for j in range(k + 1) if self.starts[j])]
+        self.key, self.states, self.starts = key, [co], [True]
         return co
 
     def moved(self, co, afresh=False):
         """A move left the meshes at ``co``; with ``afresh``, the next one starts from there."""
-        co = np.array(co, dtype=np.float64).reshape(-1, 3)
-        if afresh or not self.states:
-            self.states = [co]
-            return
-        self.states.append(co)
-        if len(self.states) > REMEMBER_MOVES + 1:
-            del self.states[1:-REMEMBER_MOVES]
+        self.states.append(np.array(co, dtype=np.float64).reshape(-1, 3))
+        self.starts.append(bool(afresh) or len(self.states) == 1)
+        while len(self.states) > REMEMBER_MOVES + 1:
+            # The oldest go first: what came before the start the latest move came from, then the moves after it.
+            latest = max(j for j, first in enumerate(self.starts) if first)
+            if latest > 0:
+                del self.states[:latest], self.starts[:latest]
+            else:
+                del self.states[1], self.starts[1]
