@@ -4,6 +4,7 @@ FFXIV body after. Not a test of the repository: the exports are yours (see READM
 inside Blender:
 
     secondlife.py -- <models.json> <out folder> <export .dae> [--checkout PATH] [--deps PATH] [--fit off]
+                     [--around off]
 
 Saves no .blend. Prints numbers only: no limits.
 """
@@ -31,6 +32,7 @@ def arguments():
     parser.add_argument("--checkout", default=os.path.dirname(os.path.dirname(HERE)))
     parser.add_argument("--deps", default=None)
     parser.add_argument("--fit", default="on")
+    parser.add_argument("--around", default="on")
     return parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
 
 
@@ -254,7 +256,8 @@ def main():
     # The operator's reports (Info:/Warning: lines) print to the log in the background.
     started = time.perf_counter()
     try:
-        outcome = bpy.ops.magic_fit.line_up(stretch=False, fit_shape=ARGS.fit == "on")
+        outcome = bpy.ops.magic_fit.line_up(stretch=False, fit_shape=ARGS.fit == "on",
+                                            use_source_body=ARGS.around == "on")
     except RuntimeError as error:  # an operator's error report, in the background
         outcome = {str(error)}
     seconds = time.perf_counter() - started

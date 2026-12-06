@@ -656,52 +656,69 @@ LAYERS = 0.005
 SPREAD = 0.02
 DEEPEST = SPREAD - LAYERS
 # Pushed points spread to the cloth around in batches: one sparse matrix of a 300,000-vertex hair ran out of memory.
+# The batches run in THREADS threads. Hair is dense: the Magika Admire hair (436,336 vertices, on the eBody's hips
+# since it has no head) had 114,582 points to push with 2.8 billion pairs within SPREAD, and took 363 s with
+# np.add.at; with each spot once (half its vertices share one), sparse products and 8 threads, 15 s (1 thread: 65 s).
 BATCH = 1024
+THREADS = 8
 
 
 def push_out(points, body_points, body_tris):
     """``points`` (n x 3, world) pushed out of the body (``body_points``, ``body_tris``): see OUT."""
+    from concurrent.futures import ThreadPoolExecutor
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
     from .robust_transfer import dependencies
     dependencies.add_dll_directories()
+    import scipy.sparse as sparse
     from scipy.spatial import cKDTree
 
     points = np.asarray(points, dtype=np.float64)
+    # Points on one spot (welded seams, layers of one mesh) push and are pushed alike: each spot once, a push it gives
+    # counted once per point on it (`counts`).
+    spots, inverse, counts = np.unique(points, axis=0, return_inverse=True, return_counts=True)
     tree = BVHTree.FromPolygons(np.asarray(body_points, dtype=np.float64).tolist(),
                                 np.asarray(body_tris, dtype=np.int64).reshape(-1, 3).tolist())
-    gaps = np.full(len(points), np.inf)
-    normals = np.zeros_like(points)
-    for k, point in enumerate(points):
-        location, normal, _index, _distance = tree.find_nearest(Vector(point))
+    gaps = np.full(len(spots), np.inf)
+    normals = np.zeros_like(spots)
+    for k, point in enumerate(map(Vector, spots.tolist())):
+        location, normal, _index, _distance = tree.find_nearest(point)
         if location is not None:
-            gaps[k] = (Vector(point) - location).dot(normal)
+            gaps[k] = (point - location).dot(normal)
             normals[k] = normal
     short = np.flatnonzero(gaps < OUT)
     if not len(short):
         return points.copy()
     needed = np.minimum(OUT - gaps[short], DEEPEST)
+    given = needed * counts[short]
     # Each point takes the largest push near it (whole within LAYERS, fading linearly to nothing at SPREAD), the way
     # the pushes near it go on average: the weighted mean of their normals, of length 1 where they agree.
-    everything = cKDTree(points)
-    push = np.zeros(len(points))
-    way = np.zeros_like(points)
-    weight = np.zeros(len(points))
-    for first in range(0, len(short), BATCH):
+    everything = cKDTree(spots)
+
+    def spread(first):
         batch = slice(first, first + BATCH)
-        pairs = cKDTree(points[short[batch]]).sparse_distance_matrix(everything, SPREAD, output_type="coo_matrix")
-        each = needed[batch][pairs.row] * np.clip((SPREAD - pairs.data) / (SPREAD - LAYERS), 0.0, 1.0)
-        np.maximum.at(push, pairs.col, each)
-        np.add.at(way, pairs.col, normals[short[batch]][pairs.row] * each[:, None])
-        np.add.at(weight, pairs.col, each)
-    # The pushes at the pushed points themselves (a point is at distance 0 from itself, which the matrix leaves out).
-    np.maximum.at(push, short, needed)
-    np.add.at(way, short, normals[short] * needed[:, None])
-    np.add.at(weight, short, needed)
+        pairs = cKDTree(spots[short[batch]]).sparse_distance_matrix(everything, SPREAD, output_type="coo_matrix")
+        pairs.data = np.clip((SPREAD - pairs.data) / (SPREAD - LAYERS), 0.0, 1.0)
+        fade = pairs.tocsr()
+        largest = (sparse.diags(needed[batch]) @ fade).max(axis=0).toarray().ravel()
+        return largest, fade.T @ (normals[short[batch]] * given[batch, None]), fade.T @ given[batch]
+
+    push = np.zeros(len(spots))
+    way = np.zeros_like(spots)
+    weight = np.zeros(len(spots))
+    with ThreadPoolExecutor(THREADS) as pool:
+        for largest, ways, weights in pool.map(spread, range(0, len(short), BATCH)):
+            np.maximum(push, largest, out=push)
+            way += ways
+            weight += weights
+    # Each pushed point's own push counts once more (the matrix has it too, at distance 0).
+    push[short] = np.maximum(push[short], needed)
+    way[short] += normals[short] * needed[:, None]
+    weight[short] += needed
     moving = weight > 0.0
-    out = points.copy()
-    out[moving] += way[moving] / weight[moving, None] * push[moving, None]
-    return out
+    shift = np.zeros_like(spots)
+    shift[moving] = way[moving] / weight[moving, None] * push[moving, None]
+    return points + shift[inverse.ravel()]
 
 
 def plan_around(pieces, loaded, body, depsgraph, stretch):

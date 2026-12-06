@@ -781,6 +781,54 @@ def test_push_out():
     above = (out[:, 2] + 0.5 * np.abs(out[:, 0])).min()
     check(stretch < 1.3 and above > 0.0, "push: cloth across a ridge stays in one piece and comes out ({:.2f}x at most, "
           "{:.2f} mm over the roof at least)".format(stretch, 1000.0 * above))
+    # Points sharing a spot (a welded seam, layers of one mesh) are worked out once, in batches run in threads: the same
+    # result as every point on its own, one batch after another (the push as committed on 2026-12-06).
+    layers = np.concatenate([points, points[:100], deep, deep[::3]])
+    kept = secondlife.BATCH
+    secondlife.BATCH = 16
+    try:
+        out = secondlife.push_out(layers, body_points, body_tris)
+    finally:
+        secondlife.BATCH = kept
+    expected = _push_one_by_one(layers, body_points, body_tris)
+    check(np.abs(out - expected).max() < 1e-12, "push: points on one spot and threaded batches change nothing "
+          "({:.3g} m off at most)".format(np.abs(out - expected).max()))
+
+
+def _push_one_by_one(points, body_points, body_tris):
+    """`secondlife.push_out` as committed on 2026-12-06: every point on its own, np.add.at, one batch at a time."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    from scipy.spatial import cKDTree
+
+    out_gap, layers, spread, deepest = secondlife.OUT, secondlife.LAYERS, secondlife.SPREAD, secondlife.DEEPEST
+    points = np.asarray(points, dtype=np.float64)
+    tree = BVHTree.FromPolygons(body_points.tolist(), body_tris.tolist())
+    gaps = np.full(len(points), np.inf)
+    normals = np.zeros_like(points)
+    for k, point in enumerate(points):
+        location, normal, _index, _distance = tree.find_nearest(Vector(point))
+        if location is not None:
+            gaps[k] = (Vector(point) - location).dot(normal)
+            normals[k] = normal
+    short = np.flatnonzero(gaps < out_gap)
+    needed = np.minimum(out_gap - gaps[short], deepest)
+    everything = cKDTree(points)
+    push, way, weight = np.zeros(len(points)), np.zeros_like(points), np.zeros(len(points))
+    for first in range(0, len(short), 16):
+        batch = slice(first, first + 16)
+        pairs = cKDTree(points[short[batch]]).sparse_distance_matrix(everything, spread, output_type="coo_matrix")
+        each = needed[batch][pairs.row] * np.clip((spread - pairs.data) / (spread - layers), 0.0, 1.0)
+        np.maximum.at(push, pairs.col, each)
+        np.add.at(way, pairs.col, normals[short[batch]][pairs.row] * each[:, None])
+        np.add.at(weight, pairs.col, each)
+    np.maximum.at(push, short, needed)
+    np.add.at(way, short, normals[short] * needed[:, None])
+    np.add.at(weight, short, needed)
+    moving = weight > 0.0
+    out = points.copy()
+    out[moving] += way[moving] / weight[moving, None] * push[moving, None]
+    return out
 
 
 def test_line_up_around():

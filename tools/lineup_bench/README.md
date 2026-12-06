@@ -62,7 +62,8 @@ many matched each file.
 
 `-SecondLife` runs `secondlife.py` instead, once per `.dae` under `second_life.exports` (`-Only`: those whose
 file name contains one of the words), each in its own Blender: it imports the export, sets the Second Life
-Body and lines the pieces up through the operator with Fit Shape on (`-NoFit`: off). Per planned piece it
+Body and lines the pieces up through the operator with Fit Shape on (`-NoFit`: off; `-NoAround`: on, without
+carrying the pieces from the Second Life Body). Per planned piece it
 prints, by region (all, each material, below the hips, the chest front), the gap to the Second Life body as
 the piece was made and to the scene's body after (median, share over 20 mm, share inside, inside by over
 1 mm, deepest), how much of it kept its gap within 2 and 5 mm (scaled), the structure numbers and the

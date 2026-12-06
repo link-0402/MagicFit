@@ -37,7 +37,8 @@
     Runs secondlife.py instead of the bench: every Firestorm .dae under the "exports" folder of the
     "second_life" block of models.json (with -Only, those whose file name contains one of the words), each
     lined up through the operator in a Blender of its own. Prints how each piece sat on the Second Life Body
-    and how it sits on the body after; numbers only. -NoFit runs it with Fit Shape off.
+    and how it sits on the body after; numbers only. -NoFit runs it with Fit Shape off; -NoAround with Fit
+    Shape on but not carried from the Second Life Body (Use Source Body off).
 
 .EXAMPLE
     .\tools\lineup_bench\run.ps1
@@ -62,6 +63,7 @@ param(
     [Alias('Matches')] [switch] $RigMatches,
     [switch] $SecondLife,
     [switch] $NoFit,
+    [switch] $NoAround,
     [string] $BlenderPath = ''
 )
 
@@ -136,6 +138,7 @@ if ($SecondLife) {
         $name = ($export.BaseName -replace '[^A-Za-z0-9]+', '_').Trim('_')
         $arguments = @($models, $Out, $export.FullName, '--checkout', $Checkout, '--deps', $deps)
         if ($NoFit) { $arguments += @('--fit', 'off') }
+        if ($NoAround) { $arguments += @('--around', 'off') }
         Invoke-Blender (Join-Path $here 'secondlife.py') $arguments $name
         if ($code -ne 0) { $failed += $export.Name }
     }
