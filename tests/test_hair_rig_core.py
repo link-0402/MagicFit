@@ -1637,6 +1637,44 @@ def off_hair(chain, co):
     return max(float(np.min(np.linalg.norm(own - point, axis=1))) for point in np.vstack((chain.joints, chain.tip)))
 
 
+def test_lanes_parted_bangs():
+    # A parted fringe, two strips on -X and one lighter, shorter strip on +X starting lower: with Bang Chains 2 each
+    # side gets one chain lying on its own hair (equal areas cut both lanes into the heavy side and left +X none).
+    co, tris, _ids = back_sheet()
+    parts = [(co, tris)]
+    for strip in (bangs_strip(-0.05, 0.03), bangs_strip(-0.018, 0.03),
+                  hair.strip((0.04, -0.115, 1.595), (0.04, -0.19, 1.54), 0.03, (1.0, 0.0, 0.0))):
+        verts, quads = strip
+        quads = np.array(quads)
+        parts.append((verts, np.vstack((quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]))))
+    co = np.vstack([verts for verts, _faces in parts])
+    starts = np.cumsum([0] + [len(verts) for verts, _faces in parts])
+    tris = np.vstack([faces + start for (_verts, faces), start in zip(parts, starts)])
+    model_rig = rig()
+    chains, made, short = hairlanes.plan(co, tris, model_rig, counts=counts(back=1, left=0, right=0, bangs=2))
+    bangs = by(chains, "bangs")
+    describe_columns(bangs)
+    x = co[:, 0]
+    sides = sorted(float(np.sign(chain.joints[0][0])) for chain in bangs)
+    check(not short and made["bangs"] == 2 and sides == [-1.0, 1.0],
+          "lanes parted bangs: one bangs chain on each side ({}, roots x {})".format(
+              made, [round(float(chain.joints[0][0]), 3) for chain in bangs]))
+    area = hairing.vertex_areas(co, tris)
+    own_side = [float(area[chain.vertices][np.sign(x[chain.vertices]) == np.sign(chain.joints[0][0])].sum()
+                      / area[chain.vertices].sum()) for chain in bangs]
+    check(len(own_side) == 2 and min(own_side) >= 0.9,
+          "lanes parted bangs: each chain's hair at least 90 % on its root's side ({})".format(
+              [round(share, 3) for share in own_side]))
+    fringe = np.arange(starts[1], len(co))
+    off = []
+    for chain in bangs:
+        own = fringe[np.sign(x[fringe]) == np.sign(chain.joints[0][0])]
+        off.append(max(float(np.min(np.linalg.norm(co[own] - point, axis=1)))
+                       for point in np.vstack((chain.joints, chain.tip))))
+    check(len(off) == 2 and max(off) <= 0.03,
+          "lanes parted bangs: each chain within 3 cm of its side's hair ({})".format([round(o, 4) for o in off]))
+
+
 def test_lanes_flat_fringe():
     # A fringe lying 1.2 cm off the forehead, with the neck sheet behind it, gets a bangs chain made of it, rooted at
     # the hairline (`chain_starts`). Alone on the cap the fringe is short hair, whose levels are the distance from
@@ -2825,7 +2863,8 @@ def main():
                      test_lanes_area_without_hair, test_lanes_short_ring, test_lanes_loose_ties_nothing,
                      test_lanes_ponytail, test_lanes_noise, test_lanes_budget, test_lanes_detect, test_lanes_no_counts, test_lanes_empty,
                      test_lanes_moved_rig, test_lanes_card_hair_time, test_plan_layout_is_lanes, test_lanes_maeve,
-                     test_lanes_briar, test_lanes_flat_fringe, test_lanes_neck_layer, test_lanes_neck_only_layer,
+                     test_lanes_briar, test_lanes_parted_bangs, test_lanes_flat_fringe,
+                     test_lanes_neck_layer,test_lanes_neck_only_layer,
                      test_lanes_cap_rim, test_lanes_roots_near_scalp,
                      test_maeve_weights, test_armature_rig, test_weights_follow_locks,
                      test_edited_rig_is_kept, test_branch_starts_chain, test_chain_collection, test_bones_hash,

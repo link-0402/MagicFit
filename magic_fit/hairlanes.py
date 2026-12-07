@@ -41,6 +41,12 @@ Each area is then cut into lanes side by side, a chain down each (`plan_area`, a
   At every level the lane edges are the area-weighted k / count quantiles of it, smoothed down the levels
   (EDGE_SMOOTHING); below the widest level they go straight down once a lane would narrow past NARROW. A vertex on
   an edge (ON_EDGE) counts half in the chains of both lanes beside it.
+  Bangs with two lanes or more whose chains all start on one side of the face's middle (X = 0), though the bangs on
+  each side run a chain on their own (`plan_area` with one lane, any area): the lanes are cut again, the edges the
+  k / count quantiles of the whole area, the same at every level, each side's hair weighing the same, and kept when
+  that builds as many chains, on both sides. A parted fringe, one side lighter or starting lower, then gets chains on
+  both sides instead of all on the heavier one; a side-swept fringe with scraps on the other side keeps them all on
+  its own side, and bangs whose chains already start on both sides are cut as before.
 - Rows: the area's middle line (MIDDLE_SMOOTHING) gets clamp(ceil(length / bone length), `hairrig.CHAIN_BONES`)
   bones, and its rows cut it into equal lengths. Every chain has its joints on those rows: the middle of its lane's
   hair there within FOLLOW across of the joint above (on straight from the two above over a hole in that hair, or,
@@ -689,14 +695,34 @@ def _links(hair, vertices):
     return local, edges, points, min(reach, LEVEL_STEP)
 
 
-def plan_area(hair, members, across, count, bone_length=hairrig.BONE_SPACING, from_scalp=False):
+def _sided(lanes):
+    """The sides of X = 0 (+X True) that ``lanes``' first joints lie on."""
+    return {bool(lane.joints[0][0] >= 0.0) for lane in lanes}
+
+
+def plan_area(hair, members, across, count, bone_length=hairrig.BONE_SPACING, from_scalp=False, sides=False,
+              min_area=MIN_AREA, balance=False):
     """The chains of one area of ``hair`` (`measure`): its vertices ``members`` (indices into `Hair`'s arrays) cut
     into ``count`` lanes side by side by ``across`` (one per hanging vertex, its place across the area, `across_back`,
     `across_side`, `across_front`), a `Lane` each, lane 0 lowest across. Lanes too short for a chain are left out;
-    none when the area holds under MIN_AREA. ``bone_length`` is how long its bones are aimed to be. ``from_scalp``
-    measures its levels by the distance from the scalp, whether it hangs or not (short hair's ring)."""
+    none when the area holds under ``min_area``. ``bone_length`` is how long its bones are aimed to be. ``from_scalp``
+    measures its levels by the distance from the scalp, whether it hangs or not (short hair's ring). ``sides``
+    (bangs): when the chains all start on one side of X = 0 though the hair on each side runs a chain on its own, the
+    lanes are cut with ``balance`` instead, when that builds as many chains on both sides: once for the whole area,
+    the same at every level, each side's hair weighing the same."""
     members = np.asarray(members, dtype=np.int64)
-    if not len(members) or float(hair.area[members].sum()) < MIN_AREA:
+    if sides and count > 1:
+        plain = plan_area(hair, members, across, count, bone_length, from_scalp, min_area=min_area)
+        if len(_sided(plain)) < 2:
+            left = hair.at[members, 0] >= 0.0
+            if all(plan_area(hair, members[half], across, 1, bone_length, from_scalp, min_area=0.0)
+                   for half in (left, ~left)):
+                balanced = plan_area(hair, members, across, count, bone_length, from_scalp, min_area=min_area,
+                                     balance=True)
+                if len(balanced) >= len(plain) and len(_sided(balanced)) == 2:
+                    return balanced
+        return plain
+    if not len(members) or float(hair.area[members].sum()) < min_area:
         return []
     weight = hair.area[members] + 1e-12
     level, hangs, reach, edged = _levels(hair, members, weight, from_scalp)
@@ -719,6 +745,12 @@ def plan_area(hair, members, across, count, bone_length=hairrig.BONE_SPACING, fr
         middle[j] = np.average(xyz[band], axis=0, weights=weight[band])
     if not np.isfinite(edges[:, 0]).any():
         return []
+    if balance:
+        # A parted fringe, one side lighter or starting lower: cut by its own share of the hair at every level, all
+        # lanes would go to the heavier side.
+        left = hair.at[members, 0] >= 0.0
+        even = weight / np.where(left, weight[left].sum(), weight[~left].sum())
+        edges[:] = _quantiles(u, even, np.arange(count + 1) / count)
     edges = _smooth(_fill(edges), EDGE_SMOOTHING)
     middle = _smooth(_fill(middle), MIDDLE_SMOOTHING)
     # Below the widest level the edges follow the hair until a lane would narrow past NARROW; from there straight.
@@ -820,7 +852,7 @@ def _detect(hair, label, short, spacing, ponytail):
         if float(hair.area[members].sum()) < MIN_AREA or _levels(hair, members, hair.area[members] + 1e-12)[2] is None:
             continue
         count = lane_count(hair, members, across(hair), spacing, hairrig.COUNT_RANGES[name][1])
-        if plan_area(hair, members, across(hair), count):
+        if plan_area(hair, members, across(hair), count, sides=number == BANGS):
             found[name] = count
     return found
 
@@ -879,7 +911,7 @@ def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_B
                     for lane in plan_area(hair, np.flatnonzero(sector == k), ring, 1, bone_length, from_scalp=True)]
         return [(name, lane.number, lane) for name, number, _kind, across in every if getattr(counts, name) > 0
                 for lane in plan_area(hair, np.flatnonzero(label == number), across(hair), getattr(counts, name),
-                                      bone_length)]
+                                      bone_length, sides=number == BANGS)]
 
     bone_length = hairrig.BONE_SPACING
     planned = lanes(bone_length)
