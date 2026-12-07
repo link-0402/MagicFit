@@ -1679,6 +1679,34 @@ def test_hair_without_push():
     settings.lineup_distance = 0.002
 
 
+def test_hair_second_life():
+    """A Second Life export's hair faces +X as imported (a prim: the mesh fills the -0.5..0.5 cube, the object
+    carries its size): it's turned to face the front. Turned by hand (the object, not applied), it isn't turned
+    again."""
+    made = fixture.hair_parts()[0]
+    for turned_by_hand in (False, True):
+        head_object, hair, _part, _rig = hair_scene()
+        # Facing +X: turned +90 degrees about Z, as Second Life's forward is.
+        points = fixture.world_positions(hair) @ hairlineup.turn_about_z(90.0).T
+        low, high = points.min(axis=0), points.max(axis=0)
+        middle, size = 0.5 * (low + high), high - low
+        hair.data.vertices.foreach_set("co", ((points - middle) / size).ravel())
+        hair.data.update()
+        hair.matrix_world = Matrix.Translation(middle) @ Matrix.Diagonal((*size, 1.0))
+        if turned_by_hand:
+            hair.matrix_world = Matrix.Rotation(math.radians(-90.0), 4, 'Z') @ hair.matrix_world
+        check(abs(hairlineup.second_life_turn([hair]) - (0.0 if turned_by_hand else -90.0)) < 1e-4,
+              "hair: a Second Life prim {:s} turned {:.0f} degrees".format(
+                  "turned by hand is" if turned_by_hand else "is", hairlineup.second_life_turn([hair])))
+        result = bpy.ops.magic_fit.line_up_hair(push_out=False)
+        off = np.linalg.norm(fixture.world_positions(hair) - made, axis=1)
+        check(result == {'FINISHED'} and np.median(off) < 0.003,
+              "hair: a Second Life prim{:s} lands where it was made ({:s} off)".format(
+                  " turned by hand" if turned_by_hand else "", mm(np.median(off))))
+    head_object, hair, _part, _rig = hair_scene()
+    check(hairlineup.second_life_turn([hair]) == 0.0, "hair: hair that isn't a Second Life prim isn't turned")
+
+
 def test_hair_readiness():
     head_object, hair, _part, rig = hair_scene(armature=True)
     settings = bpy.context.scene.body_fit_brush

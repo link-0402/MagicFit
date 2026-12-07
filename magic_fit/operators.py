@@ -4963,6 +4963,8 @@ class MAGIC_FIT_OT_line_up_hair(bpy.types.Operator):
             what += " and '{:s}'".format("', '".join(moved))
         details = ["already on it, so left in place" if keep else
                    "{:.0f} % of its size".format(100.0 * result.placement.scale)]
+        if abs(result.placement.turn) >= 0.5:
+            details.append("turned {:.0f}° to face the front (a Second Life export)".format(result.placement.turn))
         push = result.push
         if push is not None:
             if push.count:
