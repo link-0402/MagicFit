@@ -772,12 +772,12 @@ LINKS = (
     ("XIV Mod Archive", 'PACKAGE', "https://www.xivmodarchive.com/user/124593"),
     ("GitHub", 'SCRIPT', "https://github.com/link-0402/MagicFit"),
     ("Discord", 'COMMUNITY', "https://discord.gg/w5vzsPXsE7"),
-    ("Ko-fi", 'FUND', "https://ko-fi.com/luci_xiv"),
+    ("Buy Me a Coffee", 'FUND', "https://buymeacoffee.com/luci_xiv"),
 )
 
 
 class VIEW3D_MT_magic_fit_links(bpy.types.Menu):
-    """Magic Fit on GitHub and Discord, and Luci_xiv's mods and Ko-fi"""
+    """Magic Fit on GitHub and Discord, and Luci_xiv's mods and Buy Me a Coffee"""
     bl_label = "Links"
 
     def draw(self, context):
