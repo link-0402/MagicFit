@@ -4870,6 +4870,10 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
         if limbs:
             low, high = (int(round(100.0 * (factor - 1.0))) for factor in (min(limbs), max(limbs)))
             details.append("limbs stretched {:+d} to {:+d} %".format(low, high))
+        if result.feet:
+            off = max(float(np.linalg.norm(shift)) for shift, _covered in result.feet.values())
+            details.append("{:s} laid on the body's (ankle joints {:.1f} cm off the body's)".format(
+                "feet" if len(result.feet) > 1 else "a foot", 100.0 * off))
         if solution.fingers:
             details.append("{:d} finger{:s} turned like the body's".format(
                 solution.fingers, "s" if solution.fingers != 1 else ""))

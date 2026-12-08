@@ -38,7 +38,8 @@ Then, from the torso out:
   lands on the body's next joint: its points slide along, easing in from its joint (`ramp`), rather than
   the segment being scaled. So the stretch changes smoothly where one segment's weight hands over to the
   next, and nothing past a segment's end stretches on. Without it, segments keep their length (scaled
-  with the torso) and only turn.
+  with the torso) and only turn. The shins stretch to where the feet belong: rigs have their ankle joints
+  anywhere in the foot, so the feet are laid on the body's feet by their shape (`place_feet`).
 
 Every point then moves by the blend of its parts' moves, weighted by its vertex group weights, the way an
 armature bends a mesh (linear blend skinning).
@@ -112,7 +113,8 @@ DIGIT_PARTS = {digit_name(finger, segment, side): (finger, segment, side)
 # Parts that keep their angle to the torso instead of turning with the part they hang from: rigs put the
 # neck and head joints in different places (the head's at the skull's base or up at the jaw), so a line
 # between them says nothing about the pose. Feet keep their angle so heels stay heels.
-UPRIGHT = {NECK, HEAD, "foot_l", "foot_r"}
+FEET = ("foot_l", "foot_r")
+UPRIGHT = {NECK, HEAD} | set(FEET)
 # Parts that turn with the torso: the torso's scale already puts the shoulders at the body's height, and
 # rigs start clavicles anywhere from the breastbone to the side of the neck.
 SHOULDERS = {"clavicle_l", "clavicle_r"}
@@ -163,6 +165,12 @@ REFINE_SAMPLES = 600
 # turn and move with the torso; a clavicle only stretches toward its shoulder), or are too small.
 REFINED = {part_name(kind, side) for side in SIDES
            for kind in ("upperarm", "forearm", "hand", "thigh", "shin", "foot")}
+# A bone is posed when its pose matrix is off the rest position's by more than this: importing an FBX leaves
+# some bones about 1e-5 off, which is rounding and not a pose.
+POSE_SLACK = 1e-4
+# Feet of a model whose joints are estimated stay level while the torso tips by less than this (degrees): see
+# `solve`.
+FEET_TILT = 20.0
 
 
 class LineUpError(Exception):
@@ -1372,7 +1380,7 @@ def _limb_scale(source, target, segments):
     return body / model if model > 1e-9 else None
 
 
-def solve(source, target, stretch=True, tips=None):
+def solve(source, target, stretch=True, tips=None, level=False):
     """How to move each part of a model whose joints are ``source`` (part -> world position) so it lines
     up with a body whose joints are ``target``; ``tips`` (part -> point) are where the model's segments
     end that it lacks the next part of (see `segment_tips`). A model with shoulders but no hips (a top), or
@@ -1382,7 +1390,11 @@ def solve(source, target, stretch=True, tips=None):
     Each part starts where the part above puts its joint, and turns the least it takes to point the way
     the body's does. Stretching then slides the end of each limb segment onto the body's next joint (see
     `Solution.move`); one whose end the model lacks (a leg without a foot) stretches like the limb
-    segment above it. The neck, head and feet keep their angle to the torso, and clavicles turn with it."""
+    segment above it. The neck, head and feet keep their angle to the torso, and clavicles turn with it.
+
+    With ``level``, the feet only turn about the vertical with the torso, as long as it tips by less than
+    FEET_TILT: joints estimated from weights tip an upright model's torso by a few degrees, and its feet
+    would tip along."""
     result = Solution()
     (hips_s, top_s), (hips_t, top_t) = torso_ends(source, target), torso_ends(target, source)
     if top_t is None:
@@ -1429,6 +1441,12 @@ def solve(source, target, stretch=True, tips=None):
     transforms, rotations, ramps = result.transforms, result.rotations, result.ramps
     transforms[TORSO] = affine(hips_s, hips_t, torso_rotation, scale)
     rotations[TORSO] = torso_rotation
+    feet_rotation = torso_rotation
+    if level:
+        up = np.array((0.0, 0.0, 1.0))
+        tipped = torso_rotation @ up
+        if tipped[2] > np.cos(np.radians(FEET_TILT)):
+            feet_rotation = swing(tipped, up) @ torso_rotation
 
     for part in PARTS[1:]:
         parent = PARENT[part]
@@ -1466,6 +1484,8 @@ def solve(source, target, stretch=True, tips=None):
         rotation = rotations[parent]
         if part in UPRIGHT:
             rotation = torso_rotation
+            if part in FEET:
+                rotation = feet_rotation
         elif part not in SHOULDERS:
             aim = _aim(source, part, tips, target)
             wanted = straight if straight is not None else _aim(target, part, None, source)
@@ -1545,7 +1565,7 @@ def refine_joints(source, target, points, tris, part_weights, body_points, round
     settled, last = set(), {}
     # The last round only checks the moves of the one before.
     for round_ in range(rounds + 1):
-        solution = solve(joints, target, stretch=True)
+        solution = solve(joints, target, stretch=True, level=True)
         moved = deform(points, part_weights, solution)
         tree = BVHTree.FromPolygons(moved.tolist(), tris.tolist(), all_triangles=True)
         changed = dict(joints)
@@ -1578,6 +1598,204 @@ def refine_joints(source, target, points, tris, part_weights, body_points, round
         joints = changed
     corrected = [part for part in joints if np.linalg.norm(joints[part] - source[part]) > 1e-6]
     return joints, len(corrected)
+
+
+# -----------------------------------------------------------------------------
+# Placing the feet
+
+# Rigs put the ankle's joint anywhere between the heel and the instep, and whatever is under a foot (a sole, a
+# platform) comes on top: with the ankles' joints on the body's, a model's feet and shoes end up above or
+# below the body's feet. So with Stretch Limbs the feet are laid on the body's feet as displayed
+# (`place_feet`), and the shins stretch to where that puts the ankles. Both feet move alike, one the mirror
+# image of the other: where a rig has its ankles is the same on both sides, and one answer from two feet is
+# steadier than an answer each. Sizes are in torso lengths.
+#
+# The place is where the most of the body's foot lies on the model's (its skin, sock or shoe): a point on it
+# counts fully, one FEET_CLOSE off it (5 mm on the Mannequin) three eighths and one twice as far not at all,
+# read off a grid of FEET_CELL (3 mm) cells...
+FEET_CELL = 0.007
+FEET_CLOSE = 0.0115
+# ...over moves this far sideways, front to back and up or down (4, 5 and 11 cm). The foot isn't turned: how
+# much of the body's foot lies on it hardly changes over a few degrees, so the best turn is mostly chance.
+FEET_REACH = (0.10, 0.12, 0.25)
+# Points of the body's foot looked at, those of them for the first pass over all moves, and points of the
+# model's foot at most.
+FEET_SAMPLES = 800
+FEET_COARSE = 300
+FEET_MOST = 500000
+# The first pass's best moves, up to FEET_PEAKS of them at least FEET_APART apart that lay FEET_RIVAL of what
+# the best does on the feet, are each worked out, and the best of those wins. A foot smaller than the sock or
+# shoe it goes in lies as well pushed up against its instep and heel as standing in it, and anywhere in
+# between: so how much of the feet's soles lies on the model counts on top, FEET_STAND times. A foot's sole
+# is where its skin faces more than 30° down (FEET_SOLE: how far down its normal points).
+FEET_PEAKS = 5
+FEET_APART = 0.03
+FEET_RIVAL = 0.7
+FEET_STAND = 0.2
+FEET_SOLE = 0.5
+# The feet move only if at least this share of the body's feet then lies on them, this much more than where
+# the joints put them (feet that fit stay), and by at least FEET_LEAST (9 mm). What covers less doesn't say
+# where it belongs: an anklet or a hem isn't a foot, shoes without a foot, sock or stocking in them cover a
+# third of a foot (0.31 to 0.37) as well standing on their soles as pushed up under their uppers or sunk into
+# them, and feet thinner or thicker than the body's lie on the most of it pushed against one side (which
+# gains them 0.12 at most; the stockinged feet of outfits cover 0.42 to 0.66 and gain 0.18 or more).
+FEET_COVERED = 0.40
+FEET_GAIN = 0.15
+FEET_LEAST = 0.02
+
+
+def _surface_samples(points, tris, spacing, most, normals=False):
+    """Points spread evenly over the triangles ``tris`` of ``points``, ``spacing`` apart and ``most`` at most,
+    the same ones every time; none for triangles without area. With ``normals``, also the unit normal of the
+    triangle each lies on."""
+    a, b, c = (points[tris[:, k]] for k in range(3))
+    facing = np.cross(b - a, c - a)
+    area = np.cumsum(0.5 * np.linalg.norm(facing, axis=1))
+    if not len(area) or area[-1] <= 0.0:
+        return (np.zeros((0, 3)), np.zeros((0, 3))) if normals else np.zeros((0, 3))
+    count = int(min(np.ceil(area[-1] / (spacing * spacing)), most))
+    k = np.arange(count)
+    which = np.minimum(np.searchsorted(area, (k + 0.5) * area[-1] / count), len(tris) - 1)
+    # A low discrepancy sequence over the unit square, folded onto the triangle.
+    u, v = (0.5 + k * 0.7548776662466927) % 1.0, (0.5 + k * 0.5698402909980532) % 1.0
+    flip = u + v > 1.0
+    u, v = np.where(flip, 1.0 - u, u), np.where(flip, 1.0 - v, v)
+    samples = a[which] + u[:, None] * (b[which] - a[which]) + v[:, None] * (c[which] - a[which])
+    if not normals:
+        return samples
+    return samples, facing[which] / np.maximum(np.linalg.norm(facing[which], axis=1), 1e-12)[:, None]
+
+
+def _closeness(samples, low, shape, cell, soft):
+    """How close the middle of each cell of a grid (``shape`` cells of size ``cell``, from its corner ``low``)
+    lies to the nearest of ``samples``: 1 on it, falling to 0 at twice ``soft`` away."""
+    index = np.floor((samples - low) / cell).astype(np.int64)
+    inside = ((index >= 0) & (index < shape)).all(axis=1)
+    index, samples = index[inside], samples[inside]
+    # One sample a cell is enough.
+    _cells, first = np.unique(np.ravel_multi_index(index.T, shape), return_index=True)
+    index, samples = index[first], samples[first]
+    span = int(np.ceil(2.0 * soft / cell))
+    padded = tuple(int(n) + 2 * span for n in shape)
+    squared = np.full(int(np.prod(padded)), np.inf)
+    flat = np.ravel_multi_index((index + span).T, padded)
+    off = low + (index + 0.5) * cell - samples
+    steps = range(-span, span + 1)
+    for i, j, k in ((i, j, k) for i in steps for j in steps for k in steps):
+        if i * i + j * j + k * k <= (span + 0.5) ** 2:
+            at = flat + (i * padded[1] + j) * padded[2] + k
+            squared[at] = np.minimum(squared[at], ((off + np.array((i, j, k)) * cell) ** 2).sum(axis=1))
+    squared = squared.reshape(padded)[span:-span, span:-span, span:-span]
+    # 1 / (1 + (distance / soft)^2), lowered so it reaches 0 at twice soft.
+    return np.maximum((1.0 / (1.0 + squared / (soft * soft)) - 0.2) / 0.8, 0.0)
+
+
+def _lying_on(points, tris, foot, size):
+    """A function telling how much each of some points (... x 3) lies on a model's foot (triangles ``tris`` of
+    ``points``: the surface of its foot, sock or shoe): 1 on it, falling to 0 at twice FEET_CLOSE off it. It
+    reads a grid holding ``foot`` (points of the body's foot) moved as far as the reach (FEET_REACH), a cell
+    to spare, and tells 0 outside it: the model's foot moving one way is the body's moving the other.
+    ``size`` is the body's torso length."""
+    cell, soft = FEET_CELL * size, FEET_CLOSE * size
+    steps = np.ceil(np.array(FEET_REACH) * size / cell).astype(np.int64)
+    low = foot.min(axis=0) - (steps + 1) * cell
+    shape = np.ceil((foot.max(axis=0) - low) / cell).astype(np.int64) + steps + 2
+    field = _closeness(_surface_samples(points, tris, cell / np.sqrt(2.0), FEET_MOST), low, shape, cell, soft)
+
+    def lying(queries):
+        index = np.floor((queries - low) / cell).astype(np.int64)
+        inside = ((index >= 0) & (index < shape)).all(axis=-1)
+        index[~inside] = 0
+        return field[index[..., 0], index[..., 1], index[..., 2]] * inside
+
+    return lying
+
+
+def place_feet(points, tris, part_weights, body_points, body_tris, body_labels, target, size, feet=FEET):
+    """Where the ``feet`` of a lined-up model (``points``, ``tris``, ``part_weights``) belong on those of the
+    body as displayed (``body_points``, ``body_tris``; ``body_labels``: part index of each body point; its
+    joints ``target``, its torso length ``size``). Returns foot -> (shift, covered): the move of the model's
+    foot, the second foot's being the first's mirrored, and how much of the body's foot then lies on it (0 to
+    1, see FEET_CLOSE). It's the move that lays the most of them on it, their soles counting more
+    (FEET_STAND). Empty when no move in reach (FEET_REACH) lays enough of the body's feet on the
+    model's (FEET_COVERED) or clearly more than lies on them as they are (FEET_GAIN), and when the move is
+    too small to mean anything (FEET_LEAST). A model's foot is what's weighted most to its foot bones, of
+    all its meshes together."""
+    cell = FEET_CELL * size
+    labels = np.argmax(part_weights, axis=1)
+    sides = []
+    for part in feet:
+        index = PART_INDEX[part]
+        own = tris[(labels[tris] == index).all(axis=1)]
+        foot, out = _surface_samples(body_points, body_tris[(body_labels[body_tris] == index).all(axis=1)],
+                                     cell / 4.0, FEET_SAMPLES, normals=True)
+        if not len(own) or not len(foot):
+            continue
+        # Out of the foot, whichever way its triangles wind.
+        if ((foot - foot.mean(axis=0)) * out).sum() < 0.0:
+            out = -out
+        # The second foot's moves are the first's, mirrored in the upright plane between the two ankles.
+        mirror = np.eye(3)
+        if sides:
+            across = (target[part] - target[sides[0]["part"]]) * (1.0, 1.0, 0.0)
+            across /= max(np.linalg.norm(across), 1e-12)
+            mirror -= 2.0 * np.outer(across, across)
+        sole = foot[out[:, 2] < -FEET_SOLE]
+        sides.append({"part": part, "mirror": mirror, "lying": _lying_on(points, own, foot, size),
+                      "all": foot, "few": _evenly(foot, FEET_COARSE), "sole": sole if len(sole) else foot})
+    if not sides:
+        return {}
+
+    def covered(shifts, what):
+        """For each foot (a row) and each of ``shifts`` (moves of the first foot): how much of its points
+        ``what`` lies on the model's foot once that has moved."""
+        rows = []
+        for side in sides:
+            chunks = np.array_split(shifts @ side["mirror"], max(len(shifts) // 512, 1))
+            rows.append(np.concatenate([side["lying"](side[what][None] - chunk[:, None]).mean(axis=1)
+                                        for chunk in chunks]))
+        return np.array(rows)
+
+    def worth(shifts):
+        """What each of ``shifts`` is worth: how much of the feet then lies on the model's, and FEET_STAND
+        times how much of their soles."""
+        return (covered(shifts, "all") + FEET_STAND * covered(shifts, "sole")).mean(axis=0)
+
+    # The first pass: every move by whole cells, two at a time, with a few points of each foot.
+    steps = np.ceil(np.array(FEET_REACH) * size / cell).astype(np.int64)
+    grid = np.stack(np.meshgrid(*[np.arange(-(n // 2) * 2, n + 1, 2) for n in steps], indexing="ij"),
+                    axis=-1).reshape(-1, 3) * cell
+    shares = covered(grid, "few").mean(axis=0)
+    rival = FEET_RIVAL * shares.max()
+    neighbours = np.stack(np.meshgrid(*(np.arange(-1, 2),) * 3, indexing="ij"), axis=-1).reshape(-1, 3)
+    peaks = []
+    for _peak in range(FEET_PEAKS):
+        start = int(np.argmax(shares))
+        if shares[start] <= 0.0 or shares[start] < rival:
+            break
+        shares[np.abs(grid - grid[start]).max(axis=1) <= FEET_APART * size] = -1.0
+        # From the first pass's move to the best one near it: by steps of a cell, halved whenever none makes it
+        # better, down to a quarter.
+        shift, step = grid[start], cell
+        most = float(worth(shift[None])[0])
+        while step >= cell / 4.0:
+            shifts = shift + neighbours * step
+            found = worth(shifts)
+            top = int(np.argmax(found))
+            if found[top] > most + 1e-9:
+                most, shift = float(found[top]), shifts[top]
+            else:
+                step /= 2.0
+        peaks.append((most, shift))
+    if not peaks:
+        return {}
+    _most, shift = max(peaks, key=lambda peak: peak[0])
+    # Per foot: how much of it lies on the model's after the move, and as they are.
+    shares = covered(np.stack((shift, np.zeros(3))), "all")
+    share, before = shares.mean(axis=0)
+    if np.linalg.norm(shift) < FEET_LEAST * size or share < FEET_COVERED or share - before < FEET_GAIN:
+        return {}
+    return {side["part"]: (shift @ side["mirror"], float(each)) for side, each in zip(sides, shares[:, 0])}
 
 
 # -----------------------------------------------------------------------------
@@ -1832,13 +2050,14 @@ def _conjugate_gradient(rows, columns, blocks, rhs, start, iterations=400, toler
     return solution
 
 
-def fit_shape(points, tris, weights, group_parts, body_points, body_tris, body_labels, target, size):
+def fit_shape(points, tris, weights, group_parts, body_points, body_tris, body_labels, target, size, placed=()):
     """Fit Shape: change each vertex group of a lined-up model (``points``, triangles ``tris``, ``weights``;
     ``group_parts``: group name -> part) a little, so its surface lies closer on the body's (``body_points``,
     ``body_tris``; ``body_labels``: part index of each body point, or None) without bending its details. Each
     group, a bone, scales along and across its part (the way the body's joints ``target`` point it), turns and
     moves, and its points follow, blended by their weights like an armature bends them. ``size`` is the body's
-    torso length. Returns a ShapeFit, or None without groups to fit.
+    torso length; ``placed`` are the feet laid on the body's (`place_feet`), which stay where they are. Returns
+    a ShapeFit, or None without groups to fit.
 
     Surfaces are matched both ways, each point of the model with the nearest point of the body and each point
     of the body with the nearest of the model, within reach and only between the same or neighbouring parts
@@ -1938,6 +2157,10 @@ def fit_shape(points, tris, weights, group_parts, body_points, body_tris, body_l
                              FIT_TURN * spread(local[:, 0] ** 2 + local[:, 1] ** 2), np.full((count, 3), FIT_SHIFT)))
     # Parts that aren't matched keep their size: a shoe follows the ankle without swelling with the calf.
     costs[np.isin(part_of, [PART_INDEX[name] for name in FIT_SKIPPED]), :3] *= 1000.0
+    # Feet don't turn with what pulls them along either (a shin twisting onto the body's calf), and those laid on
+    # the body's feet stay there.
+    costs[np.isin(part_of, [PART_INDEX[name] for name in FEET]), 3:6] *= 1000.0
+    costs[np.isin(part_of, [PART_INDEX[name] for name in placed]), 6:] *= 1000.0
     limits = np.array((FIT_LIMITS[0], FIT_LIMITS[1], FIT_LIMITS[1], FIT_LIMITS[2], FIT_LIMITS[2], FIT_LIMITS[2],
                        FIT_LIMITS[3] * size, FIT_LIMITS[3] * size, FIT_LIMITS[3] * size))
     # From a group's 9 numbers to its change as a matrix about the origin, x -> x + M x + u (12 numbers: M row
@@ -2158,7 +2381,7 @@ def is_posed(armature):
     bones = armature.pose.bones
     basis = np.empty(len(bones) * 16, dtype=np.float32)
     bones.foreach_get("matrix_basis", basis)
-    return not np.allclose(basis.reshape(-1, 4, 4), np.identity(4), atol=1e-6)
+    return not np.allclose(basis.reshape(-1, 4, 4), np.identity(4), atol=POSE_SLACK)
 
 
 def _deform_bones(armature):
@@ -2358,7 +2581,8 @@ class Plan:
     `write_meshes` adds after the plan's own (``mesh_shift``: a row per point, in world space; empty for
     none), and what the easing decided (``eased``, an easing.Settled). A ``reference`` mesh (a source body),
     if given, is planned after ``meshes`` (its rows of ``mesh_parts``, ``mesh_weights`` and ``mesh_rigid`` at
-    index ``len(meshes)``) but never written or eased."""
+    index ``len(meshes)``) but never written or eased. ``feet`` are the feet laid on the body's instead of
+    where their joints put them (foot -> (shift, covered), see `place_feet`)."""
 
     def __init__(self):
         self.meshes = []
@@ -2376,6 +2600,7 @@ class Plan:
         self.shape = None
         self.how = ""
         self.refined = 0
+        self.feet = {}
         self.source_joints = {}
         self.target_joints = {}
 
@@ -2460,22 +2685,42 @@ def plan(meshes, armature, body, depsgraph, stretch=True, fit=False, reference=N
         except LineUpError:
             pass
     result.source_joints = source
-    result.solution = solve(source, target, stretch=stretch, tips=segment_tips(points, part_weights, source))
+    tips = segment_tips(points, part_weights, source)
+    # Estimated joints tip the torso a little, which the feet don't follow.
+    level = source is not bone_joints
+    result.solution = solve(source, target, stretch=stretch, tips=tips, level=level)
     if result.solution.half is not None and len(points) and not _half_fits(result.solution, source, target, points):
         raise LineUpError("Found only part of a body in the model, and it isn't shaped like a top or a bottom: "
                           "it needs both arms or both legs, and the body around them")
     offsets = np.cumsum([0] + [len(p) for p in positions])
     result.mesh_parts = [part_weights[a:b] for a, b in zip(offsets[:-1], offsets[1:])]
     result.mesh_weights = sets
-    lined_up = None
-    if fit and len(points):
+    lined_up = labels = None
+    # The feet whose shins stretch to the body's ankles can be laid on the body's feet instead.
+    feet = [part for part in FEET if PARENT[part] in result.solution.stretches]
+    if len(tris) and (fit or feet):
+        if surface is None:
+            surface = body_surface(body, depsgraph)
+        labels = body_labels(body, body_armature, len(surface[0]))
+    if feet and labels is not None:
         lined_up = deform(points, part_weights, result.solution)
+        result.feet = place_feet(lined_up, tris, part_weights, surface[0], surface[1], labels, target,
+                                 result.solution.torso_length, feet)
+        if result.feet:
+            goals = dict(target)
+            goals.update((part, target[part] + shift) for part, (shift, _covered) in result.feet.items())
+            result.solution = solve(source, goals, stretch=stretch, tips=tips, level=level)
+            lined_up = None
+    if fit and len(points):
+        if lined_up is None:
+            lined_up = deform(points, part_weights, result.solution)
         if surface is None:
             surface = body_surface(body, depsgraph)
         body_points, body_tris = surface
-        result.shape = fit_shape(lined_up, tris, weights, group_parts, body_points, body_tris,
-                                 body_labels(body, body_armature, len(body_points)), target,
-                                 result.solution.torso_length)
+        if labels is None:
+            labels = body_labels(body, body_armature, len(body_points))
+        result.shape = fit_shape(lined_up, tris, weights, group_parts, body_points, body_tris, labels, target,
+                                 result.solution.torso_length, placed=tuple(result.feet))
         if result.shape is not None:
             fitted = result.shape.move(lined_up, weights)
             # Small loose parts keep their shape (see FIT_RIGID).

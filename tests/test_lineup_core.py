@@ -264,6 +264,32 @@ def test_solve_lines_up_joints():
             break
 
 
+def test_solve_level_feet():
+    # A skeleton tipped forward: its feet tip along with the torso, unless they are to stay level.
+    body = skeleton(fixture.mirror(fixture.BODY_JOINTS))
+    up = np.array((0.0, 0.0, 1.0))
+
+    def tipped(degrees):
+        c, s = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+        tip = np.array(((1.0, 0.0, 0.0), (0.0, c, -s), (0.0, s, c)))
+        return {part: tip @ joint for part, joint in
+                skeleton(fixture.model_joints(scale=0.8, turn=90.0, offset=(0.3, -0.2, 0.1))).items()}
+
+    solution = lineup.solve(tipped(5.0), body)
+    torso = solution.rotations["torso"]
+    check(np.allclose(solution.rotations["foot_l"], torso) and abs((torso @ up)[2] - math.cos(math.radians(5.0))) < 1e-6,
+          "level: the feet tip with the torso")
+    solution = lineup.solve(tipped(5.0), body, level=True)
+    foot = solution.rotations["foot_l"]
+    heading = np.degrees(np.arctan2(foot[1, 0], foot[0, 0]))
+    check(np.allclose(foot @ up, up) and np.allclose(foot, solution.rotations["foot_r"]) and abs(abs(heading) - 90.0) < 1.0,
+          "level: asked to, they only turn about the vertical ({:.1f} degrees)".format(heading))
+    check(np.allclose(solution.rotations["head"], solution.rotations["torso"]), "level: the head still tips along")
+    solution = lineup.solve(tipped(30.0), body, level=True)
+    check(np.allclose(solution.rotations["foot_l"], solution.rotations["torso"]),
+          "level: with a torso tipped 30 degrees the feet tip along")
+
+
 def test_solve_without_stretching():
     body = skeleton(fixture.mirror(fixture.BODY_JOINTS))
     model = skeleton(fixture.model_joints(scale=0.9, leg_scale=1.2, arm_angle=0.0))
@@ -1007,6 +1033,148 @@ def test_refine_joints():
 
 
 # -----------------------------------------------------------------------------
+# Placing the feet
+
+def body_feet(scene):
+    """The fixture's body as `lineup.place_feet` takes it (points, triangles, labels, joints, torso length), and
+    how far along its foot, from the ankle towards the toes, each point lies."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    points, tris = lineup.body_surface(scene["body"], depsgraph)
+    labels = lineup.body_labels(scene["body"], scene["skeleton"], len(points))
+    target, _armature = lineup.body_rig(scene["body"], depsgraph)
+    ankle, toe = (np.array(fixture.BODY_JOINTS[name]) for name in ("ankle_l", "toe_l"))
+    along = (np.abs(points * (1.0, 0.0, 0.0)) + points * (0.0, 1.0, 1.0) - ankle) @ (toe - ankle) / np.linalg.norm(toe - ankle)
+    return points, tris, labels, target, lineup.solve(target, target).torso_length, along
+
+
+def foot_tris(tris, labels, keep=None):
+    """The triangles of the body's feet; with ``keep`` (per point), those with all their corners kept."""
+    feet = np.isin(labels, [lineup.PART_INDEX[part] for part in lineup.FEET])
+    if keep is not None:
+        feet &= keep
+    return tris[feet[tris].all(axis=1)]
+
+
+def mirrored(points, offset):
+    """``points`` moved by ``offset`` on the left (+X), by its mirror image on the right."""
+    return points + np.where(points[:, :1] < 0.0, np.array(offset) * (-1.0, 1.0, 1.0), np.array(offset))
+
+
+def one_hot(labels):
+    weights = np.zeros((len(labels), len(lineup.PARTS)))
+    weights[np.flatnonzero(labels >= 0), labels[labels >= 0]] = 1.0
+    return weights
+
+
+def from_foot_line(points):
+    """How far, and which way, each point lies from the line through its side's foot (ankle to toes)."""
+    ankle, toe = (np.array(fixture.BODY_JOINTS[name]) for name in ("ankle_l", "toe_l"))
+    axis = (toe - ankle) / np.linalg.norm(toe - ankle)
+    folded = np.abs(points * (1.0, 0.0, 0.0)) + points * (0.0, 1.0, 1.0) - ankle
+    return (folded - np.outer(folded @ axis, axis)) * np.where(points[:, :1] < 0.0, (-1.0, 1.0, 1.0), (1.0, 1.0, 1.0))
+
+
+def test_place_feet():
+    # A model whose feet are the body's own, 4 cm lower and a little off sideways and backward.
+    scene = fresh()
+    points, tris, labels, target, size, along = body_feet(scene)
+    weights = one_hot(labels)
+    offset = np.array((0.004, 0.008, -0.04))
+    body = (points, tris, labels, target, size)
+    placed = lineup.place_feet(mirrored(points, offset), foot_tris(tris, labels), weights, *body)
+    check(set(placed) == set(lineup.FEET), "feet: both found ({!s})".format(sorted(placed)))
+    if len(placed) == 2:
+        (left, on_left), (right, on_right) = placed["foot_l"], placed["foot_r"]
+        check(np.linalg.norm(left + offset) < 0.004, "feet: moved back onto the body's (within {:s})".format(
+            mm(np.linalg.norm(left + offset))))
+        check(np.allclose(right, left * (-1.0, 1.0, 1.0)), "feet: the right foot's move is the left's, mirrored")
+        check(min(on_left, on_right) > 0.8, "feet: nearly all of the body's feet then lies on them ({:.2f}, {:.2f})".format(
+            on_left, on_right))
+    only = lineup.place_feet(mirrored(points, offset), foot_tris(tris, labels), weights, *body, feet=("foot_r",))
+    check(set(only) == {"foot_r"} and np.linalg.norm(only["foot_r"][0] + offset * (-1.0, 1.0, 1.0)) < 0.004,
+          "feet: one foot alone is placed as well")
+    check(lineup.place_feet(points, foot_tris(tris, labels), weights, *body) == {}, "feet: feet that fit stay")
+    # Feet thinner or thicker than the body's would lie on the most of it pushed against one side of it.
+    out = from_foot_line(points)
+    for by, what in ((-0.15, "15 % thinner"), (0.15, "15 % thicker"), (0.35, "35 % thicker")):
+        check(lineup.place_feet(points + by * out, foot_tris(tris, labels), weights, *body) == {},
+              "feet: feet {:s} stay in the middle".format(what))
+    # An anklet: a ring 2.5 cm wide, weighted to the foot like a shoe.
+    ring = foot_tris(tris, labels, along < 0.025)
+    check(len(ring) > 20 and lineup.place_feet(mirrored(points, offset), ring, weights, *body) == {},
+          "feet: an anklet isn't a foot ({:d} triangles)".format(len(ring)))
+    # Open shoes: what's under the feet, a quarter of the way round them.
+    under = foot_tris(tris, labels, -out[:, 2] > 0.57 * np.linalg.norm(out, axis=1))
+    check(len(under) > 20 and lineup.place_feet(mirrored(points, offset), under, weights, *body) == {},
+          "feet: open shoes alone don't say where the feet belong ({:d} triangles)".format(len(under)))
+
+
+def test_place_feet_rivals():
+    # A model with the body's own feet twice: one pair 3 cm under the body's, one 8 cm under and 2 cm back.
+    scene = fresh()
+    points, tris, labels, target, size, _along = body_feet(scene)
+    near, far = np.array((0.0, 0.0, -0.03)), np.array((0.0, 0.02, -0.08))
+    model = np.concatenate((mirrored(points, near), mirrored(points, far)))
+    weights = np.concatenate((one_hot(labels), one_hot(labels)))
+    body = (points, tris, labels, target, size)
+
+    def off(placed, offset):
+        return np.linalg.norm(placed["foot_l"][0] + offset) if set(placed) == set(lineup.FEET) else np.inf
+
+    # Of the nearer pair only what faces up or sideways, of the farther only what faces down or sideways: as
+    # much of a foot lies on either, but it stands on the farther.
+    out = from_foot_line(points)
+    up = out[:, 2] / np.maximum(np.linalg.norm(out, axis=1), 1e-9)
+    top, bottom = foot_tris(tris, labels, up > -0.4), foot_tris(tris, labels, up < 0.4) + len(points)
+    alone = [lineup.place_feet(model, piece, weights, *body) for piece in (top, bottom)]
+    on = [placed["foot_l"][1] if placed else 0.0 for placed in alone]
+    check(off(alone[0], near) < 0.004 and off(alone[1], far) < 0.004 and abs(on[0] - on[1]) < 0.02,
+          "rivals: either is found alone ({:.3f}, {:.3f} of the body's feet on it)".format(*on))
+    placed = lineup.place_feet(model, np.concatenate((top, bottom)), weights, *body)
+    check(off(placed, far) < 0.004, "rivals: of two places as good as each other, the one the feet stand on ({!s} mm)".format(
+        {part: np.round(1000.0 * shift, 1).tolist() for part, (shift, _on) in placed.items()}))
+    # Whole feet, the nearer pair 15 % thinner: it lays less of the body's feet on it.
+    whole = np.concatenate((foot_tris(tris, labels), foot_tris(tris, labels) + len(points)))
+    thin = points - 0.15 * from_foot_line(points)
+    placed = lineup.place_feet(np.concatenate((mirrored(thin, near), mirrored(points, far))), whole, weights, *body)
+    check(off(placed, far) < 0.004, "rivals: a place that lays clearly more of the body's feet on the model's wins")
+
+
+def test_feet_laid_on_the_bodys():
+    # A rig whose ankle bones sit 4 cm above its ankles: with the bones on the body's joints its feet hang 4 cm
+    # under the body's. Line Up lays them on the body's feet instead, and the shins end where that puts them.
+    scene = fresh()
+    joints = {joint: np.array(point) for joint, point in fixture.mirror(fixture.BODY_JOINTS).items()}
+    vertices, faces, weights, markers = fixture.build_humanoid(joints, fixture.VRC_BONES)
+    model = fixture.mesh_object("High Ankles", vertices, faces, weights)
+    rig = dict(joints)
+    for side in ("l", "r"):
+        rig["ankle_" + side] = joints["ankle_" + side] + np.array((0.0, 0.0, 0.04))
+    armature = fixture.armature_object("High Ankles Armature", rig, fixture.VRC_BONES,
+                                       fixture.bone_list(rig, fixture.VRC_BONES))
+    model.modifiers.new("Armature", 'ARMATURE').object = armature
+    model.parent = armature
+    plan = lineup.plan([model], armature, scene["body"], bpy.context.evaluated_depsgraph_get())
+    check(set(plan.feet) == set(lineup.FEET) and all(abs(shift[2] - 0.04) < 0.004 for shift, _on in plan.feet.values()),
+          "feet: the plan moves both up 4 cm ({!s} mm)".format(
+              {part: np.round(1000.0 * shift, 1).tolist() for part, (shift, _on) in plan.feet.items()}))
+    unstretched = lineup.plan([model], armature, scene["body"], bpy.context.evaluated_depsgraph_get(), stretch=False)
+    check(not unstretched.feet, "feet: not without Stretch Limbs")
+    subdivision = scene["body"].modifiers.new("Subdivision", 'SUBSURF')
+    blind = lineup.plan([model], armature, scene["body"], bpy.context.evaluated_depsgraph_get())
+    check(not blind.feet, "feet: not on a body whose modifiers add points, so that its weights don't say where its feet are")
+    scene["body"].modifiers.remove(subdivision)
+    fixture.select([model])
+    result = bpy.ops.magic_fit.line_up()
+    errors = fixture.marker_errors(model, markers, scene["body_joints"])
+    ankles = max(errors["ankle_l"], errors["ankle_r"])
+    others = max(error for joint, error in errors.items() if not joint.startswith("ankle"))
+    check(result == {'FINISHED'} and ankles < 0.004,
+          "feet: lined up, the model's ankles are on the body's (within {:s}, not 4 cm under)".format(mm(ankles)))
+    check(others < 1e-5, "feet: every other joint on the body's ({:s} at most)".format(mm(others)))
+
+
+# -----------------------------------------------------------------------------
 # Fit Shape
 
 def fit_scene(thickness, extra=None, name="Slim"):
@@ -1465,12 +1633,14 @@ def test_is_posed():
     bone.rotation_mode = 'QUATERNION'
 
     def one_by_one():
-        return any(not np.allclose(np.array(b.matrix_basis), np.identity(4), atol=1e-6) for b in armature.pose.bones)
+        return any(not np.allclose(np.array(b.matrix_basis), np.identity(4), atol=lineup.POSE_SLACK)
+                   for b in armature.pose.bones)
 
+    # An imported FBX leaves bones some 1e-5 off their rest position: that's rounding, not a pose.
     poses = [("rest", "location", (0.0, 0.0, 0.0)), ("moved", "location", (0.0, 0.01, 0.0)),
-             ("moved 0.5 um", "location", (5e-7, 0.0, 0.0)), ("moved 2 um", "location", (2e-6, 0.0, 0.0)),
+             ("moved 10 um", "location", (1e-5, 0.0, 0.0)), ("moved 0.2 mm", "location", (2e-4, 0.0, 0.0)),
              ("turned", "rotation_quaternion", (0.99, 0.1, 0.0, 0.0)), ("scaled", "scale", (1.0, 1.2, 1.0)),
-             ("scaled 1 + 5e-6", "scale", (1.0 + 5e-6, 1.0, 1.0)), ("scaled 1 + 2e-5", "scale", (1.0 + 2e-5, 1.0, 1.0))]
+             ("scaled 1 + 2e-5", "scale", (1.0 + 2e-5, 1.0, 1.0)), ("scaled 1 + 3e-4", "scale", (1.0 + 3e-4, 1.0, 1.0))]
     found = []
     for label, name, value in poses:
         rest = tuple(getattr(bone, name))
