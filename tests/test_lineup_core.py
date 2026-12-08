@@ -1263,6 +1263,34 @@ def test_fit_shape_thick():
               mm(np.median(gaps)), mm(np.median(gaps_before))))
 
 
+def test_fit_shape_feet_heading():
+    # A model like the body, a little slimmer, its feet turned 8° toes out about its ankles. Fit Shape fits its
+    # legs and hardly turns the feet back onto the body's (5° if it turned feet like other parts): a turn swings
+    # heels and soles sideways, and a shin that twists onto the body's calf would take its foot along.
+    scene, model, _markers, _first = fit_scene(0.9)
+    points = fixture.world_positions(model)
+    ankle = np.array(fixture.BODY_JOINTS["ankle_l"])
+    sides = [(points[:, 2] < ankle[2] + 0.02) & (points[:, 0] * side > 0.0) for side in (1.0, -1.0)]
+    for own, side in zip(sides, (1.0, -1.0)):
+        c, s = np.cos(np.radians(8.0) * side), np.sin(np.radians(8.0) * side)
+        pivot = ankle * (side, 1.0, 1.0)
+        points[own] = pivot + (points[own] - pivot) @ np.array(((c, -s, 0.0), (s, c, 0.0), (0.0, 0.0, 1.0))).T
+    model.data.vertices.foreach_set("co", (points - np.array(model.matrix_world.translation)).ravel())
+    model.data.update()
+    before = fixture.world_positions(model)
+    fixture.select([model])
+    result = bpy.ops.magic_fit.line_up()
+    after = fixture.world_positions(model)
+    turns = []
+    for own in sides:
+        # The turn in the rigid move closest to what happened to the foot (Kabsch).
+        u, _s, vt = np.linalg.svd((before[own] - before[own].mean(axis=0)).T @ (after[own] - after[own].mean(axis=0)))
+        rotation = (u @ np.diag((1.0, 1.0, np.sign(np.linalg.det(u @ vt)))) @ vt).T
+        turns.append(np.degrees(np.arctan2(rotation[1, 0], rotation[0, 0])))
+    check(result == {'FINISHED'} and np.allclose(before, points, atol=1e-6) and max(abs(turn) for turn in turns) < 2.5,
+          "fit: feet turned 8° out keep their heading ({:+.2f}°, {:+.2f}°)".format(*turns))
+
+
 def test_fit_shape_skirt():
     # A long skirt weighted to the hips and thighs hangs well off them. They thicken 18 % to fit the body, and
     # the skirt moves out about as far as their surface does (2 cm), not 18 % of its own width.
