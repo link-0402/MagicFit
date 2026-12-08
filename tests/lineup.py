@@ -475,10 +475,10 @@ def _prim(name, points, faces, at):
     return obj, (low + high) / 2.0
 
 
-def prims_from(body, regions, shared, out=0.003):
+def prims_from(body, regions, shared, out=0.003, turn=0.0):
     """A prim per region (name, vertex group names) of ``body``: its vertices in those groups (most weight),
-    ``out`` (m) out along their normals, at the point ``shared``. Returns (prim, the region's true centre)
-    each."""
+    ``out`` (m) out along their normals, turned ``turn`` degrees about Z (as a maker may upload a piece), at the
+    point ``shared``. Returns (prim, the region's true centre) each."""
     mesh = body.data
     count = len(mesh.vertices)
     co = np.empty(count * 3)
@@ -499,8 +499,17 @@ def prims_from(body, regions, shared, out=0.003):
         remap = {int(old): new for new, old in enumerate(keep)}
         faces = [tuple(remap[i] for i in poly.vertices) for poly in mesh.polygons
                  if all(i in remap for i in poly.vertices)]
-        result.append(_prim(name, points[keep], faces, shared))
+        piece = points[keep]
+        if turn:
+            middle = (piece.min(axis=0) + piece.max(axis=0)) / 2.0
+            piece = middle + (piece - middle) @ _turn_z(turn).T
+        result.append(_prim(name, piece, faces, shared))
     return result
+
+
+def _turn_z(degrees):
+    angle = np.radians(degrees)
+    return np.array(((np.cos(angle), -np.sin(angle), 0.0), (np.sin(angle), np.cos(angle), 0.0), (0.0, 0.0, 1.0)))
 
 
 def box_prim(name, size, shared):

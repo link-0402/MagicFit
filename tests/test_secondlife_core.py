@@ -411,16 +411,16 @@ def test_missing_body():
 # -----------------------------------------------------------------------------
 # Line Up runs Second Life imports
 
-def import_scene(names=("top", "skirt")):
+def import_scene(names=("top", "skirt"), turn=0.0):
     """A Second Life Body file, the FFXIV body as Line Up's target, and an import at one point: pieces cut
-    from a Second Life body (then removed), a board and the root prim. Returns (path, body, pieces, board,
-    root)."""
+    from a Second Life body (then removed, the pieces turned ``turn`` degrees about Z), a board and the root prim.
+    Returns (path, body, pieces, board, root)."""
     path = body_file()
     body, _skeleton, _joints = fixture.build_body()
     bpy.context.scene.magic_fit.target = body
     sl_body, rig, _sl_joints = fixture.build_second_life_body()
     regions = [(name, fixture.SL_REGIONS[name]) for name in names]
-    made = [prim for prim, _centre in fixture.prims_from(sl_body, regions, SHARED)]
+    made = [prim for prim, _centre in fixture.prims_from(sl_body, regions, SHARED, turn=turn)]
     for obj in (sl_body, rig):
         data = obj.data
         bpy.data.objects.remove(obj)
@@ -481,6 +481,8 @@ def test_line_up_import():
         check(sorted(result.placed) == sorted(obj.name for obj in made) and result.failed == ["Board"] and
               result.skipped == ["SL Root"], "line up: placed {!s}, not placed {!s}, skipped {!s}".format(
                   result.placed, result.failed, result.skipped))
+        check(result.turn == 0.0, "line up: pieces facing the Second Life body aren't turned ({:.0f}°)".format(
+            result.turn))
         for obj in made:
             gap = gap_to(body, obj)
             check(gap < 0.015, "line up: '{:s}' lies on the FFXIV body ({:.1f} mm median)".format(obj.name,
@@ -496,6 +498,24 @@ def test_line_up_import():
         check(bpy.ops.magic_fit.line_up() == {'FINISHED'}, "line up: the operator lines up an import")
     finally:
         with_setting(None)
+
+
+def test_line_up_turned():
+    # Firestorm doesn't export how a prim was turned where it was worn: pieces uploaded a quarter turn off (the Roxy
+    # Skirt, 2026-12-08) are turned back together to fit the Second Life body, then lined up as usual.
+    for turn in (90.0, -90.0):
+        path, body, made, board, root = import_scene(("top", "skirt", "boot_l"), turn=turn)
+        with_setting(path)
+        try:
+            result = secondlife.line_up(bpy.context, made + [board, root], body, False, True)
+            check(result.turn == -turn and sorted(result.placed) == sorted(obj.name for obj in made),
+                  "turned {:.0f}°: turned back {:.0f}°, placed {!s}".format(turn, result.turn, result.placed))
+            for obj in made:
+                gap = gap_to(body, obj)
+                check(gap < 0.015, "turned {:.0f}°: '{:s}' lies on the FFXIV body ({:.1f} mm median)".format(
+                    turn, obj.name, 1000.0 * gap))
+        finally:
+            with_setting(None)
 
 
 def test_line_up_joined():

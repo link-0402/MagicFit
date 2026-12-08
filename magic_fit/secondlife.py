@@ -3,10 +3,10 @@
 """Line Up for Second Life pieces: Firestorm's .dae exports, without rigging.
 
 Firestorm exports each prim's mesh filling the -0.5..0.5 cube; the Collada importer gives the object the prim's
-scale and a location that every piece of the export shares. So each piece has its true size and turn, but not
-its place on the body. Line Up loads the Second Life body the clothes were made for (an eBody devkit, set in the
-add-on's preferences), puts each piece on it by moving it only, and then lines that body up with the FFXIV
-body, the pieces along with it (see `line_up`).
+scale and a location that every piece of the export shares. So each piece has its true size, but not its place on
+the body, nor always its turn (see TURNS). Line Up loads the Second Life body the clothes were made for (an eBody
+devkit, set in the add-on's preferences), puts the pieces on it by turning them together about Z and moving each,
+and then lines that body up with the FFXIV body, the pieces along with it (see `line_up`).
 """
 
 import os
@@ -457,6 +457,49 @@ def place(points, body_points, body_normals, seed=0):
     return best
 
 
+# Firestorm writes each prim's node with its scale only, not how the prim was turned where it was worn, so a piece
+# comes in as its maker uploaded it. Most face Second Life's forward (+X), as the eBody does, but the Roxy Skirt's and
+# Sweater's pieces (2026-12-08) came in a quarter turn off: placed by moving only, the skirt hung 27 mm off the eBody
+# (4.6 mm turned), and Line Up carried it to the FFXIV body a quarter turn off. So an import is placed at each of TURNS
+# (degrees about Z) and keeps the turn its pieces fit best at (their costs weighted by vertices), 0 unless another costs
+# under 1 / TURN_CLEAR as much. Of 83 Firestorm exports on the eBody, 7 cost 8-51 times less at 90 (Roxy Skirt and
+# Sweater, Liasu Jeans and Top, kelsi capris and panties, Cheeky Distress Shorts); the others at most 2.3 times less at
+# any turn (a snake around the chest; every garment under 1.8). A quarter turn either way can tie (the Liasu Top: 90 and
+# -90 within 1 %), so the front of a turned top may face back. Trying four turns placed the storm skirt's 15 pieces 9 s
+# slower (its Line Up with Stretch Limbs and Fit Shape: 59 to 68 s).
+TURNS = (0.0, 90.0, -90.0, 180.0)
+TURN_CLEAR = 4.0
+
+
+def turn_about_z(degrees, centre):
+    """4x4 matrix turning ``degrees`` about the vertical through ``centre``."""
+    angle = np.radians(degrees)
+    matrix = np.eye(4)
+    matrix[:2, :2] = ((np.cos(angle), -np.sin(angle)), (np.sin(angle), np.cos(angle)))
+    matrix[:3, 3] = centre - matrix[:3, :3] @ centre
+    return matrix
+
+
+def place_import(spread, body_points, body_normals):
+    """Where the pieces of an import (``spread``: each one's points, world) sit on the body, all turned about Z by
+    the one of TURNS they fit best at (see TURN_CLEAR). Returns (degrees, the turn as a 4x4 matrix, the turned
+    points, a Placement each)."""
+    weights = np.array([len(where) for where in spread], dtype=np.float64)
+    every = np.concatenate(spread)
+    centre = (every.min(axis=0) + every.max(axis=0)) / 2.0
+    tried = []
+    for degrees in TURNS:
+        matrix = turn_about_z(degrees, centre)
+        turned = [lineup.apply_matrix(matrix, where) for where in spread]
+        placements = [place(where, body_points, body_normals) for where in turned]
+        cost = float(np.dot([placement.cost for placement in placements], weights) / weights.sum())
+        tried.append((cost, degrees, matrix, turned, placements))
+    best = min(tried, key=lambda attempt: attempt[0])
+    if TURN_CLEAR * best[0] >= tried[0][0]:
+        best = tried[0]
+    return best[1:]
+
+
 # -----------------------------------------------------------------------------
 # Lining up an import
 
@@ -595,7 +638,8 @@ class SecondLifeResult:
     (put at its torso), the root prims it ``skipped``, and Line Up's ``plan``. ``around``: the Second Life body's
     name when the pieces were carried from it to the body by shape; else ``not_around`` says why not ("" when it
     wasn't asked for). ``copies``: (name, name of the larger piece) of the pieces left as they were because they are
-    smaller copies of another (see COPY_SIZE)."""
+    smaller copies of another (see COPY_SIZE). ``turn``: degrees about Z the pieces were turned to fit the Second Life
+    body (see TURNS)."""
     placed: list
     failed: list
     skipped: list
@@ -603,6 +647,7 @@ class SecondLifeResult:
     around: str = ""
     not_around: str = ""
     copies: list = field(default_factory=list)
+    turn: float = 0.0
 
 
 def _surface(objects):
@@ -738,8 +783,9 @@ def plan_around(pieces, loaded, body, depsgraph, stretch):
 
 
 def line_up(context, meshes, body, stretch, fit, around=True):
-    """Line up the Second Life import ``meshes`` with ``body``: each piece put on the Second Life body by moving
-    it, then that body lined up with ``body`` and the pieces along with it (`lineup.plan`); with ``fit`` and
+    """Line up the Second Life import ``meshes`` with ``body``: the pieces put on the Second Life body, turned
+    together (`place_import`) and each moved, then that body lined up with ``body`` and the pieces along with it
+    (`lineup.plan`); with ``fit`` and
     ``around``, the pieces carried from that body to ``body`` by shape (`plan_around`; when that can't be done,
     lined up as without it). Root prims and smaller copies of other pieces (`smaller_copies`) stay as they are;
     pieces that can't be placed go to the torso and move with it. Returns a SecondLifeResult; raises SecondLifeError
@@ -771,10 +817,13 @@ def line_up(context, meshes, body, stretch, fit, around=True):
             groups = hands_only({name: column for name, column in groups.items() if name in deforming}, rig)
             torso = torso_centre(lineup.armature_rig(loaded.armature, rig=rig)[2])
             placed, failed = [], []
-            spread = [lineup.mesh_positions(obj) for obj in pieces]
+            turn, matrix, spread, placements = place_import([lineup.mesh_positions(obj) for obj in pieces], points,
+                                                            normals)
+            if turn:
+                for obj in pieces:
+                    obj.data.transform(Matrix(matrix.tolist()))
             middles = [(where.min(axis=0) + where.max(axis=0)) / 2.0 for where in spread]
-            placements = choose_together(middles, [place(where, points, normals) for where in spread],
-                                         [len(where) for where in spread])
+            placements = choose_together(middles, placements, [len(where) for where in spread])
             for obj, where, placement in zip(pieces, spread, placements):
                 if placement.ok:
                     offset = placement.offset
@@ -812,4 +861,4 @@ def line_up(context, meshes, body, stretch, fit, around=True):
     result.armature = None  # the Second Life rig is gone; its rest pose never moves
     return SecondLifeResult([obj.name for obj in placed], [obj.name for obj in failed],
                             [obj.name for obj in roots], result, around_name, not_around,
-                            [(obj.name, larger.name) for obj, larger in copies.items()])
+                            [(obj.name, larger.name) for obj, larger in copies.items()], turn)

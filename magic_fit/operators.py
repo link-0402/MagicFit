@@ -4841,7 +4841,10 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
             return {'CANCELLED'}
         count = len(done.placed) + len(done.failed)
         around = (done.around, "the Second Life Body") if done.around else None
-        self._report_lined_up(done.plan, "{:d} Second Life pieces".format(count), body, started, around)
+        what = "{:d} Second Life pieces".format(count)
+        if done.turn:
+            what += " (turned {:.0f}° to fit the Second Life Body)".format(done.turn)
+        self._report_lined_up(done.plan, what, body, started, around)
         if done.not_around:
             self.report({'WARNING'}, "Not fitted around the Second Life Body: {:s}".format(done.not_around))
         if done.failed:
