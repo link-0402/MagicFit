@@ -516,6 +516,12 @@ def test_line_up_turned():
                     turn, obj.name, 1000.0 * gap))
         finally:
             with_setting(None)
+    path, body, made, board, root = import_scene(turn=90.0)
+    with_setting(path)
+    try:
+        check(bpy.ops.magic_fit.line_up() == {'FINISHED'}, "turned: the operator lines up a turned import")
+    finally:
+        with_setting(None)
 
 
 def test_line_up_joined():
