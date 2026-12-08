@@ -1635,7 +1635,7 @@ FEET_STAND = 0.2
 FEET_SOLE = 0.5
 # The feet move only if at least this share of the body's feet then lies on them, this much more than where
 # the joints put them (feet that fit stay), and by at least FEET_LEAST (9 mm). What covers less doesn't say
-# where it belongs: an anklet or a hem isn't a foot, shoes without a foot, sock or stocking in them cover a
+# where it belongs by that: an anklet or a hem isn't a foot, shoes without a foot, sock or stocking in them cover a
 # third of a foot (0.29 to 0.39) as well standing on their soles as pushed up under their uppers or sunk into
 # them, and feet thinner or thicker than the body's lie on the most of it pushed against one side (which
 # gains them 0.12 at most; the stockinged feet of outfits cover 0.42 to 0.66 and gain 0.18 or more).
@@ -1655,7 +1655,7 @@ FEET_STANDING = 0.40
 # A foot stands on top of a closed shoe as well as in an open one. So a place counts only if the shoes hold
 # the feet there: if at least this share of the feet's skin that faces level or up lies on the model (a
 # strap, an upper, a heel's counter: 0.08 to 0.42 in the shoes measured, nothing on top of the closed shapes
-# of the tests). Socks hold feet too: those stay because the feet don't stand in them (FEET_STANDING).
+# of the tests). Socks hold feet too, but feet don't stand in them (FEET_STANDING): those go by FEET_SOCK.
 FEET_HELD = 0.03
 # Of those places the one worth the most wins, as above, but together with its neighbours up to FEET_LOOSE
 # (15 mm) either way. Front to back a shoe holds a foot loosely: what a place is worth is nearly the same along
@@ -1664,6 +1664,19 @@ FEET_HELD = 0.03
 # 12 mm on one. It lies 0 to 9 mm front to back from where a stocking in the same shoe puts the feet as a
 # rule, 14 mm at worst, the height within 5 mm.
 FEET_LOOSE = 0.035
+# What the feet don't stand in may be socks or stockings worn without shoes, made for feet posed another way
+# than the body's: they cover 0.27 to 0.40 of feet whose heels are raised up to the whole heel pose more or less
+# than theirs. Those go where the most of the feet lies on them after all, if at least FEET_SOCK of the feet's
+# soles does, not counting what lies on faces that face up (an insole: where feet stand, the rule above
+# decides), and as much of their skin that faces level or up. Socks reach 0.30 of both on feet half the heel
+# pose off theirs and 0.25 at three quarters; off by all of it they reach 0.22 and stay. An anklet, a cuff or a
+# hem reaches 0.15, feet thinner or thicker than the body's lie on it by their soles alone (0.05 of their tops),
+# and what's left of the soles of flat feet in heeled shoes beside their insoles is 0.17 at most.
+# A closed shoe with no insole to stand on reads like a sock, though: a flat forefoot lies in a high heel's
+# toe box as well (0.30), 6 to 7 cm in front of where the joints put the shoe, and the shin would lean after
+# it. Working the place out can lead that far, past the moves looked at (FEET_REACH: 5 cm front to back),
+# which a third of the feet isn't enough to go by; socks go 2 to 3 cm. So their place has to be in reach.
+FEET_SOCK = 0.25
 
 
 def _surface_samples(points, tris, spacing, most, normals=False):
@@ -1743,8 +1756,9 @@ def place_feet(points, tris, part_weights, body_points, body_tris, body_labels, 
     and when the move is too small to mean anything (FEET_LEAST). Where no move in reach (FEET_REACH) lays
     enough of them on it, shoes with no foot in them are placed by where the body's feet stand in them, not
     sideways (covered is then how much of what the foot stands on does; FEET_TREAD, FEET_STANDING,
-    FEET_HELD, FEET_LOOSE); anything else stays. A model's foot is what's weighted most to its foot bones, of
-    all its meshes together."""
+    FEET_HELD, FEET_LOOSE), and socks worn without shoes by that first move after all, if it's in reach and
+    lays enough of the feet's soles and tops alike on them (FEET_SOCK); anything else stays. A model's foot
+    is what's weighted most to its foot bones, of all its meshes together."""
     cell = FEET_CELL * size
     labels = np.argmax(part_weights, axis=1)
     sides = []
@@ -1821,10 +1835,11 @@ def place_feet(points, tris, part_weights, body_points, body_tris, body_labels, 
     # Per foot: how much of it lies on the model's after the move, and as they are.
     shares = covered(np.stack((shift, np.zeros(3))), "all")
     share, before = shares.mean(axis=0)
+    laid = {side["part"]: (shift @ side["mirror"], float(each)) for side, each in zip(sides, shares[:, 0])}
+    if np.linalg.norm(shift) < FEET_LEAST * size or share - before < FEET_GAIN:
+        laid = {}
     if share >= FEET_COVERED:
-        if np.linalg.norm(shift) < FEET_LEAST * size or share - before < FEET_GAIN:
-            return {}
-        return {side["part"]: (shift @ side["mirror"], float(each)) for side, each in zip(sides, shares[:, 0])}
+        return laid
 
     # Shoes with no foot in them: where the feet stand.
     for side in sides:
@@ -1850,7 +1865,12 @@ def place_feet(points, tris, part_weights, body_points, body_tris, body_labels, 
     standing = stood(places) * (covered(places, "top").mean(axis=0) >= FEET_HELD)
     most = float(standing.max())
     if most < FEET_STANDING or most - float(stood(np.zeros((1, 3)))[0]) < FEET_GAIN:
-        return {}
+        # Nothing the feet stand in. Socks go where the most of the feet lies on them, as worked out above,
+        # if that's in reach.
+        sole, top, under = (float(covered(shift[None], *what).mean())
+                            for what in (("sole",), ("top",), ("sole", "standing")))
+        within = (np.abs(shift) <= np.array(FEET_REACH) * size).all()
+        return laid if within and min(sole - under, top) >= FEET_SOCK else {}
     near = np.ones(2 * int(round(FEET_LOOSE * size / cell)) + 1)
     valued = np.convolve(np.where(standing > 0.0, worth(places), 0.0), near, mode="same")
     shift = places[int(np.argmax(np.where(standing > 0.0, valued, -1.0)))]

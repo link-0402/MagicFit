@@ -1199,6 +1199,50 @@ def test_place_shoes():
           "shoes: where the feet go in longer sandals doesn't hang on the points looked at ({:s} apart)".format(mm(apart)))
 
 
+def test_place_socks():
+    # Socks made for feet that point another way: the body's own feet, each turned 25° outward about its middle,
+    # 4 cm lower and a little off sideways and backward. A third of the body's feet lies on them at best, too
+    # little for feet as such, but of their soles and tops alike, and nothing of them faces up under the soles.
+    scene = fresh()
+    points, tris, labels, target, size, along = body_feet(scene)
+    weights = one_hot(labels)
+    body = (points, tris, labels, target, size)
+    offset = np.array((0.004, 0.008, -0.04))
+    turned = points.copy()
+    c, s = np.cos(np.radians(25.0)), np.sin(np.radians(25.0))
+    for part, way in (("foot_l", 1.0), ("foot_r", -1.0)):
+        mine = labels == lineup.PART_INDEX[part]
+        middle = 0.5 * (points[mine].min(axis=0) + points[mine].max(axis=0))
+        turned[mine] = middle + (points[mine] - middle) @ np.array(((c, way * s, 0.0), (-way * s, c, 0.0), (0.0, 0.0, 1.0)))
+    socks, moved = foot_tris(tris, labels), mirrored(turned, offset)
+
+    def off(placed):
+        return np.linalg.norm(placed["foot_l"][0] + offset) if set(placed) == set(lineup.FEET) else np.inf
+
+    placed = lineup.place_feet(moved, socks, weights, *body)
+    check(off(placed) < 0.012, "socks: socks made for feet that point another way go back on the feet (within {:s})".format(
+        mm(off(placed))))
+    if len(placed) == 2:
+        (left, on_left), (right, on_right) = placed["foot_l"], placed["foot_r"]
+        check(np.allclose(right, left * (-1.0, 1.0, 1.0)), "socks: the right one's move is the left's, mirrored")
+        check(lineup.FEET_SOCK < min(on_left, on_right) and max(on_left, on_right) < lineup.FEET_COVERED,
+              "socks: with less of the feet on them than feet take ({:.2f}, {:.2f})".format(on_left, on_right))
+    check(lineup.place_feet(turned, socks, weights, *body) == {}, "socks: socks on the feet stay")
+    # A third of the feet isn't enough to go by farther than feet are looked for (5 cm front to back).
+    check(lineup.place_feet(mirrored(turned, offset + (0.0, 0.055, 0.0)), socks, weights, *body) == {},
+          "socks: socks farther off front to back than feet are looked for stay")
+    # What's left of them above the instep covers too little of the feet.
+    check(lineup.place_feet(moved, foot_tris(tris, labels, along < 0.05), weights, *body) == {},
+          "socks: the half of a sock around the heel isn't one")
+    # Where they go doesn't hang on which points of the feet are looked at (the body's triangles in other orders).
+    random = np.random.default_rng(3)
+    picks = [placed] + [lineup.place_feet(moved, socks, weights, points, tris[random.permutation(len(tris))], labels,
+                                          target, size) for _run in range(3)]
+    apart = (max(np.linalg.norm(a["foot_l"][0] - b["foot_l"][0]) for a in picks for b in picks)
+             if all("foot_l" in pick for pick in picks) else np.inf)
+    check(apart < 0.008, "socks: where they go doesn't hang on the points looked at ({:s} apart)".format(mm(apart)))
+
+
 def test_feet_laid_on_the_bodys():
     # A rig whose ankle bones sit 4 cm above its ankles: with the bones on the body's joints its feet hang 4 cm
     # under the body's. Line Up lays them on the body's feet instead, and the shins end where that puts them.
