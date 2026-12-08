@@ -1103,10 +1103,10 @@ def test_place_feet():
     ring = foot_tris(tris, labels, along < 0.025)
     check(len(ring) > 20 and lineup.place_feet(mirrored(points, offset), ring, weights, *body) == {},
           "feet: an anklet isn't a foot ({:d} triangles)".format(len(ring)))
-    # Open shoes: what's under the feet, a quarter of the way round them.
+    # What's under the feet alone, a quarter of the way round them and facing down as a sock's sole does.
     under = foot_tris(tris, labels, -out[:, 2] > 0.57 * np.linalg.norm(out, axis=1))
     check(len(under) > 20 and lineup.place_feet(mirrored(points, offset), under, weights, *body) == {},
-          "feet: open shoes alone don't say where the feet belong ({:d} triangles)".format(len(under)))
+          "feet: the underside of a sole alone doesn't say where the feet belong ({:d} triangles)".format(len(under)))
 
 
 def test_place_feet_rivals():
@@ -1138,6 +1138,65 @@ def test_place_feet_rivals():
     thin = points - 0.15 * from_foot_line(points)
     placed = lineup.place_feet(np.concatenate((mirrored(thin, near), mirrored(points, far))), whole, weights, *body)
     check(off(placed, far) < 0.004, "rivals: a place that lays clearly more of the body's feet on the model's wins")
+
+
+def test_place_shoes():
+    # Sandals with no foot in them: insoles (what's under the body's feet, turned to face up) and a strap over
+    # each instep, 4 cm lower and a little off sideways and backward. Too little of a foot to lie on.
+    scene = fresh()
+    points, tris, labels, target, size, along = body_feet(scene)
+    weights = one_hot(labels)
+    body = (points, tris, labels, target, size)
+    offset = np.array((0.004, 0.008, -0.04))
+    out = from_foot_line(points)
+    up = out[:, 2] / np.maximum(np.linalg.norm(out, axis=1), 1e-9)
+    under = foot_tris(tris, labels, up < -0.57)
+    insole = under[:, ::-1]
+    sandal = np.concatenate((insole, foot_tris(tris, labels, (along > 0.03) & (along < 0.07) & (up > 0.3))))
+    moved = mirrored(points, offset)
+
+    def off(placed):
+        """How far the left shoe ends from where the body's foot stands in it, front to back and in height."""
+        return np.linalg.norm((placed["foot_l"][0] + offset)[1:]) if "foot_l" in placed else np.inf
+
+    placed = lineup.place_feet(moved, sandal, weights, *body)
+    check(set(placed) == set(lineup.FEET) and off(placed) < 0.004,
+          "shoes: sandals are moved to where the body's feet stand in them ({!s} mm)".format(
+              {part: np.round(1000.0 * shift, 1).tolist() for part, (shift, _on) in placed.items()}))
+    if len(placed) == 2:
+        (left, on_left), (right, on_right) = placed["foot_l"], placed["foot_r"]
+        check(abs(left[0]) < 1e-9 and np.allclose(right, left * (-1.0, 1.0, 1.0)),
+              "shoes: not sideways, the right one's move the left's mirrored")
+        check(min(on_left, on_right) > 0.5, "shoes: the feet then stand in them ({:.2f}, {:.2f})".format(on_left, on_right))
+    check(lineup.place_feet(points, sandal, weights, *body) == {}, "shoes: sandals the feet stand in stay")
+    # Platforms: the same with an underside 3 cm lower, facing down.
+    platform = np.concatenate((sandal, under + len(points)))
+    raised = lineup.place_feet(np.concatenate((moved, moved - (0.0, 0.0, 0.03))), platform,
+                               np.concatenate((weights, weights)), *body)
+    check(off(raised) < 0.004, "shoes: the feet stand on a platform's top, not in it")
+    # Nothing over the feet: they'd stand on top of a closed shoe as well as in an open one.
+    check(lineup.place_feet(moved, insole, weights, *body) == {}, "shoes: insoles with nothing over the feet stay")
+    for by, lower in ((0.35, 0.06), (1.0, 0.0), (1.0, 0.06)):
+        closed = mirrored(points + by * out, (0.0, 0.0, -lower))
+        check(lineup.place_feet(closed, foot_tris(tris, labels), weights, *body) == {},
+              "shoes: the feet don't stand on top of closed shoes {:.0f} % thicker, {:.0f} cm lower".format(
+                  100.0 * by, 100.0 * lower))
+    tops = foot_tris(tris, labels, up > 0.57)
+    check(lineup.place_feet(mirrored(points, (0.0, 0.0, -0.06)), tops, weights, *body) == {},
+          "shoes: nor on uppers without soles")
+    # Sandals a third longer hold the feet loosely: what a place is worth alone is nearly the same along a
+    # stretch of them. Where the feet go doesn't hang on which points of them are looked at (the body's
+    # triangles in other orders).
+    feet = np.isin(labels, [lineup.PART_INDEX[part] for part in lineup.FEET])
+    middle = 0.5 * (points[feet, 1].min() + points[feet, 1].max())
+    long = mirrored(points * (1.0, 1.3, 1.0) - (0.0, 0.3 * middle, 0.0), offset)
+    random = np.random.default_rng(3)
+    orders = [np.arange(len(tris))] + [random.permutation(len(tris)) for _run in range(4)]
+    picks = [lineup.place_feet(long, sandal, weights, points, tris[order], labels, target, size) for order in orders]
+    apart = (max(np.linalg.norm(a["foot_l"][0] - b["foot_l"][0]) for a in picks for b in picks)
+             if all("foot_l" in pick for pick in picks) else np.inf)
+    check(apart < 0.003,
+          "shoes: where the feet go in longer sandals doesn't hang on the points looked at ({:s} apart)".format(mm(apart)))
 
 
 def test_feet_laid_on_the_bodys():

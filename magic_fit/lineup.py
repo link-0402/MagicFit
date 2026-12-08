@@ -1636,12 +1636,33 @@ FEET_SOLE = 0.5
 # The feet move only if at least this share of the body's feet then lies on them, this much more than where
 # the joints put them (feet that fit stay), and by at least FEET_LEAST (9 mm). What covers less doesn't say
 # where it belongs: an anklet or a hem isn't a foot, shoes without a foot, sock or stocking in them cover a
-# third of a foot (0.31 to 0.37) as well standing on their soles as pushed up under their uppers or sunk into
+# third of a foot (0.29 to 0.39) as well standing on their soles as pushed up under their uppers or sunk into
 # them, and feet thinner or thicker than the body's lie on the most of it pushed against one side (which
 # gains them 0.12 at most; the stockinged feet of outfits cover 0.42 to 0.66 and gain 0.18 or more).
 FEET_COVERED = 0.40
 FEET_GAIN = 0.15
 FEET_LEAST = 0.02
+# Shoes are placed by where the feet stand in them instead, when nothing covers FEET_COVERED. A foot stands on
+# the lowest FEET_TREAD (15 mm) of its sole: the ball and toes in a heeled pose, most of the sole flat. At
+# every place front to back the feet go to the height where the most of that lies on faces of the model that
+# face up (an insole, the top of a platform: more than 30° up by the way its triangles wind). Nothing moves
+# sideways: the joints put shoes within 7 mm there, and an empty shoe doesn't say more. It takes FEET_STANDING
+# of it standing at the best of those places (shoes: 0.60 to 0.73, under flat feet in high heels 0.36; socks
+# and fishnets without shoes: 0.30 at most), FEET_GAIN more than stands as they are.
+FEET_TREAD = 0.035
+FEET_STANDING = 0.40
+# A foot stands on top of a closed shoe as well as in an open one. So a place counts only if the shoes hold
+# the feet there: if at least this share of the feet's skin that faces level or up lies on the model (a
+# strap, an upper, a heel's counter: 0.08 to 0.42 in the shoes measured, nothing on top of the closed shapes
+# of the tests). Socks hold feet too: those stay because the feet don't stand in them (FEET_STANDING).
+FEET_HELD = 0.03
+# Of those places the one worth the most wins, as above, but together with its neighbours up to FEET_LOOSE
+# (15 mm) either way. Front to back a shoe holds a foot loosely: what a place is worth is nearly the same along
+# a stretch of them, sometimes at a rival elsewhere too, and which is best by a hair changes with the points
+# looked at (by 2 and 6 cm on two shoes of nineteen). The middle of where the feet fit doesn't: 2 to 6 mm,
+# 12 mm on one. It lies 0 to 9 mm front to back from where a stocking in the same shoe puts the feet as a
+# rule, 14 mm at worst, the height within 5 mm.
+FEET_LOOSE = 0.035
 
 
 def _surface_samples(points, tris, spacing, most, normals=False):
@@ -1717,9 +1738,11 @@ def place_feet(points, tris, part_weights, body_points, body_tris, body_labels, 
     joints ``target``, its torso length ``size``). Returns foot -> (shift, covered): the move of the model's
     foot, the second foot's being the first's mirrored, and how much of the body's foot then lies on it (0 to
     1, see FEET_CLOSE). It's the move that lays the most of them on it, their soles counting more
-    (FEET_STAND). Empty when no move in reach (FEET_REACH) lays enough of the body's feet on the
-    model's (FEET_COVERED) or clearly more than lies on them as they are (FEET_GAIN), and when the move is
-    too small to mean anything (FEET_LEAST). A model's foot is what's weighted most to its foot bones, of
+    (FEET_STAND). Empty when the feet lie on the model's (FEET_COVERED) no more than as they are (FEET_GAIN),
+    and when the move is too small to mean anything (FEET_LEAST). Where no move in reach (FEET_REACH) lays
+    enough of them on it, shoes with no foot in them are placed by where the body's feet stand in them, not
+    sideways (covered is then how much of what the foot stands on does; FEET_TREAD, FEET_STANDING,
+    FEET_HELD, FEET_LOOSE); anything else stays. A model's foot is what's weighted most to its foot bones, of
     all its meshes together."""
     cell = FEET_CELL * size
     labels = np.argmax(part_weights, axis=1)
@@ -1741,18 +1764,20 @@ def place_feet(points, tris, part_weights, body_points, body_tris, body_labels, 
             across /= max(np.linalg.norm(across), 1e-12)
             mirror -= 2.0 * np.outer(across, across)
         sole = foot[out[:, 2] < -FEET_SOLE]
-        sides.append({"part": part, "mirror": mirror, "lying": _lying_on(points, own, foot, size),
-                      "all": foot, "few": _evenly(foot, FEET_COARSE), "sole": sole if len(sole) else foot})
+        sides.append({"part": part, "mirror": mirror, "own": own, "lying": _lying_on(points, own, foot, size),
+                      "all": foot, "few": _evenly(foot, FEET_COARSE), "sole": sole if len(sole) else foot,
+                      "top": foot[out[:, 2] > 0.0]})
     if not sides:
         return {}
 
-    def covered(shifts, what):
+    def covered(shifts, what, on="lying"):
         """For each foot (a row) and each of ``shifts`` (moves of the first foot): how much of its points
-        ``what`` lies on the model's foot once that has moved."""
+        ``what`` lies on the model's foot once that has moved (``on`` "standing": on its faces that face
+        up)."""
         rows = []
         for side in sides:
             chunks = np.array_split(shifts @ side["mirror"], max(len(shifts) // 512, 1))
-            rows.append(np.concatenate([side["lying"](side[what][None] - chunk[:, None]).mean(axis=1)
+            rows.append(np.concatenate([side[on](side[what][None] - chunk[:, None]).mean(axis=1)
                                         for chunk in chunks]))
         return np.array(rows)
 
@@ -1760,6 +1785,20 @@ def place_feet(points, tris, part_weights, body_points, body_tris, body_labels, 
         """What each of ``shifts`` is worth: how much of the feet then lies on the model's, and FEET_STAND
         times how much of their soles."""
         return (covered(shifts, "all") + FEET_STAND * covered(shifts, "sole")).mean(axis=0)
+
+    def climb(value, shift, ways):
+        """From ``shift`` to the best move near it by ``value``: by steps of a cell along ``ways``, halved
+        whenever none makes it better, down to a quarter. Returns (its value, the move)."""
+        step, most = cell, float(value(shift[None])[0])
+        while step >= cell / 4.0:
+            shifts = shift + ways * step
+            found = value(shifts)
+            top = int(np.argmax(found))
+            if found[top] > most + 1e-9:
+                most, shift = float(found[top]), shifts[top]
+            else:
+                step /= 2.0
+        return most, shift
 
     # The first pass: every move by whole cells, two at a time, with a few points of each foot.
     steps = np.ceil(np.array(FEET_REACH) * size / cell).astype(np.int64)
@@ -1774,27 +1813,49 @@ def place_feet(points, tris, part_weights, body_points, body_tris, body_labels, 
         if shares[start] <= 0.0 or shares[start] < rival:
             break
         shares[np.abs(grid - grid[start]).max(axis=1) <= FEET_APART * size] = -1.0
-        # From the first pass's move to the best one near it: by steps of a cell, halved whenever none makes it
-        # better, down to a quarter.
-        shift, step = grid[start], cell
-        most = float(worth(shift[None])[0])
-        while step >= cell / 4.0:
-            shifts = shift + neighbours * step
-            found = worth(shifts)
-            top = int(np.argmax(found))
-            if found[top] > most + 1e-9:
-                most, shift = float(found[top]), shifts[top]
-            else:
-                step /= 2.0
-        peaks.append((most, shift))
+        peaks.append(climb(worth, grid[start], neighbours))
     if not peaks:
         return {}
     _most, shift = max(peaks, key=lambda peak: peak[0])
     # Per foot: how much of it lies on the model's after the move, and as they are.
     shares = covered(np.stack((shift, np.zeros(3))), "all")
     share, before = shares.mean(axis=0)
-    if np.linalg.norm(shift) < FEET_LEAST * size or share < FEET_COVERED or share - before < FEET_GAIN:
+    if share >= FEET_COVERED:
+        if np.linalg.norm(shift) < FEET_LEAST * size or share - before < FEET_GAIN:
+            return {}
+        return {side["part"]: (shift @ side["mirror"], float(each)) for side, each in zip(sides, shares[:, 0])}
+
+    # Shoes with no foot in them: where the feet stand.
+    for side in sides:
+        a, b, c = (points[side["own"][:, k]] for k in range(3))
+        facing = np.cross(b - a, c - a)
+        up = side["own"][facing[:, 2] > FEET_SOLE * np.linalg.norm(facing, axis=1)]
+        side["standing"] = _lying_on(points, up, side["all"], size)
+        side["tread"] = side["sole"][side["sole"][:, 2] <= side["sole"][:, 2].min() + FEET_TREAD * size]
+
+    def stood(shifts):
+        """How much of what the feet stand on lies on faces of the model that face up, for each of ``shifts``."""
+        return covered(shifts, "tread", "standing").mean(axis=0)
+
+    # Places front to back (rows), a cell apart, and heights (columns), two apart, none sideways: at every
+    # place the height the feet stand best at, worked out to a quarter of a cell.
+    ahead = np.arange(-steps[1], steps[1] + 1) * cell
+    above = np.arange(-(steps[2] // 2) * 2, steps[2] + 1, 2) * cell
+    line = np.stack(np.meshgrid((0.0,), ahead, above, indexing="ij"), axis=-1)[0]
+    heights = np.argmax(stood(line.reshape(-1, 3)).reshape(line.shape[:2]), axis=1)
+    upward = np.array(((0.0, 0.0, -1.0), (0.0, 0.0, 1.0)))
+    places = np.array([climb(stood, place, upward)[1] for place in line[np.arange(len(line)), heights]])
+    # Places where the model doesn't hold the feet at that height don't count.
+    standing = stood(places) * (covered(places, "top").mean(axis=0) >= FEET_HELD)
+    most = float(standing.max())
+    if most < FEET_STANDING or most - float(stood(np.zeros((1, 3)))[0]) < FEET_GAIN:
         return {}
+    near = np.ones(2 * int(round(FEET_LOOSE * size / cell)) + 1)
+    valued = np.convolve(np.where(standing > 0.0, worth(places), 0.0), near, mode="same")
+    shift = places[int(np.argmax(np.where(standing > 0.0, valued, -1.0)))]
+    if np.linalg.norm(shift) < FEET_LEAST * size:
+        return {}
+    shares = covered(shift[None], "tread", "standing")
     return {side["part"]: (shift @ side["mirror"], float(each)) for side, each in zip(sides, shares[:, 0])}
 
 
