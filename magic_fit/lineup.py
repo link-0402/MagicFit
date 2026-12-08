@@ -1647,8 +1647,9 @@ FEET_LEAST = 0.02
 # every place front to back the feet go to the height where the most of that lies on faces of the model that
 # face up (an insole, the top of a platform: more than 30° up by the way its triangles wind). Nothing moves
 # sideways: the joints put shoes within 7 mm there, and an empty shoe doesn't say more. It takes FEET_STANDING
-# of it standing at the best of those places (shoes: 0.60 to 0.73, under flat feet in high heels 0.36; socks
-# and fishnets without shoes: 0.30 at most), FEET_GAIN more than stands as they are.
+# of it standing at the best of those places, FEET_GAIN more than stands as they are: heeled shoes reach 0.53
+# to 0.73 under feet raised to a quarter of the Mannequin's heel pose or more and 0.31 to 0.43 under flat
+# feet, where they mostly stay; socks and fishnets without shoes 0.30 at most.
 FEET_TREAD = 0.035
 FEET_STANDING = 0.40
 # A foot stands on top of a closed shoe as well as in an open one. So a place counts only if the shoes hold
