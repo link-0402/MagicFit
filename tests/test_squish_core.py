@@ -312,6 +312,57 @@ def test_layers():
     check(off < 2e-5, "and goes in with the skin, between the two (off by {:.3f} mm)".format(off * 1000))
 
 
+def lined(half=0.05, step=0.006):
+    """Clothing of two layers on the hill, a lining 1 mm over it and a shell 3 mm over it, sewn together along
+    their rim: positions and triangles, the lining's vertices first."""
+    lining, shell = square(half, step, 0.001), square(half, step, 0.003)
+    count = len(lining[0])
+    side = round(count ** 0.5)
+    index = np.arange(count).reshape(side, side)
+    rim = np.concatenate((index[0, :-1], index[:-1, -1], index[-1, :0:-1], index[:0:-1, 0]))
+    a, b = rim, np.roll(rim, -1)
+    sewn = np.concatenate((np.stack((a, b, b + count), axis=1), np.stack((a, b + count, a + count), axis=1)))
+    co, tris = joined(lining, shell)
+    return co, np.concatenate((tris, sewn))
+
+
+def test_layers_sewn_together():
+    # One vertex of one layer selected, 2 cm from the rim: along the mesh the other layer lies farther off (around
+    # the rim), so proportional editing takes it less far than the layer over or under it.
+    body, cloth = skin(), lined()
+    n, count = len(body[0]), len(cloth[0]) // 2
+    at = np.argmin(np.linalg.norm(cloth[0][:count, :2] - [-0.03, 0.0], axis=1))
+    depth = 2.0 * PRESS
+    for label, first, options, control in (
+            ("the shell pressed", count, dict(press=True), np.array([depth, 0.0, 0.0])),
+            ("the shell moved", count, {}, 2.0 * DOWN),
+            ("the lining pressed", 0, dict(press=True), np.array([depth, 0.0, 0.0])),
+    ):
+        selected = np.zeros(n + 2 * count, dtype=bool)
+        selected[n + first + at] = True
+        move, n, co = squished(body, cloth, selected, proportional_size=0.06, **options)
+        share = move.move.share[n:].reshape(2, count)
+        check(np.abs(share[1] - share[0]).max() > 0.5 and share.max(axis=1).min() > 0.5,
+              "{}: along the mesh, the other layer takes up to {:.2f} less of the move".format(
+                  label, np.abs(share[1] - share[0]).max()))
+        went = moved(move, n, co, control)[:, 2]
+        lining, shell = (move.positions(control, np.arange(n, len(co))) - co[n:])[:, 2].reshape(2, count)
+        apart = np.abs(shell - lining).max()
+        # At the rim near the selection, the falloff still takes the lining a little less far: it lies 2 mm farther.
+        check(apart < 0.001, "the lining goes with the shell over it, in or out ({:.2f} mm apart at most, with 2 mm "
+              "between them and {:.0f} mm pressed)".format(apart * 1000, depth * 1000))
+        # As far as the skin around each of the lining's vertices does.
+        off = 0.0
+        for point, layer in zip(co[n:n + count], lining):
+            around = went[np.linalg.norm(co[:n, :2] - point[:2], axis=1) < 1.5 * STEP]
+            off = max(off, around.min() - layer, layer - around.max())
+        check(off < 0.0005, "and the skin with the lining, so nothing runs through anything (off by {:.2f} mm, with "
+              "1 mm between them)".format(max(off, 0.0) * 1000))
+        check(max(shell.min(), lining.min()) < -0.9 * depth and min(shell.max(), lining.max()) > 0.0005,
+              "under the selection they go in all the way, beyond the falloff out with the bulge ({:.1f} mm)".format(
+                  shell.max() * 1000))
+
+
 def test_other_side_untouched():
     top = skin(0.15)
     bottom_co = top[0] - [0.0, 0.0, 0.02]
@@ -419,6 +470,20 @@ def test_facing_skin_untouched():
     check(np.abs(went[:half]).max() > 0.004 and np.abs(went[half:]).max() == 0.0,
           "skin that faces the clothing from the other side (the other thigh) is left alone (it moves {:.2f} mm)".format(
               np.abs(went[half:]).max() * 1000))
+
+
+def test_clothing_around_another_part():
+    # A finger in a glove, 25 mm in front of the ball: the ball's skin looks at the glove's near side from the other
+    # side, and the glove's far side, which faces the ball's way, lies behind the finger.
+    body, (finger, finger_tris) = ball(), ball(0.0075, 16)
+    middle = np.array([0.0, -0.1325, 0.0])
+    glove = (finger * (0.0075 + GAP) / 0.0075 + middle, finger_tris)
+    move, n, co = squished(joined(body, (finger + middle, finger_tris)), glove)
+    went = moved(move, n, co, np.array([0.0, PRESS, 0.0]))
+    half = len(body[0])
+    check(np.abs(went[half:]).max() > 0.004 and np.abs(went[:half]).max() == 0.0,
+          "clothing all around another part (a gloved finger) moves that part's skin only ({:.2f} mm on the "
+          "ball)".format(np.abs(went[:half]).max() * 1000))
 
 
 def test_volume_of_a_closed_body():

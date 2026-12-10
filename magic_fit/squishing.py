@@ -47,6 +47,10 @@ MIN_FACING = 0.1
 
 # Clothing this far inside the skin (clipping already, or with a nipple poking through) still lies over it.
 COVER_INSIDE = 0.005
+# Up to this many layers of clothing over a skin vertex are looked at, each at least this far past the one before
+# (see `_Cover`).
+LAYERS = 16
+LAYER_STEP = 1e-5
 # Skin held at least this firmly goes with the clothing all the way; skin held less firmly is pulled towards
 # that, `PULL` times as hard as its neighbours hold it where it is half held (see `SquishMove._respond`).
 FIRM = 0.95
@@ -183,7 +187,11 @@ class _Cover:
     the clothing's own skin (the far side of an arm) is left alone. So is skin that looks at the clothing from
     the other side (the other thigh, the other breast): ``cloth_facing`` is the normal of the skin each clothing
     vertex lies on, and clothing on skin that faces away from a vertex's own normal isn't that vertex's.
-    Clothing that doesn't move isn't in the way of clothing that does, under it or over it.
+    Clothing that doesn't move isn't in the way of clothing that does, under it or over it. Where several layers
+    that move lie over a vertex (a lining under its shell, which proportional editing takes less far when they are
+    joined only at the rim), the one that takes the most of the move counts: the skin goes with it, and the layers
+    under it ride on the skin, so none is run through. Only the layers up to the first that lies on skin facing the
+    other way are looked at: what lies beyond is the far side of another part.
 
     Skin whose normal passes the clothing by less than the skin's own edges are long (beside the clothing's
     edge, or either side of a string that lies between two rows of vertices) is held to the move less and less
@@ -223,45 +231,61 @@ class _Cover:
         find, cast = tree.find_nearest, tree.ray_cast
         normals = self.normals[near]
         origins = points[near] - COVER_INSIDE * normals
-        # Per vertex: the clothing's closest point, and the one its normal runs into.
-        location = np.zeros((2, len(near), 3))
-        index = np.full((2, len(near)), -1, dtype=np.int64)
-        gap = np.zeros(len(near))
+        # Per vertex: the clothing's closest point, and every layer of it its normal runs into.
+        location = np.zeros((len(near), 3))
+        index = np.full(len(near), -1, dtype=np.int64)
+        over, layer, layer_at, layer_gap = [], [], [], []
         for k, (point, origin, normal) in enumerate(zip(points[near].tolist(), origins.tolist(), normals.tolist())):
             hit, _normal, tri, _distance = find(point, reach)
             if hit is None:
                 continue
-            location[0, k] = hit
-            index[0, k] = tri
-            hit, _normal, tri, distance = cast(origin, normal, reach + COVER_INSIDE)
-            if hit is not None:
-                location[1, k] = hit
-                index[1, k] = tri
-                gap[k] = max(distance - COVER_INSIDE, 0.0)
-        found = index[0] >= 0
-        near, location, index, gap = near[found], location[:, found], index[:, found], gap[found]
-        if not len(near):
+            location[k] = hit
+            index[k] = tri
+            gone = 0.0
+            for _ in range(LAYERS):
+                start = [origin[axis] + gone * normal[axis] for axis in range(3)]
+                hit, _normal, tri, distance = cast(start, normal, reach + COVER_INSIDE - gone)
+                if hit is None:
+                    break
+                over.append(k)
+                layer.append(tri)
+                layer_at.append(hit)
+                layer_gap.append(max(gone + distance - COVER_INSIDE, 0.0))
+                gone += distance + LAYER_STEP
+        found = index >= 0
+        if not found.any():
             return amount, hold
 
-        def taken(which, distance):
+        def taken(location, index, normals, distance):
             # How much of the move the clothing at these points passes on, by how far off it is: nothing where
-            # it lies on skin that faces the other way.
-            corners = tris[np.maximum(index[which], 0)]
-            bary = _barycentric(location[which], *(self.cloth_co[corners[:, k]] for k in range(3)))
+            # it lies on skin that faces the other way. Returns that, and whether it faces these vertices' way.
+            corners = tris[index]
+            bary = _barycentric(location, *(self.cloth_co[corners[:, k]] for k in range(3)))
             share = np.einsum("nk,nk->n", bary, cloth_share[corners])
-            share[np.einsum("nk,nkj,nj->n", bary, self.cloth_facing[corners], normals[found]) < 0.0] = 0.0
-            return share * (1.0 - smoothstep((distance - self.max_gap) / self.max_gap))
+            facing = np.einsum("nk,nkj,nj->n", bary, self.cloth_facing[corners], normals) >= 0.0
+            return facing * share * (1.0 - smoothstep((distance - self.max_gap) / self.max_gap)), facing
 
+        # Of the layers over a vertex, the one that takes the most of the move counts: the skin goes with it, and
+        # so do the layers under it, which ride on the skin. Clothing on skin that faces the other way lies on
+        # another part (a gloved finger held near the thigh), and so does all that lies beyond it.
+        along = np.zeros(len(near))
+        if over:
+            over = np.array(over)
+            share, facing = taken(np.array(layer_at), np.array(layer), normals[over], np.array(layer_gap))
+            order = np.arange(len(over))
+            beyond = np.full(len(near), len(over))
+            np.minimum.at(beyond, over[~facing], order[~facing])
+            np.maximum.at(along, over, share * (order < beyond[over]))
+        near, location, index, normals, along = near[found], location[found], index[found], normals[found], along[found]
         # The closest point lies over the vertex by how far it is along the vertex's normal, and beside it by
         # the rest. Clothing behind the skin belongs to the far side of something thin.
-        offset = location[0] - points[near]
+        offset = location - points[near]
         distance = np.linalg.norm(offset, axis=1)
-        height = np.einsum("ij,ij->i", offset, normals[found])
-        beside = np.linalg.norm(offset - height[:, None] * normals[found], axis=1)
+        height = np.einsum("ij,ij->i", offset, normals)
+        beside = np.linalg.norm(offset - height[:, None] * normals, axis=1)
         edge = np.clip(1.0 - beside / np.maximum(self._spacing[near], 1e-30), 0.0, 1.0)
         edge[height < -COVER_INSIDE] = 0.0
-        closest = taken(0, distance)
-        along = np.where(index[1] >= 0, taken(1, gap), 0.0)
+        closest = taken(location, index, normals, distance)[0]
         under = along > 0.0
         amount[near] = np.where(under, np.maximum(along, np.where(edge >= 1.0, closest, 0.0)), closest)
         hold[near] = np.where(under, 1.0, edge)
