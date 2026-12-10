@@ -7,7 +7,8 @@ measured the same way for any checkout of Magic Fit, so two runs compare (tools/
 - ``--checkout``: the Magic Fit whose planner runs (default: this repository). Its `magic_fit` is imported before
   this repository's tools; the run stops when `magic_fit` comes from elsewhere. A checkout without `hairlanes` gets
   this repository's (loaded into its `magic_fit`) for the areas.
-- ``--counts``: back, ponytail, left, right and bangs chains (`hairrig.ChainCounts`), split on "-", "," or spaces.
+- ``--counts``: back, ponytail, left, right and bangs chains, and optionally bun chains (`hairrig.ChainCounts`; a
+  checkout without Bun Chains takes five), split on "-", "," or spaces.
   ``--detect``: as the panel's Detect button, the counts `hairrig.detect_counts` proposes, the rest as set.
   ``--ponytail``: Hair Type Ponytail.
 - Hairs: each ``--npz`` (world space ``co``, ``tris`` and ``race``), then maeve and briar (the real test hairs of
@@ -21,11 +22,11 @@ measured the same way for any checkout of Magic Fit, so two runs compare (tools/
 (hanging area per area, `hairlanes.areas`), ``hanging_area``, ``far_area`` (hanging area beyond FAR_HAIR of every
 chain's line), ``moved`` and ``lifted`` (the chains' check moves, `hairrig.ChainPlan`; 0 where it has none), ``time``
 (seconds, Detect included) and ``chains``, each with ``kind``, ``area`` (back, ponytail, left, right or bangs: by the
-area most of its hanging hair is in), ``sheet``, ``order``, ``bones``, ``length`` (of its line), ``bend`` (the
-sharpest between two bones, degrees), ``off_own`` and ``off_any`` (the farthest of its joints and tip from its own
-hair and from any hanging hair), ``moved``, ``lifted`` and ``joints`` (model space, the tip last). Areas are hanging
-`hairing.vertex_areas` (m²) over the mesh as loaded. The keys are those of the 2026-11-14 counts runs
-(bench_data/hair_runs/2026-11-14-counts), so those still compare.
+area most of its hanging hair is in; bun for a bun chain), ``sheet``, ``order``, ``bones``, ``length`` (of its line),
+``bend`` (the sharpest between two bones, degrees), ``off_own`` and ``off_any`` (the farthest of its joints and tip
+from its own hair and from any hanging hair), ``moved``, ``lifted`` and ``joints`` (model space, the tip last). Areas
+are hanging `hairing.vertex_areas` (m²) over the mesh as loaded. The keys are those of the 2026-11-14 counts runs
+(bench_data/hair_runs/2026-11-14-counts), so those still compare; ``asked`` has "bun" only with a sixth count.
 """
 
 import argparse
@@ -71,8 +72,8 @@ def arguments():
     parser.add_argument("--no-corpus", action="store_true")
     args = parser.parse_args(argv)
     counts = [part for part in re.split(r"[-,\s]+", args.counts.strip()) if part]
-    if len(counts) != 5 or not all(part.isdigit() for part in counts):
-        parser.error("--counts needs five whole numbers (back, ponytail, left, right, bangs)")
+    if len(counts) not in (5, 6) or not all(part.isdigit() for part in counts):
+        parser.error("--counts needs five or six whole numbers (back, ponytail, left, right, bangs[, buns])")
     args.counts = [int(part) for part in counts]
     return args
 
@@ -241,14 +242,17 @@ def measure(label, race, points, tris):
     made = {}
     for record in records:
         made[record["area"]] = made.get(record["area"], 0) + 1
+    asked = {TAIL: counts.ponytail if ARGS.ponytail else counts.back, "left": counts.left, "right": counts.right,
+             "bangs": counts.bangs}
+    if len(ARGS.counts) > 5:
+        asked["bun"] = ARGS.counts[5]
     hanging_area = float(weight.sum())
     far_area = hanging_area
     if lines and len(hanging):
         far_area = float(hair.area[segment_distances(hanging, lines) > FAR_HAIR].sum())
     result = dict(
         race=race, vertices=len(points), cap=float(cap), short=bool(short),
-        asked={TAIL: counts.ponytail if ARGS.ponytail else counts.back, "left": counts.left, "right": counts.right,
-               "bangs": counts.bangs},
+        asked=asked,
         made=made, masses=masses, hanging_area=hanging_area, far_area=far_area,
         moved=sum(record["moved"] for record in records), lifted=sum(record["lifted"] for record in records),
         time=took, chains=records)

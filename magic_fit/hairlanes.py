@@ -81,12 +81,17 @@ The whole rig (`plan`; `detect` proposes its counts):
 - Areas in order: bangs (`across_front`), left and right (`across_side`), the back or with Hair Type Ponytail the
   tail (`across_back`), each cut into as many lanes as its count (Detect's without counts); the chains' kind is their
   area's (bangs, side, back, ponytail). An area with no chain to run builds none and Detect leaves it out.
+- Bun Chains (`hairbun`): the largest masses of hair standing on the head get a bun chain each, first; the hair
+  that follows one more than `hairbun.BUN_TAKES` is taken out of the hanging hair before the areas are found, so no
+  other chain runs through a bun. Detect measures the areas without it too, and never proposes Bun Chains.
 - Short hair is cut into Bang Chains equal sectors around the whole head, the first centered straight in front, a
   bangs chain each with the distance from the scalp as its levels; Hair Type Ponytail ties nothing on it. Detect
   gives it the arc its hanging hair covers (RING_BIN) per Chain Spacing, and nothing when that ring builds no chain.
 - Over the budget (`hairrig.MAX_HAIR_BONES`) the bones get longer by `hairrig.BONE_GROWTH` and every area is planned
-  again, until the rig fits or every chain has two bones; nothing merges.
-- The chains are in name order, by their first joint's angle around the head, then (within ANGLE_TIE) its X. Each area is one sheet,
+  again, until the rig fits or every chain has two bones; nothing merges. The bun chains' bones count toward it but
+  keep their length.
+- The chains are in name order, by their first joint's angle around the head, then (within ANGLE_TIE) its X, the bun
+  chains last (largest first). Each area is one sheet,
   numbered by its first chain; a chain's order is its place across its area.
 
 Like `hairing`, nothing here depends on the 3D view.
@@ -237,6 +242,35 @@ def measure(points, tris, rig, cap=None, weld=None):
                 part=hairing.components(count, edges)[weld[index]], drop=at[:, 2].max() - at[:, 2],
                 gap=rig.scalp_gap(points[index], cap), edge=field.scalp_floor[field._bins(at)], share=share[index],
                 floor=float(rig.by_name[hairing.NECK].head[2]) + BANGS_ABOVE, cap=cap, group=weld[index], edges=edges)
+
+
+def _without(hair, gone):
+    """``hair`` (`measure`) without its vertices ``gone`` (bool per vertex), its drops measured from its new top
+    hanging vertex; None when none is left."""
+    keep = ~np.asarray(gone, dtype=bool)
+    if not keep.any():
+        return None
+    at = hair.at[keep]
+    return Hair(index=hair.index[keep], at=at, area=hair.area[keep], phi=hair.phi[keep], far=hair.far[keep],
+                part=hair.part[keep], drop=at[:, 2].max() - at[:, 2], gap=hair.gap[keep], edge=hair.edge[keep],
+                share=hair.share[keep], floor=hair.floor, cap=hair.cap,
+                group=None if hair.group is None else hair.group[keep], edges=hair.edges)
+
+
+def _buns(points, tris, rig, hair, weld, count):
+    """(chains, rest): the bun chains (`hairbun.plan`) of the ``count`` largest masses standing on the head of hair
+    ``points`` with triangles ``tris`` on ``rig`` (``hair``, `measure`; ``weld`` as `measure`), and ``hair`` without
+    the vertices following one of them more than `hairbun.BUN_TAKES` (None when none is left): no other chain takes
+    them. No chains and ``hair`` as it is when ``count`` is 0."""
+    if count <= 0:
+        return [], hair
+    # hairbun imports this module.
+    from . import hairbun
+    clumped = hairbun.clumps(points, tris, rig, hair.cap, weld)
+    if clumped is None:
+        return [], hair
+    chains, follows = hairbun.plan(clumped, rig, hair.cap, count)
+    return chains, _without(hair, (follows[hair.index] > hairbun.BUN_TAKES).any(axis=1))
 
 
 def areas(hair, ponytail=False):
@@ -857,14 +891,17 @@ def _detect(hair, label, short, spacing, ponytail):
     return found
 
 
-def detect(points, tris, rig, *, cap=None, weld=None, spacing=hairrig.CHAIN_SPACING, ponytail=False):
+def detect(points, tris, rig, *, cap=None, weld=None, spacing=hairrig.CHAIN_SPACING, ponytail=False, bun=0):
     """The chain counts Detect proposes for hair ``points`` (world space, rest pose) with triangles ``tris`` hanging
     from ``rig`` (``cap`` and ``weld`` as `measure`; ``ponytail``: Hair Type Ponytail): ({name in `hairrig.AREAS`:
     count, within `hairrig.COUNT_RANGES`}, short). Each area with a chain to run gets `lane_count`'s lanes per
     ``spacing`` (Chain Spacing); the others, and those whose lanes build no chain, are left out. Short hair (`areas`)
     has only "bangs": the arc its hanging hair covers around the head (RING_BIN) per ``spacing``, rounded; nothing
-    when that ring builds no chain."""
+    when that ring builds no chain. The hair ``bun`` (Bun Chains) bun chains take is left out first, as `plan` leaves
+    it out; "bun" itself is never proposed."""
     hair = measure(points, tris, rig, cap, weld)
+    if hair is not None:
+        hair = _buns(points, tris, rig, hair, weld, bun)[1]
     if hair is None:
         return {}, False
     label, short = areas(hair, ponytail)
@@ -885,16 +922,27 @@ def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_B
     longer (`hairrig.BONE_SPACING` grows by `hairrig.BONE_GROWTH`) and every area is planned again, until the rig
     fits or every chain has `hairrig.CHAIN_BONES`[0] bones; nothing merges.
 
+    Before all that, the ``counts.bun`` largest masses standing on the head get a bun chain each (`hairbun.plan`; none
+    without counts), whose bones count toward ``max_bones`` but keep their length. The hanging hair that follows one
+    more than `hairbun.BUN_TAKES` is left out of the areas, the short hair's ring and the lanes, and whether the hair
+    is short is decided on the rest; when nothing else hangs, only the bun chains are planned (and the hair isn't
+    short).
+
     The chains are in name order: by their first joint's angle around the head (`hairrig._angle`), then within
-    ANGLE_TIE its X. Each
-    area is one sheet, the sheets numbered from 0 in the order of their first chain; a chain's order is its place in
-    its area: +X first behind, front to back at the sides, -X first across the front, from the front toward +X
-    around short hair."""
+    ANGLE_TIE its X, the bun chains after all the others, the largest bun first. Each
+    area is one sheet, the sheets numbered from 0 in the order of their first chain (the bun chains are one, "bun",
+    numbered last); a chain's order is its place in its area: +X first behind, front to back at the sides, -X first
+    across the front, from the front toward +X around short hair, the largest bun first."""
     made = dict.fromkeys(hairrig.AREAS, 0)
     hair = measure(points, tris, rig, cap, weld)
     if hair is None:
         return [], made, False
-    label, short = areas(hair, ponytail)
+    buns = []
+    if counts is not None:
+        buns, hair = _buns(points, tris, rig, hair, weld, counts.bun)
+    short = False
+    if hair is not None:
+        label, short = areas(hair, ponytail)
     if counts is None:
         found = _detect(hair, label, short, spacing, ponytail)
         counts = hairrig.ChainCounts(**{name: found.get(name, 0) for name in hairrig.ChainCounts._fields})
@@ -906,6 +954,8 @@ def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_B
 
     def lanes(bone_length):
         """(area name, place in the area, `Lane`) of every chain, its bones aimed at ``bone_length``."""
+        if hair is None:
+            return []
         if short:
             return [("bangs", k, lane) for k in range(counts.bangs)
                     for lane in plan_area(hair, np.flatnonzero(sector == k), ring, 1, bone_length, from_scalp=True)]
@@ -915,7 +965,9 @@ def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_B
 
     bone_length = hairrig.BONE_SPACING
     planned = lanes(bone_length)
-    while sum(len(lane.joints) for _name, _place, lane in planned) > max_bones \
+    # The bun chains' bones count toward the budget, but keep their length.
+    budget = max_bones - sum(len(chain.joints) for chain in buns)
+    while sum(len(lane.joints) for _name, _place, lane in planned) > budget \
             and any(len(lane.joints) > hairrig.CHAIN_BONES[0] for _name, _place, lane in planned):
         bone_length *= hairrig.BONE_GROWTH
         planned = lanes(bone_length)
@@ -936,7 +988,9 @@ def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_B
             tied = []
         if item is not None:
             tied.append(item)
-    chains = ordered
+    # The bun chains come last, a sheet of their own, the largest bun first: a crown bun's root lies near the head's
+    # axis, where its angle would flip between 0 and 180 with rounding and rename the chains.
+    chains = ordered + [("bun", rank, chain) for rank, chain in enumerate(buns)]
     sheets = {}
     for name, _place, chain in chains:
         chain.sheet = sheets.setdefault(name, len(sheets))

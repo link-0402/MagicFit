@@ -45,12 +45,13 @@ from . import hairing, hairrig
 from .painting import read_geometry
 
 # The bone colour set (Preferences > Themes > Bone Color Sets) of each chain kind's bones. In the default theme
-# THEME09 is yellow, THEME03 green, THEME04 blue and THEME06 purple.
+# THEME09 is yellow, THEME03 green, THEME04 blue, THEME06 purple and THEME02 orange.
 KIND_PALETTES = {
     "bangs": 'THEME09',
     "side": 'THEME03',
     "back": 'THEME04',
     "ponytail": 'THEME06',
+    "bun": 'THEME02',
 }
 # The normal colour of each of those sets in the default theme, for when there is no theme to read.
 _DEFAULT_RGB = {
@@ -58,6 +59,7 @@ _DEFAULT_RGB = {
     'THEME03': (0.118, 0.569, 0.035),
     'THEME04': (0.039, 0.212, 0.580),
     'THEME06': (0.263, 0.047, 0.471),
+    'THEME02': (0.969, 0.251, 0.094),
 }
 
 # Opacity of the tint where a vertex moves with the chains alone.

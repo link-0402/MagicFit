@@ -615,6 +615,16 @@ class MagicFitSettings(bpy.types.PropertyGroup):
         min=hairrig.COUNT_RANGES["bangs"][0],
         max=hairrig.COUNT_RANGES["bangs"][1],
     )
+    hair_bun_chains: IntProperty(
+        name="Bun Chains",
+        description=(
+            "How many chains a bun or topknot standing on the head gets, one per bun, largest first. Its whole mass "
+            "follows its chain, so it can wobble. Used when the chains are built"
+        ),
+        default=0,
+        min=hairrig.COUNT_RANGES["bun"][0],
+        max=hairrig.COUNT_RANGES["bun"][1],
+    )
     hair_chain_spacing: FloatProperty(
         name="Chain Spacing",
         description=(
@@ -947,6 +957,7 @@ _HAIR_RIG_KIND_DESCRIPTIONS = {
     "side": "Hair at the sides of the face",
     "back": "Hair down the back",
     "ponytail": "A long lock tied together, such as a ponytail or braid",
+    "bun": "A bun or topknot standing on the head, which follows the chain whole",
 }
 HAIR_RIG_KINDS = tuple((kind, kind.capitalize(), _HAIR_RIG_KIND_DESCRIPTIONS[kind]) for kind in hairrig.KINDS)
 

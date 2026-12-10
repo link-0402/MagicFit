@@ -17,7 +17,8 @@ Hair Weights needs no weights and no armature:
   95 % three times as far (1 - exp(-(distance - start) / length)), as the game's hair and well-made
   modded hair both do on average. With the hair's own skeleton (`hairrig`) its chains tell instead: each
   takes the hair from about its first joint down, the hair over the face and what stands off the cap, a light
-  chain a third of the latter, and all of a strand that leaves the scalp (see `own_hanging`).
+  chain a third of the latter, and all of a strand that leaves the scalp (see `own_hanging`); a bun chain takes the
+  bun or topknot standing around it whole (`hairbun`).
 - The hanging part goes to a chain of hair bones (a chain runs from a bone hanging from the head down
   its children, and on past the last one along its axis), by a score of how close the vertex is to
   it, how far around the head from it, whether it falls on the side of the head the chain's hair
@@ -463,11 +464,12 @@ class HairRig:
     ``offset`` when the hair's armature has its head elsewhere). ``skeleton`` names the bones of the hair
     skeleton (the others are the body's). A ``custom`` rig's skeleton is the hair's own (`hairrig`): a chain
     for every lock that hangs, so the body's hair bones take none of it. Its ``cap_depth`` is the hair's
-    (`cap_depth`, kept when its chains were built; None when that isn't known) and ``light`` holds the first
-    bone names of its light chains (`hairrig.Lock`)."""
+    (`cap_depth`, kept when its chains were built; None when that isn't known), ``light`` holds the first
+    bone names of its light chains (`hairrig.Lock`) and ``buns`` its bun chains (`hairbun`) by their first bones'
+    names: (the chain's bone names, root to tip; where its last bone ends, (3,), model space)."""
 
     def __init__(self, race, number, bones, head, skeleton, offset=None, custom=False, cap_depth=None,
-                 light=frozenset()):
+                 light=frozenset(), buns=None):
         self.race = race
         self.number = number
         self.bones = bones
@@ -478,10 +480,12 @@ class HairRig:
         self.custom = custom
         self.cap_depth = cap_depth
         self.light = frozenset(light)
+        self.buns = {name: (tuple(bones), np.asarray(tip, dtype=np.float64))
+                     for name, (bones, tip) in (buns or {}).items()}
 
     def moved(self, offset):
         return HairRig(self.race, self.number, self.bones, self.head_field, self.skeleton, offset, self.custom,
-                       self.cap_depth, self.light)
+                       self.cap_depth, self.light, self.buns)
 
     def hair_bones(self):
         """The bones hair hangs from: the body's j_kami_* (unless the rig is ``custom``) and the hair
@@ -789,7 +793,11 @@ def hair_weights(points, tris, rig, *, hang_start=0.025, hang_length=0.07, neck_
     names, (n, len(names)) weights adding up to 1 per vertex).
 
     How much of the hair hangs comes from ``hang_start`` and ``hang_length``, or with the hair's own
-    skeleton (a ``custom`` rig) from its chains (see `own_hanging`). Layers within ``layer_range`` of each
+    skeleton (a ``custom`` rig) from its chains (see `own_hanging`). Its bun chains (``rig.buns``) are left out of
+    that; last, the hair that follows each (`hairbun.follow`) moves with it, shared along its bones, and the rest of
+    every vertex's weights make up the difference. That hair is found among ``points`` only (not ``fixed``): a bun
+    split over several meshes is weighted whole only when they are weighted together. Layers within ``layer_range``
+    of each
     other are held together (see `hold_layers`), also to ``fixed``: (points, triangles, weights in the
     columns of the names) of the hair's other parts, weighted before, which keep their weights. ``weld``
     (vertex -> welded group) joins vertices sharing a position into loose parts; by default they are found
@@ -803,7 +811,12 @@ def hair_weights(points, tris, rig, *, hang_start=0.025, hang_length=0.07, neck_
     weights = np.zeros((count, len(names)))
 
     hair = rig.hair_bones()
-    chains = chains_of(hair)
+    # Bun chains take their hair last, by their own rule (`hairbun`), each along its own bones: the other chains (a
+    # branch off a bun's bone too, as its own kind says) are weighted without them.
+    buns = [(Chain([rig.by_name[name] for name in bones]), tip) for bones, tip in rig.buns.values()
+            if all(name in rig.by_name for name in bones)]
+    own = {tuple(bone.name for bone in chain.bones) for chain, _tip in buns}
+    chains = [chain for chain in chains_of(hair) if tuple(bone.name for bone in chain.bones) not in own]
     if chains:
         down = np.zeros((count, len(chains)))
         for i, chain in enumerate(chains):
@@ -871,6 +884,24 @@ def hair_weights(points, tris, rig, *, hang_start=0.025, hang_length=0.07, neck_
     weights[:, column[UPPER_BACK]] += rest * back
     if layer_range > 0.0:
         weights = hold_layers(points, tris, weights, layer_range, fixed=fixed)
+    if buns:
+        # hairbun imports this module.
+        from . import hairbun
+        cap = rig.cap_depth if rig.cap_depth is not None else cap_depth(points, tris, rig)
+        if weld is None:
+            weld = fitting.weld_groups(points, fitting.WELD_DISTANCE)[0]
+        found = hairbun.clumps(points, tris, rig, cap, weld)
+        for chain, tip in buns if found is not None else ():
+            # The hair that follows the chain moves with it whole, shared along its bones as on any chain of the
+            # hair's own: a joint blends over at most the shorter bone next to it.
+            follow = hairbun._chain_follow(found, cap, chain.heads[0] + rig.offset, tip + rig.offset)[found.weld]
+            spacing = np.diff(chain.joints)
+            widths = np.full(len(chain.bones), joint_blend)
+            widths[1:] = np.minimum(joint_blend, np.minimum(spacing, np.append(spacing[1:], np.inf)))
+            shares = segment_shares(chain.project(model)[1], chain.joints, widths)
+            weights *= (1.0 - follow)[:, None]
+            for k, bone in enumerate(chain.bones):
+                weights[:, column[bone.name]] += follow * shares[:, k]
     return names, weights
 
 
@@ -1795,9 +1826,11 @@ def build_stroke(context, obj, settings):
     # The hair's own bones can be moved, deleted or added in Edit Mode: where they are is part of the key.
     own = tuple((bone.name, bone.parent, tuple(bone.rest.ravel().tolist())) for bone in rig.skeleton_bones()) \
         if custom else ()
-    # So are the hair's cap depth and light chains its rig state keeps.
+    # So are its bun chains (their bones and where they end), and the hair's cap depth and light chains its rig
+    # state keeps.
+    buns = tuple(sorted((name, bones, tuple(tip.tolist())) for name, (bones, tip) in rig.buns.items()))
     key = (obj.data.as_pointer(), race, number, custom, own, tuple(rig.offset.tolist()),
-           tuple(sorted(weight_kwargs.items())), rig.cap_depth, tuple(sorted(rig.light)))
+           tuple(sorted(weight_kwargs.items())), buns, rig.cap_depth, tuple(sorted(rig.light)))
     arrays = [rest.co, rest.tris] + (list(fixed) if fixed is not None else [])
     weights = _brush_weights(key, arrays, lambda: hair_weights(rest.co, rest.tris, rig, fixed=fixed, **weight_kwargs))
     return HairStroke(obj, rest.co, rest.tris, rig, weights=weights, **params)

@@ -2814,10 +2814,13 @@ def hair_skeleton_text(reference, race, number):
 
 REBUILD_DESCRIPTION = "Build the hair's bone chains again from its shape. Your bone edits are lost"
 # The chain count settings' names in reports, by area (`hairrig.AREAS`).
-AREA_LABELS = {"back": "Back", "ponytail": "Ponytail", "left": "Left Side", "right": "Right Side", "bangs": "Bang"}
+AREA_LABELS = {"back": "Back", "ponytail": "Ponytail", "left": "Left Side", "right": "Right Side", "bangs": "Bang",
+               "bun": "Bun"}
 # The chain count setting of each area.
 AREA_SETTINGS = {"back": "hair_back_chains", "ponytail": "hair_ponytail_chains", "left": "hair_side_chains_left",
-                 "right": "hair_side_chains_right", "bangs": "hair_bang_chains"}
+                 "right": "hair_side_chains_right", "bangs": "hair_bang_chains", "bun": "hair_bun_chains"}
+# What the build reports when Bun Chains asked for a chain and the hair has no bun for one.
+NO_BUN_NOTE = "No bun or topknot standing on the head found for Bun Chains: none built"
 
 
 def hair_chain_counts(settings):
@@ -2836,18 +2839,37 @@ def hair_count_areas(settings, short):
 def chain_count_notes(settings, made, short):
     """What the build reports of the chain counts: short hair's chains around the head, each area with fewer
     chains than its count asks (``made``, `hairrig.plan_layout`) but some, and on hair that isn't short each area
-    asked for that got none."""
+    asked for that got none; Bun Chains on any hair. Short hair with Bang Chains 0 says nothing of its bangs."""
     notes = []
-    if short:
+    if short and settings.hair_bang_chains:
         notes.append("Short hair: {:s} all around the head (Bang Chains)".format(hairrig.counted(made["bangs"], "chain")))
-    for area in hair_count_areas(settings, short):
+    for area in hair_count_areas(settings, short) + ["bun"]:
         asked = getattr(settings, AREA_SETTINGS[area])
         if 0 < made[area] < asked:
             notes.append("Built {:d} of {:d} {:s} chains: too little hair there for more".format(
                 made[area], asked, AREA_LABELS[area]))
+        elif asked and not made[area] and area == "bun":
+            notes.append(NO_BUN_NOTE)
         elif asked and not made[area] and not short:
             notes.append("No hair found for {:s} Chains: none built".format(AREA_LABELS[area]))
     return notes
+
+
+def idle_buns(chains, names, weights):
+    """The numbers ("02") of the bun chains among ``chains`` (the rig state's) whose bones have no weight in
+    ``weights`` (`hairing.hair_weights`, columns ``names``) above `hairing.LAYER_CUTOFF`: no hair stands off the head
+    around them (a kind set by hand on a chain lying on the cap, or bones moved away)."""
+    column = {name: k for k, name in enumerate(names)}
+    idle = []
+    for index, chain in enumerate(chains):
+        bones = [name for name in chain.bones.split(",") if name]
+        if chain.kind != "bun" or not bones:
+            continue
+        held = [column[name] for name in bones if name in column]
+        if not held or float(weights[:, held].max(initial=0.0)) < hairing.LAYER_CUTOFF:
+            match = hairrig.BONE_PATTERN.fullmatch(bones[0])
+            idle.append("{:02d}".format(int(match.group(1)) if match is not None else index + 1))
+    return idle
 
 
 def joined_rests(rests):
@@ -3084,11 +3106,14 @@ class MAGIC_FIT_OT_hair_weights(bpy.types.Operator):
             chains = armature.magic_fit_hair_rig.chains
             bone_count = sum(len([name for name in chain.bones.split(",") if name]) for chain in chains)
             if built is not None and not len(chains):
-                if not any(getattr(settings, AREA_SETTINGS[area]) for area in hair_count_areas(settings, short)):
-                    self.report({'INFO'}, "Short hair uses only Bang Chains, which is 0: no chains built" if short
-                                else "Every chain count is 0: no chains built")
-                else:
+                others = any(getattr(settings, AREA_SETTINGS[area]) for area in hair_count_areas(settings, short))
+                if not others and not settings.hair_bun_chains:
+                    self.report({'INFO'}, "Short hair uses only Bang Chains and Bun Chains, both 0: no chains built"
+                                if short else "Every chain count is 0: no chains built")
+                if others:
                     self.report({'INFO'}, "The hair is too short or lies too flat for chains: no chains built")
+                if settings.hair_bun_chains:
+                    self.report({'INFO'}, NO_BUN_NOTE)
             elif built is not None:
                 self.report({'INFO'}, "Built {:s} with {:s} for the hair".format(
                     hairrig.counted(len(chains), "chain"), hairrig.counted(bone_count, "bone")))
@@ -3106,6 +3131,9 @@ class MAGIC_FIT_OT_hair_weights(bpy.types.Operator):
             for obj in unreached:
                 self.report({'WARNING'}, "'{:s}' hangs where no chain may reach: Rebuild Chains to include it "
                                          "(your bone edits are lost)".format(obj.name))
+            for number in idle_buns(chains, names, weights):
+                self.report({'WARNING'}, "Bun chain {:s} moves no hair: no hair stands off the head around its "
+                                         "upper half".format(number))
         if removed:
             self.report({'INFO'}, "Took off the old weights of {:s}".format(
                 ", ".join(removed[:8]) + (" and {:d} more".format(len(removed) - 8) if len(removed) > 8 else "")))
@@ -3156,7 +3184,8 @@ class MAGIC_FIT_OT_hair_weights(bpy.types.Operator):
 
 class MAGIC_FIT_OT_detect_hair_chains(bpy.types.Operator):
     """Set the chain counts to the ones Magic Fit finds on the hair (a chain per Chain Spacing of each area's width,
-    within each count's range). Areas without hair keep their counts"""
+    within each count's range), without the hair Bun Chains gives its buns. Areas without hair keep their counts, and
+    so does Bun Chains"""
     bl_idname = "magic_fit.detect_hair_chains"
     bl_label = "Detect"
     bl_options = {'REGISTER', 'UNDO'}
@@ -3190,7 +3219,8 @@ class MAGIC_FIT_OT_detect_hair_chains(bpy.types.Operator):
         try:
             found, short = hairrig.detect_counts(points, tris, rig, cap=hairing.cap_depth(points, tris, rig),
                                                  spacing=settings.hair_chain_spacing,
-                                                 ponytail=settings.hair_type == 'PONYTAIL')
+                                                 ponytail=settings.hair_type == 'PONYTAIL',
+                                                 bun=settings.hair_bun_chains)
         except hairing.HairError as error:
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}

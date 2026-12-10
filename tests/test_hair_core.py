@@ -11,6 +11,7 @@ import re
 import sys
 import time
 import traceback
+from types import SimpleNamespace
 
 import bpy
 import numpy as np
@@ -41,7 +42,7 @@ def use_settings(**values):
     defaults = dict(hair_race='c0201', hair_skeleton_mode='AUTO', hair_skeleton=0, hair_hang_start=0.025,
                     hair_hang_length=0.07, hair_neck_weight=0.3, hair_chain_spacing=hairrig.CHAIN_SPACING, hair_type='LOOSE',
                     hair_back_chains=2, hair_ponytail_chains=2, hair_side_chains_left=2, hair_side_chains_right=2,
-                    hair_bang_chains=2,
+                    hair_bang_chains=2, hair_bun_chains=0,
                     hair_chain_stretch=0.5, hair_joint_blend=0.30, hair_layer_range=0.01, hair_ears=True, hair_max_groups=8, hair_apply_to_selected=False,
                     group_mode='ALL', mode='HAIR')
     defaults.update(values)
@@ -989,13 +990,34 @@ def test_custom_chain_spacing():
 def test_no_hair_note():
     # An area asked for that gets no chain says so; one that gets fewer than asked says how many.
     settings = use_settings(hair_side_chains_left=2)
-    made = {"back": 2, "ponytail": 0, "left": 0, "right": 2, "bangs": 2}
+    made = {"back": 2, "ponytail": 0, "left": 0, "right": 2, "bangs": 2, "bun": 0}
     notes = operators.chain_count_notes(settings, made, False)
     check("No hair found for Left Side Chains: none built" in notes, "no hair note: says so ({})".format(notes))
     notes = operators.chain_count_notes(settings, dict(made, left=1), False)
     check("Built 1 of 2 Left Side chains: too little hair there for more" in notes
           and not [note for note in notes if note.startswith("No hair found")],
           "no hair note: 1 of 2 built says how many ({})".format(notes))
+    # Bun Chains asked for on hair with nothing standing on the head, short or not.
+    settings.hair_bun_chains = 1
+    bun_note = "No bun or topknot standing on the head found for Bun Chains: none built"
+    check(all(bun_note in operators.chain_count_notes(settings, made, short) for short in (False, True))
+          and bun_note not in operators.chain_count_notes(settings, dict(made, bun=1), False),
+          "no hair note: no bun found says so ({})".format(operators.chain_count_notes(settings, made, True)))
+    # Short hair with Bang Chains 0 and a bun built: nothing about chains around the head.
+    settings.hair_bang_chains = 0
+    notes = operators.chain_count_notes(settings, dict(made, bangs=0, bun=1), True)
+    check(not [note for note in notes if note.startswith("Short hair")],
+          "no hair note: short hair with Bang Chains 0 says nothing of its bangs ({})".format(notes))
+    # A bun chain none of whose bones has weight is named.
+    chains = [SimpleNamespace(kind="back", bones="j_ex_hair_01_a"),
+              SimpleNamespace(kind="bun", bones="j_ex_hair_02_a,j_ex_hair_02_b")]
+    names = ["j_kao", "j_ex_hair_01_a", "j_ex_hair_02_a", "j_ex_hair_02_b"]
+    weights = np.zeros((3, 4))
+    weights[:, 0] = 1.0
+    idle = operators.idle_buns(chains, names, weights)
+    weights[1, 3] = 0.5
+    check(idle == ["02"] and operators.idle_buns(chains, names, weights) == [],
+          "no hair note: a bun chain moving no hair is named ({})".format(idle))
 
 
 def test_zero_chain_counts():
@@ -1013,6 +1035,14 @@ def test_zero_chain_counts():
     result, reports = hair_weights_reports(rebuild=True)
     check(result == {'FINISHED'} and not own_bones(armature) and "Every chain count is 0: no chains built" in reports,
           "zero counts: every count 0 builds no chains and says so ({})".format(reports))
+    # Only Bun Chains asked for, on hair without a bun: the build says no bun was found.
+    settings = use_settings(hair_skeleton_mode='CUSTOM', hair_back_chains=0, hair_side_chains_left=0,
+                            hair_side_chains_right=0, hair_bang_chains=0, hair_bun_chains=1)
+    result, reports = hair_weights_reports(rebuild=True)
+    check(result == {'FINISHED'} and not own_bones(armature) and operators.NO_BUN_NOTE in reports
+          and not [text for text in reports if "no chains built" in text],
+          "zero counts: Bun Chains alone on hair without a bun says no bun was found ({})".format(reports))
+    settings.hair_bun_chains = 0
 
 
 def test_detect_hair_chains():
@@ -1025,8 +1055,11 @@ def test_detect_hair_chains():
     base = hairing.Reference.get().rig('c0201', 0)
     expected, _short = hairrig.detect_counts(co, tris, base)
     run = _HairWeightsRun()
+    settings.hair_bun_chains = 1
     result = operators.MAGIC_FIT_OT_detect_hair_chains.execute(run, bpy.context)
     print("      reports:", run.reports)
+    check(settings.hair_bun_chains == 1, "detect: Bun Chains stays as set")
+    settings.hair_bun_chains = 0
     check(result == {'FINISHED'} and expected == {"back": 1, "left": 1, "right": 1}
           and settings.hair_side_chains_left == 1 and settings.hair_side_chains_right == 1
           and settings.hair_bang_chains == 5 and settings.hair_back_chains == 1,
@@ -1155,6 +1188,15 @@ def test_custom_brush():
     # This hair has nothing over the scalp standing off the cap for light chains to change: the key tells.
     check(lighter.rig.light and hairing._brush_cache[0][-2:] == (lighter.rig.cap_depth, tuple(sorted(lighter.rig.light))),
           "own brush: the weights kept are those of the light chains ({})".format(sorted(lighter.rig.light)))
+    # A chain's kind set to Bun and back, its bones where they were: the brush works the weights out again each time.
+    kind = state.chains[0].kind
+    state.chains[0].kind = 'bun'
+    bunned = hairing.build_stroke(bpy.context, obj, settings)
+    state.chains[0].kind = kind
+    unbunned = hairing.build_stroke(bpy.context, obj, settings)
+    check(bunned.rig.buns and not np.array_equal(bunned.goal_weights, lighter.goal_weights)
+          and not unbunned.rig.buns and np.array_equal(unbunned.goal_weights, lighter.goal_weights),
+          "own brush: a chain set to Bun and back changes the goal and brings it back")
     del armature[hairrig.RIG_PROPERTY]
     problem = operators.check_hair_ready(obj, settings)
     check(problem == "Give the hair Hair Weights first",

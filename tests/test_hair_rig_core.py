@@ -30,7 +30,7 @@ DEPS = os.path.join(ROOT, "deps")
 
 import hair  # noqa: E402
 import magic_fit  # noqa: E402
-from magic_fit import hairing, hairlanes, hairrig  # noqa: E402
+from magic_fit import hairbun, hairing, hairlanes, hairrig  # noqa: E402
 
 FAILURES = []
 # The head the scalp fixtures hang from: the scalp map is tuned on the Miqo'te, Au Ra and Viera women.
@@ -202,9 +202,9 @@ def wavy_strip(amplitude=0.03, wavelength=0.30, rows=60):
     return co, tris
 
 
-def counts(back=2, ponytail=2, left=2, right=2, bangs=2):
+def counts(back=2, ponytail=2, left=2, right=2, bangs=2, bun=0):
     """The chain counts (`hairrig.ChainCounts`), the settings' defaults but those given."""
-    return hairrig.ChainCounts(back, ponytail, left, right, bangs)
+    return hairrig.ChainCounts(back, ponytail, left, right, bangs, bun)
 
 
 def kinds_of(chains):
@@ -1276,7 +1276,7 @@ def test_lanes_rig_counts():
     check(not short and len(by(chains, "back")) == 3 and len(left) == 2 and len(right) == 1 and len(sides) == 3,
           "lanes rig counts: 3 back, 2 side on +X, 1 side on -X ({})".format(kinds_of(chains)))
     bangs = len(by(chains, "bangs"))
-    check(made == {"back": 3, "ponytail": 0, "left": 2, "right": 1, "bangs": bangs} and bangs <= 1,
+    check(made == {"back": 3, "ponytail": 0, "left": 2, "right": 1, "bangs": bangs, "bun": 0} and bangs <= 1,
           "lanes rig counts: made counts them ({}; {:d} bangs built)".format(made, bangs))
     check(chains and all(chain.kind in hairrig.KINDS for chain in chains) and not by(chains, "ponytail"),
           "lanes rig counts: every kind known, no ponytail ({})".format([chain.kind for chain in chains]))
@@ -1631,6 +1631,15 @@ def bun_hair():
     return co, tris, {"cap": cap_ids, "bun": bun_ids}
 
 
+def bun_and_neck():
+    """`neck_hair` (no loose layer) and a bun on the crown: a tube of radius 4 cm standing 10 cm up, its own loose part,
+    with about 0.015 m² of loose hair (`hairbun.MIN_MASS` is 0.01; `bun_hair`'s has 0.0107). Returns (points,
+    triangles, {"cap", "sheet", "bun": indices})."""
+    crown = hair.top(MIQOTE)
+    co, tris, ranges = join(neck_parts() + [hair.tube((0.0, 0.0, crown + 0.01), (0.0, 0.0, crown + 0.11), 0.04)])
+    return co, tris, dict(zip(("cap", "sheet", "bun"), ranges))
+
+
 def off_hair(chain, co):
     """How far a chain's joints and tip lie from its hair at most (meters)."""
     own = co[chain.vertices]
@@ -1850,12 +1859,12 @@ def test_maeve_weights():
 # -----------------------------------------------------------------------------
 # The rig on the armature
 
-def rig_scene(fixture=None):
+def rig_scene(fixture=None, chain_counts=None):
     """The long hair (`hair.build`) deformed by a new armature with c0201's j_kao, j_kubi and j_sebo_c (made by
     `hairing.ensure_bones`), and its chains built on the armature with the hair's cap depth, as Hair Weights
-    builds them: (hair object, armature, plans, bone names, points, triangles, part index of each point, part
-    names). With ``fixture`` (a c0801 fixture: `bun_hair`, `fringe_and_neck` or `neck_hair`), that hair instead,
-    on c0801's bones."""
+    builds them (with ``chain_counts``, `hairrig.ChainCounts`; Detect's when None): (hair object, armature, plans,
+    bone names, points, triangles, part index of each point, part names). With ``fixture`` (a c0801 fixture:
+    `bun_hair`, `fringe_and_neck`, `neck_hair` or `bun_and_neck`), that hair instead, on c0801's bones."""
     hair.clear_scene()
     race = hair.RACE if fixture is None else MIQOTE
     if fixture is not None:
@@ -1875,7 +1884,7 @@ def rig_scene(fixture=None):
     hairing.ensure_bones(bpy.context, armature, rig(race), [hairing.HEAD, hairing.NECK, hairing.UPPER_BACK])
     hairing.add_armature_modifier(obj, armature)
     cap = hairing.cap_depth(co, tris, rig(race))
-    plans = hairrig.plan_rig(co, tris, rig(race), cap=cap)
+    plans = hairrig.plan_rig(co, tris, rig(race), cap=cap, counts=chain_counts)
     bones = hairrig.build_armature_rig(bpy.context, armature, plans, race, cap_depth=cap)
     return obj, armature, plans, bones, co, tris, part, names
 
@@ -2398,7 +2407,7 @@ def own_rig(base, plans, cap):
     """The hair's own skeleton of ``plans`` on ``base`` (c0801's body, not moved) as `hairrig.custom_rig` reads it
     from the bones `hairrig.build_armature_rig` makes, without Blender: a bone per joint, its X axis to the next
     joint (the last one's to the tip), each hanging from the one before, the first from j_kao."""
-    bones, skeleton, light = list(base.bones), [], set()
+    bones, skeleton, light, buns = list(base.bones), [], set(), {}
     for c, plan in enumerate(plans):
         parent = hairing.HEAD
         for b, (joint, end) in enumerate(zip(plan.joints, list(plan.joints[1:]) + [plan.tip])):
@@ -2411,7 +2420,10 @@ def own_rig(base, plans, cap):
             parent = name
         if plan.light:
             light.add(hairrig.bone_name(c, 0))
-    return hairing.HairRig(base.race, 0, bones, base.head_field, skeleton, custom=True, cap_depth=cap, light=light)
+        if plan.kind == "bun":
+            buns[hairrig.bone_name(c, 0)] = ([hairrig.bone_name(c, b) for b in range(len(plan.joints))], plan.tip)
+    return hairing.HairRig(base.race, 0, bones, base.head_field, skeleton, custom=True, cap_depth=cap, light=light,
+                           buns=buns)
 
 
 def test_chain_along():
@@ -2551,6 +2563,249 @@ def test_bun_light():
     check(custom.light and float(own[bun].max()) <= hairing.LIGHT_SHARE + 1e-6,
           "bun light: the bun's light chain takes at most a third ({:.4f})".format(float(own[bun].max())))
     check(float(own[top].min()) > 0.2, "bun light: ...and its top moves ({:.4f})".format(float(own[top].min())))
+
+
+def test_bun_counts():
+    # Bun Chains is the last count, 0 when left out: five counts are read as before.
+    check(hairrig.ChainCounts(1, 0, 2, 2, 3).bun == 0 and hairrig.ChainCounts(1, 0, 2, 2, 3, 1).bun == 1,
+          "bun counts: 0 when left out")
+    check("bun" in hairrig.KINDS and "bun" in hairrig.AREAS and hairrig.COUNT_RANGES["bun"] == (0, 2),
+          "bun counts: a kind and an area of its own, 0 to 2 chains")
+
+
+def test_lanes_bun_chain():
+    # A bun on the crown over a sheet down the neck: Bun Chains 1 gives the bun one chain of two bones, from the cap
+    # out through the bun, and no other chain runs through it. Bun Chains 0 plans what five counts plan.
+    model_rig = rig(MIQOTE)
+    co, tris, ids = bun_and_neck()
+    cap = hairing.cap_depth(co, tris, model_rig)
+    chains, made, short = hairlanes.plan(co, tris, model_rig, cap=cap, counts=counts(back=1, bangs=0, bun=1))
+    describe_columns(chains)
+    buns = by(chains, "bun")
+    check(len(buns) == 1 and made["bun"] == 1 and len(buns[0].joints) == 2 and buns[0].order == 0
+          and not buns[0].light and chains[-1] is buns[0] and buns[0].sheet == max(chain.sheet for chain in chains)
+          and buns[0].sheet not in [chain.sheet for chain in chains[:-1]],
+          "lanes bun chain: one bun chain of two bones, last, in a sheet of its own ({}, {})".format(
+              kinds_of(chains), made))
+    if len(buns) != 1:
+        return
+    bun = co[ids["bun"]]
+    line = np.vstack((buns[0].joints, buns[0].tip))
+    root_gap = float(model_rig.head_distance(line[:1])[0]) - cap
+    # The bun's ring around the chain's joint: the joint lies inside it.
+    ring = bun[np.abs(bun[:, 2] - line[1][2]) < 0.01]
+    within = len(ring) and all(ring[:, k].min() < line[1][k] < ring[:, k].max() for k in (0, 1))
+    print("      bun chain {:s}, {:.3f} m; its root {:.4f} beyond the cap".format(
+        " -> ".join("({:.3f}, {:.3f}, {:.3f})".format(*point) for point in line), buns[0].length, root_gap))
+    check(abs(root_gap) < 0.005 and line[-1][2] > line[0][2] + 0.04 and within,
+          "lanes bun chain: from the cap under the bun up through it")
+    crown = hair.top(MIQOTE)
+    others = [chain for chain in chains if chain.kind != "bun"]
+    inside = [chain for chain in others if (np.vstack((chain.joints, chain.tip))[:, 2] > crown).any()
+              or not set(ids["bun"]).isdisjoint(chain.vertices.tolist())]
+    check(others and not inside and not short,
+          "lanes bun chain: the other chains ({:d}) have no joint and no hair in the bun".format(len(others)))
+    plain = hairlanes.plan(co, tris, model_rig, cap=cap, counts=hairrig.ChainCounts(1, 2, 2, 2, 0))
+    zero = hairlanes.plan(co, tris, model_rig, cap=cap, counts=counts(back=1, bangs=0, bun=0))
+    check(zero[1] == plain[1] and zero[1]["bun"] == 0 and len(zero[0]) == len(plain[0]) and all(
+        a.kind == b.kind and np.array_equal(a.joints, b.joints) and np.array_equal(a.tip, b.tip)
+        for a, b in zip(zero[0], plain[0])),
+        "lanes bun chain: Bun Chains 0 plans what five counts plan ({})".format(kinds_of(zero[0])))
+
+
+def test_lanes_bun_detect():
+    # Detect with Bun Chains 1 measures the other areas without the bun's hair, as the hair down the neck alone
+    # measures them, and never proposes Bun Chains; without counts the plan builds no bun chain.
+    model_rig = rig(MIQOTE)
+    co, tris, ids = bun_and_neck()
+    cap = hairing.cap_depth(co, tris, model_rig)
+    neck_co, neck_tris, _neck_ids = neck_hair()
+    alone = hairlanes.detect(neck_co, neck_tris, model_rig, cap=cap)
+    with_bun = hairlanes.detect(co, tris, model_rig, cap=cap)
+    without = hairlanes.detect(co, tris, model_rig, cap=cap, bun=1)
+    print("      Detect: {} with the bun's hair, {} without, {} on the neck hair alone".format(
+        with_bun, without, alone))
+    check(without == alone and "bun" not in without[0] and hairrig.detect_counts(co, tris, model_rig, cap=cap, bun=1)
+          == without, "lanes bun detect: without the bun's hair, as the neck hair alone ({} vs {})".format(
+              without, alone))
+    chains, made, _short = hairlanes.plan(co, tris, model_rig, cap=cap)
+    check(not by(chains, "bun") and made["bun"] == 0, "lanes bun detect: no counts plan no bun chain")
+    # The bun on the cap alone: a lane of its own without Bun Chains, nothing left for Detect with it.
+    crown = hair.top(MIQOTE)
+    bun_co, bun_tris, _ranges = join([hair.cap(race=MIQOTE),
+                                      hair.tube((0.0, 0.0, crown + 0.01), (0.0, 0.0, crown + 0.11), 0.04)])
+    plain, taken = hairlanes.detect(bun_co, bun_tris, model_rig), hairlanes.detect(bun_co, bun_tris, model_rig, bun=1)
+    check(plain[0] and taken == ({}, False),
+          "lanes bun detect: a bun alone gets a lane, none with Bun Chains 1 ({} vs {})".format(plain, taken))
+
+
+def test_lanes_bun_none():
+    # Hair with nothing standing on the head: Bun Chains 1 builds no bun chain and changes no other.
+    model_rig = rig()
+    co, tris = rig_counts_hair()
+    asked = counts(back=3, left=2, right=1, bangs=1)
+    plain, plain_made, _short = hairlanes.plan(co, tris, model_rig, counts=asked)
+    chains, made, _short = hairlanes.plan(co, tris, model_rig, counts=asked._replace(bun=1))
+    check(made["bun"] == 0 and not by(chains, "bun") and made == plain_made and len(chains) == len(plain) and all(
+        a.kind == b.kind and np.array_equal(a.joints, b.joints) for a, b in zip(chains, plain)),
+        "lanes bun none: no bun chain, the others as without ({})".format(made))
+
+
+def test_bun_weights():
+    # The bun's chain on the armature: the rig reads it as a bun chain, where its last bone ends included, and its
+    # standing hair follows its bones whole while the cap under and around it stays on the head.
+    _obj, armature, plans, _bones, co, tris, part, names = rig_scene(bun_and_neck, counts(back=1, bangs=0, bun=1))
+    custom = hairrig.custom_rig(armature, MIQOTE)
+    index = next((c for c, plan in enumerate(plans) if plan.kind == "bun"), None)
+    check(index is not None and set(custom.buns) == {hairrig.bone_name(index, 0)}
+          and custom.buns[hairrig.bone_name(index, 0)][0] == (hairrig.bone_name(index, 0), hairrig.bone_name(index, 1))
+          and np.allclose(custom.buns[hairrig.bone_name(index, 0)][1], plans[index].tip, rtol=0.0, atol=1e-5)
+          and any(chain["kind"] == "bun" for chain in rig_json(armature)["chains"]),
+          "bun weights: the rig carries the bun chain, its bones and its tip ({})".format(sorted(custom.buns)))
+    if index is None:
+        return
+    bone_names, weights = hairing.hair_weights(co, tris, custom)
+    on_bun = own_weight(bone_names, weights, index + 1)
+    bun = part == names.index("bun")
+    standing = bun & (custom.head_distance(co) > custom.cap_depth + hairbun.MASS_FULL)
+    cap = part == names.index("cap")
+    print("      {:d} standing bun vertices, {:.3f} on the bun's bones on average; the cap {:.2e} at most".format(
+        int(standing.sum()), float(on_bun[standing].mean()), float(on_bun[cap].max())))
+    check(standing.any() and float(on_bun[standing].mean()) >= 0.9,
+          "bun weights: the standing bun follows its bones ({:.3f} on average)".format(float(on_bun[standing].mean())))
+    check(float(on_bun[cap].max()) <= 1e-3,
+          "bun weights: the cap under and around the bun stays off its bones ({:.2e} at most)".format(
+              float(on_bun[cap].max())))
+    check(float(np.abs(weights.sum(1) - 1.0).max()) < 1e-6,
+          "bun weights: rows add up to 1 ({:.2e} off at most)".format(float(np.abs(weights.sum(1) - 1.0).max())))
+    planned_names, planned = hairing.hair_weights(co, tris, own_rig(rig(MIQOTE), plans, custom.cap_depth))
+    check(planned_names == bone_names and float(np.abs(planned - weights).max()) < 1e-3,
+          "bun weights: the plans' rig without Blender weights as the armature's ({:.2e})".format(
+              float(np.abs(planned - weights).max()) if planned_names == bone_names else math.inf))
+    # Built again: the old bun chain hands its kind to no chain rooted next to it...
+    root = np.array(armature.data.bones[hairrig.bone_name(index, 0)].head_local) + np.array((0.01, 0.0, 0.0))
+    near = hairrig.ChainPlan("back", np.vstack((root, root - (0.0, 0.0, 0.05))), root - (0.0, 0.0, 0.10), 0.0, False,
+                             0.0, np.zeros(0, dtype=np.int64))
+    kept = hairrig.keep_kinds(armature, [near])
+    check(kept[0].kind == "back", "bun weights: an old bun chain gives no chain next to it its kind ({})".format(
+        kept[0].kind))
+    # ...and with another kind picked in the list for it, the bun chain stays a bun chain.
+    armature.magic_fit_hair_rig.chains[index].kind = "back"
+    again = hairrig.keep_kinds(armature, hairrig.plan_rig(co, tris, rig(MIQOTE), cap=custom.cap_depth,
+                                                          counts=counts(back=1, bangs=0, bun=1)))
+    check([plan.kind for plan in again] == [plan.kind for plan in plans],
+          "bun weights: built again, the bun chain keeps its kind ({})".format([plan.kind for plan in again]))
+
+
+def test_bun_moved_rig():
+    # Hair whose armature has its head elsewhere: the same bun chain and the same weights, moved. A bun chain far from
+    # any hair takes none.
+    model_rig = rig(MIQOTE)
+    co, tris, _ids = bun_and_neck()
+    asked = counts(back=1, bangs=0, bun=1)
+    offset = np.array((0.3, -0.2, 0.1))
+    chains, _made, _short = hairlanes.plan(co, tris, model_rig, counts=asked)
+    moved, _made, _short = hairlanes.plan(co + offset, tris, model_rig.moved(offset), counts=asked)
+    check(by(chains, "bun") and len(moved) == len(chains) and all(
+        a.kind == b.kind and np.allclose(a.joints, b.joints + offset, rtol=0.0, atol=1e-6)
+        and np.allclose(a.tip, b.tip + offset, rtol=0.0, atol=1e-6) for a, b in zip(moved, chains)),
+        "bun moved rig: the same chains, moved by the offset ({} vs {})".format(kinds_of(moved), kinds_of(chains)))
+    cap = hairing.cap_depth(co, tris, model_rig)
+    custom = own_rig(model_rig, chains, cap)
+    names, weights = hairing.hair_weights(co, tris, custom, layer_range=0.0)
+    _names, shifted = hairing.hair_weights(co + offset, tris, custom.moved(offset), layer_range=0.0)
+    check(custom.moved(offset).buns.keys() == custom.buns.keys() and float(np.abs(shifted - weights).max()) < 1e-6,
+          "bun moved rig: the same weights ({:.2e} apart)".format(float(np.abs(shifted - weights).max())))
+    far = hairbun.follow(co, tris, model_rig, cap, np.array((0.3, 0.0, 1.0)), np.array((0.3, 0.0, 1.1)))
+    check(not far.any(), "bun moved rig: a bun chain far from the hair takes none of it")
+
+
+def bun_scene():
+    """`rig_scene` of `bun_and_neck` with one back chain and one bun chain: (armature, plans, points, triangles,
+    the bun's chain index, which points stand off the head in the bun beyond `hairbun.MASS_FULL`)."""
+    _obj, armature, plans, _bones, co, tris, part, names = rig_scene(bun_and_neck, counts(back=1, bangs=0, bun=1))
+    index = next(c for c, plan in enumerate(plans) if plan.kind == "bun")
+    custom = hairrig.custom_rig(armature, MIQOTE)
+    standing = (part == names.index("bun")) & (custom.head_distance(co) > custom.cap_depth + hairbun.MASS_FULL)
+    return armature, plans, co, tris, index, standing
+
+
+def test_bun_moved_armature():
+    # The armature moved off the origin, the hair with it: the rig reads the bun's tip where it was on the head, and
+    # the weights are the same.
+    armature, _plans, co, tris, index, _standing = bun_scene()
+    custom = hairrig.custom_rig(armature, MIQOTE)
+    names, weights = hairing.hair_weights(co, tris, custom, layer_range=0.0)
+    offset = np.array((0.3, -0.2, 0.1))
+    armature.location = Vector(offset.tolist())
+    bpy.context.view_layer.update()
+    moved = hairrig.custom_rig(armature, MIQOTE)
+    first = hairrig.bone_name(index, 0)
+    tips = (custom.buns[first][1], moved.buns.get(first, ((), np.full(3, np.inf)))[1])
+    _names, shifted = hairing.hair_weights(co + offset, tris, moved, layer_range=0.0)
+    print("      offset {}, tip {} -> {}, weights {:.2e} apart".format(
+        np.round(moved.offset, 6).tolist(), np.round(tips[0], 4).tolist(), np.round(tips[1], 4).tolist(),
+        float(np.abs(shifted - weights).max())))
+    check(np.allclose(moved.offset, offset, rtol=0.0, atol=1e-5) and np.allclose(tips[0], tips[1], rtol=0.0, atol=1e-5)
+          and float(np.abs(shifted - weights).max()) < 1e-4,
+          "bun moved armature: the same tip on the head and the same weights")
+
+
+def test_bun_branch():
+    # A bone extruded off the bun's first bone is a chain of its own hanging from it (`hairrig.sync_rig`): the bun's
+    # hair still follows the bun's bones once, its last bone as much as before.
+    armature, _plans, co, tris, index, standing = bun_scene()
+    bun_bones = [hairrig.bone_name(index, 0), hairrig.bone_name(index, 1)]
+    names, before = hairing.hair_weights(co, tris, hairrig.custom_rig(armature, MIQOTE), layer_range=0.0)
+    last_before = before[:, names.index(bun_bones[1])]
+    bpy.context.view_layer.objects.active = armature
+    bpy.ops.object.mode_set(mode='EDIT')
+    root = armature.data.edit_bones[bun_bones[0]]
+    branch = armature.data.edit_bones.new("Branch")
+    branch.head = root.head + Vector((0.05, 0.0, 0.01))
+    branch.tail = branch.head + Vector((0.03, 0.0, -0.03))
+    branch.parent = root
+    hairrig.sync_rig(bpy.context, armature, MIQOTE)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    custom = hairrig.custom_rig(armature, MIQOTE)
+    rooted = [chain for chain in hairing.chains_of(custom.hair_bones()) if chain.root == bun_bones[0]]
+    names, weights = hairing.hair_weights(co, tris, custom, layer_range=0.0)
+    on_bun = weights[:, [names.index(name) for name in bun_bones]].sum(1)
+    last = weights[:, names.index(bun_bones[1])]
+    print("      {:d} chains from the bun's root; on the bun {:.3f}, its last bone {:.3f} (before {:.3f})".format(
+        len(rooted), float(on_bun[standing].mean()), float(last[standing].mean()), float(last_before[standing].mean())))
+    check(len(rooted) == 2 and list(custom.buns[bun_bones[0]][0]) == bun_bones,
+          "bun branch: two chains from the bun's root, the bun chain its own two bones")
+    check(float(on_bun[standing].mean()) >= 0.9
+          and abs(float(last[standing].mean() - last_before[standing].mean())) < 0.02
+          and float(np.abs(weights.sum(1) - 1.0).max()) < 1e-6,
+          "bun branch: the bun follows its bones once, its last bone as before, rows add up to 1")
+
+
+def test_bun_hand_set():
+    # A bun chain of one bone, and a chain along the bun from Add Chain whose kind is set to Bun by hand: rows add up to
+    # 1, and the standing bun follows the chain.
+    model_rig = rig(MIQOTE)
+    co, tris, ids = bun_and_neck()
+    cap = hairing.cap_depth(co, tris, model_rig)
+    planned = by(hairlanes.plan(co, tris, model_rig, cap=cap, counts=counts(back=1, bangs=0, bun=1))[0], "bun")[0]
+    one = hairrig.ChainPlan("bun", planned.joints[:1].copy(), planned.tip.copy(), planned.area, True, planned.angle,
+                            planned.vertices)
+    selected = hairrig.plan_selection(co, tris, model_rig, ids["bun"], cap=cap)
+    check(selected is not None, "bun hand set: the bun makes a chain from a selection")
+    if selected is None:
+        return
+    selected.kind = "bun"
+    standing = np.zeros(len(co), dtype=bool)
+    standing[ids["bun"]] = True
+    standing &= model_rig.head_distance(co) > cap + hairbun.MASS_FULL
+    for label, plan in (("one bone", one), ("Add Chain, set to Bun", selected)):
+        names, weights = hairing.hair_weights(co, tris, own_rig(model_rig, [plan], cap), layer_range=0.0)
+        on = own_weight(names, weights, 1)
+        print("      {:s}: {:d} bones, {:.3f} on it on average over the standing bun".format(
+            label, len(plan.joints), float(on[standing].mean())))
+        check(float(np.abs(weights.sum(1) - 1.0).max()) < 1e-6 and float(on[standing].mean()) >= 0.8,
+              "bun hand set: {:s}: rows add up to 1 and the standing bun follows it".format(label))
 
 
 def test_own_neck_weight():
@@ -2871,7 +3126,10 @@ def main():
                      test_kind_change_writes_json,
                      test_state_keeps_light, test_state_keeps_columns, test_old_rig_state, test_chain_along,
                      test_ramp_from_first_joint, test_short_chain_joints,
-                     test_strand_below_root, test_cap_stays, test_bun_light, test_own_neck_weight, test_ramp_follows_edited_bone,
+                     test_strand_below_root, test_cap_stays, test_bun_light, test_bun_counts, test_lanes_bun_chain,
+                     test_lanes_bun_detect, test_lanes_bun_none, test_bun_weights, test_bun_moved_rig,
+                     test_bun_moved_armature, test_bun_branch, test_bun_hand_set, test_own_neck_weight,
+                     test_ramp_follows_edited_bone,
                      test_selection_chain, test_selection_two_cards, test_selection_stacked_cards, test_add_chain,
                      test_add_chain_keeps_edits, test_delete_chain, test_delete_chain_unsynced,
                      test_lanes_low_poly_card, test_lanes_detect_builds,

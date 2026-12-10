@@ -300,6 +300,7 @@ def _draw_hair_main(layout, settings, hang=True, spacing=False):
         col.prop(settings, "hair_side_chains_left")
         col.prop(settings, "hair_side_chains_right")
         col.prop(settings, "hair_bang_chains")
+        col.prop(settings, "hair_bun_chains")
         layout.operator(MAGIC_FIT_OT_detect_hair_chains.bl_idname, icon='VIEWZOOM')
 
 

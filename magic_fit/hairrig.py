@@ -11,7 +11,9 @@ has a chain. Own Skeleton builds the chains from the mesh.
   depth) (`_hanging`, `hangs`). The hair lying on the cap stays with the head.
 - The chains are planned by `hairlanes` from the shape of the hanging hair, area by area (back, left and right
   side, bangs; the tail with Hair Type Ponytail): each area cut into lanes side by side, as many as its chain count
-  (`ChainCounts`), a chain down each (`plan_layout`, `plan_rig`). Detect proposes the counts (`detect_counts`).
+  (`ChainCounts`), a chain down each (`plan_layout`, `plan_rig`). Detect proposes the counts (`detect_counts`), all
+  but Bun Chains: a bun chain each on the largest masses standing on the head (`hairbun`), whose hair no other
+  chain takes.
 
 The user can also add a chain along hair they select (`plan_selection`, Add Chain): the selected vertices make one
 lock (`Lock`), rooted in each loose part where they come closest to the scalp and measured along the whole mesh from
@@ -90,19 +92,22 @@ MAX_HAIR_BONES = 48
 # How wide a chain's share of the hair is (metres) when Detect counts the chains an area gets (`hairlanes.detect`;
 # plan_layout's ``spacing``, the Chain Spacing setting).
 CHAIN_SPACING = 0.08
-# The chains per area the user sets (the Back, Ponytail, Side and Bang Chains settings; plan_layout's ``counts``):
+# The chains per area the user sets (the Back, Ponytail, Side, Bang and Bun Chains settings; plan_layout's ``counts``):
 # ``back`` chains side by side across the back hair, ``ponytail`` across the tail Hair Type Ponytail ties, ``left``
 # and ``right`` across the side hair on the character's left (+X) and right, ``bangs`` across the bangs (around the
-# whole head on short hair, `hairlanes.areas`).
-ChainCounts = namedtuple("ChainCounts", "back ponytail left right bangs")
-# The fewest and most chains of each area (`ChainCounts`'s fields); 0 builds none there (Detect proposes 1 at least).
-COUNT_RANGES = {"back": (0, 4), "ponytail": (0, 3), "left": (0, 2), "right": (0, 2), "bangs": (0, 6)}
+# whole head on short hair, `hairlanes.areas`), ``bun`` one each on the largest masses standing on the head
+# (`hairbun`; 0 when left out).
+ChainCounts = namedtuple("ChainCounts", "back ponytail left right bangs bun", defaults=(0,))
+# The fewest and most chains of each area (`ChainCounts`'s fields); 0 builds none there (Detect proposes 1 at least,
+# and never proposes Bun Chains).
+COUNT_RANGES = {"back": (0, 4), "ponytail": (0, 3), "left": (0, 2), "right": (0, 2), "bangs": (0, 6), "bun": (0, 2)}
 # A rig over its budget (MAX_HAIR_BONES) keeps its chains and lengthens their bones: BONE_SPACING grows by this
 # and every chain is planned again, until the rig fits or every chain has CHAIN_BONES[0] bones (user ruling: scale
 # the bones up rather than drop back chains).
 BONE_GROWTH = 1.25
-# The kinds of chain, by where the lock leaves the head and how long it is (see chain_kind).
-KINDS = ("bangs", "side", "back", "ponytail")
+# The kinds of chain, by where the lock leaves the head and how long it is (see chain_kind); a bun chain (Bun Chains,
+# `hairbun`) holds a mass standing on the head, which follows it whole (`hairing.hair_weights`).
+KINDS = ("bangs", "side", "back", "ponytail", "bun")
 # Bangs: a root this close to straight in front (degrees around the head's axis, 0 in front)...
 BANGS_ANGLE = 45.0
 # ...and a spine no longer than this (metres).
@@ -531,7 +536,7 @@ def plan_selection(points, tris, rig, selected, *, cap=None, bones=0, weld=None)
     return plan
 
 
-AREAS = ("back", "ponytail", "left", "right", "bangs")
+AREAS = ("back", "ponytail", "left", "right", "bangs", "bun")
 
 
 def plan_rig(points, tris, rig, **options):
@@ -555,15 +560,17 @@ def plan_layout(points, tris, rig, *, cap=None, weld=None, max_bones=MAX_HAIR_BO
                           ponytail=ponytail, counts=counts)
 
 
-def detect_counts(points, tris, rig, *, cap=None, weld=None, spacing=CHAIN_SPACING, ponytail=False):
+def detect_counts(points, tris, rig, *, cap=None, weld=None, spacing=CHAIN_SPACING, ponytail=False, bun=0):
     """The chain counts Detect proposes (`hairlanes.detect`, a chain per ``spacing`` metres, above 0, of each area's
-    width; ``ponytail``: Hair Type Ponytail): ({name in AREAS: count, clamped to COUNT_RANGES}, short). An area
-    without a chain to run is left out. Short hair has one count at most, its chains around the whole head: "bangs"."""
+    width; ``ponytail``: Hair Type Ponytail): ({name in AREAS: count, clamped to COUNT_RANGES}, short), measured on
+    the hair without what ``bun`` (Bun Chains) bun chains take, as `plan_layout` leaves it. An area without a chain
+    to run is left out, and so is "bun", always: Bun Chains stays as the user set it. Short hair has one count at
+    most, its chains around the whole head: "bangs"."""
     if spacing <= 0.0:
         raise ValueError("The chain spacing must be above 0")
     # hairlanes imports this module.
     from . import hairlanes
-    return hairlanes.detect(points, tris, rig, cap=cap, weld=weld, spacing=spacing, ponytail=ponytail)
+    return hairlanes.detect(points, tris, rig, cap=cap, weld=weld, spacing=spacing, ponytail=ponytail, bun=bun)
 
 
 # -----------------------------------------------------------------------------
@@ -652,16 +659,18 @@ def rig_edited(armature_object):
 def keep_kinds(armature_object, plans):
     """``plans`` (`ChainPlan`s, world space) with the kinds of the chains on ``armature_object`` (its rig
     state) whose first bone starts within KIND_REACH of theirs, nearest first, each chain's kind given once:
-    built again over the hair, the same locks keep the kinds the user picked. Others keep their own."""
+    built again over the hair, the same locks keep the kinds the user picked. Others keep their own. Bun chains
+    neither give nor take a kind: a chain is a bun chain only when Bun Chains planned it or the user picked Bun for
+    it in the list."""
     world = np.array(armature_object.matrix_world, dtype=np.float64)
     bones = armature_object.data.bones
     old = []
     for chain in armature_object.magic_fit_hair_rig.chains:
         first = bones.get(chain.bones.split(",")[0])
-        if first is not None and chain.kind in KINDS:
+        if first is not None and chain.kind in KINDS and chain.kind != "bun":
             old.append((_transform(world, first.head_local), chain.kind))
     pairs = sorted((float(np.linalg.norm(plan.joints[0] - root)), p, o)
-                   for p, plan in enumerate(plans) for o, (root, _kind) in enumerate(old))
+                   for p, plan in enumerate(plans) if plan.kind != "bun" for o, (root, _kind) in enumerate(old))
     given, taken = set(), set()
     for distance, p, o in pairs:
         if distance > KIND_REACH:
@@ -1028,7 +1037,8 @@ def custom_rig(armature_object, race, reference=None):
     (``reference.rig(race, 0)``) and the armature's hair bones (BONE_PREFIX), the latter in the game's frame
     (ALONG_X: each one's X runs from its head to its tail). Moved by the armature's offset
     (`hairing.armature_offset`), like a vanilla rig, and ``custom``: the body's hair bones take none of the
-    hair. It carries the rig state's cap depth (None when unknown) and light chains (their first bones)."""
+    hair. It carries the rig state's cap depth (None when unknown), light chains (their first bones) and bun chains
+    (by their first bones: their bones, root to tip, and where the last one ends, in the rig's model space)."""
     reference = hairing.Reference.get() if reference is None else reference
     base = reference.rig(race, 0)
     offset = hairing.armature_offset(armature_object, base)
@@ -1047,5 +1057,12 @@ def custom_rig(armature_object, race, reference=None):
         skeleton.append(bone.name)
     state = armature_object.magic_fit_hair_rig
     light = {chain.bones.split(",")[0] for chain in state.chains if chain.light}
+    buns = {}
+    for chain in state.chains:
+        names = [name for name in chain.bones.split(",") if name]
+        last = armature_object.data.bones.get(names[-1]) if chain.kind == "bun" and names else None
+        if last is not None and all(name in skeleton for name in names):
+            buns[names[0]] = (names, _transform(world, last.tail_local) - offset)
     return hairing.HairRig(race, 0, bones, base.head_field, skeleton, custom=True,
-                           cap_depth=state.cap_depth if state.cap_depth >= 0.0 else None, light=light).moved(offset)
+                           cap_depth=state.cap_depth if state.cap_depth >= 0.0 else None, light=light,
+                           buns=buns).moved(offset)
