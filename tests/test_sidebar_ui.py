@@ -182,8 +182,8 @@ def steps():
         "https://www.xivmodarchive.com/user/124593",
         "https://github.com/link-0402/MagicFit",
         "https://discord.gg/w5vzsPXsE7",
-        "https://buymeacoffee.com/luci_xiv",
-    ], "the links go to XIV Mod Archive, GitHub, Discord and Buy Me a Coffee")
+        "https://ko-fi.com/luci_xiv",
+    ], "the links go to XIV Mod Archive, GitHub, Discord and Ko-fi")
     if SHOTS:
         with bpy.context.temp_override(window=window, area=area):
             bpy.ops.screen.screenshot(filepath=os.path.join(SHOTS, "sidebar_19_links.png"))
