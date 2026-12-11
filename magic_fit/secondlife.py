@@ -5,8 +5,9 @@
 Firestorm exports each prim's mesh filling the -0.5..0.5 cube; the Collada importer gives the object the prim's
 scale and a location that every piece of the export shares. So each piece has its true size, but not its place on
 the body, nor always its turn (see TURNS). Line Up loads the Second Life body the clothes were made for (an eBody
-devkit, set in the add-on's preferences), puts the pieces on it by turning them together about Z and moving each,
-and then lines that body up with the FFXIV body, the pieces along with it (see `line_up`).
+devkit, set in the add-on's preferences), puts the pieces on it by turning them together about Z and moving each
+(pieces that meet at their edges as one, see SEAM_GAP), and then lines that body up with the FFXIV body, the pieces
+along with it (see `line_up`).
 """
 
 import os
@@ -103,16 +104,24 @@ def _small(obj):
     return max(obj.dimensions) < ROOT_SIZE and len(obj.data.vertices) < ROOT_VERTICES
 
 
+def _spot(obj):
+    """Where piece ``obj`` sits: the middle of its bounds, in world space. A prim's mesh fills a cube about its
+    origin, so that is its location, and it stays where it was once its transforms are applied (Ctrl+A puts every
+    origin at the world's)."""
+    corners = np.array([tuple(corner) for corner in obj.bound_box])
+    return obj.matrix_world @ Vector(tuple((corners.min(axis=0) + corners.max(axis=0)) / 2.0))
+
+
 def _is_root(obj, prims):
     """Whether ``obj`` is an export's root prim: small, away from every larger piece (each export's root sits
     at the origin, so two imports' roots share a spot). Without larger pieces (earrings, nails), away from every
-    other piece: an export's pieces share a spot."""
+    other piece: an export's pieces share a spot (see `_spot`)."""
     if not _small(obj):
         return False
-    here = obj.matrix_world.translation
+    here = _spot(obj)
     others = ([other for other in prims if other != obj and not _small(other)] or
               [other for other in prims if other != obj])
-    return all((other.matrix_world.translation - here).length > SAME_SPOT for other in others)
+    return all((_spot(other) - here).length > SAME_SPOT for other in others)
 
 
 def import_state(meshes):
@@ -632,6 +641,392 @@ def borrow_groups(piece, body_points, body_groups):
             group.add(np.flatnonzero(levels == level).tolist(), level / 255.0, 'REPLACE')
 
 
+# -----------------------------------------------------------------------------
+# Pieces that meet at their edges
+
+# Firestorm's exports lose where each piece was worn (every piece comes in centred on one spot), and Line Up placed each
+# piece on its own, so pieces of one garment parted at their seams: the Isla Jump's strap stood off the top (2026-12-11).
+# But where two pieces meet, the file still tells how: after one move, one piece's open border lies on the other's. Such
+# pieces are put together first and placed as one (`seams`, `seam_groups`). Measured on 96 Firestorm exports (2026-12-11,
+# borders welded at WELD; a piece's "share": its border points within SEAM_GAP of the other's border; "whole": the lesser
+# of the two pieces' vertices within SEAM_GAP of the other's): seams of a garment 178 to 1,160 border points, shares
+# 58-100 % (the Isla Jump's top and strap 58/59 %), whole 0-20 %, moves up to 439 mm (the Africka Boots' soles); hair
+# layers and duplicate variants whole 48-100 % (Moon hair 52-94 %, the Magika Admire 58 % with shares of 52 %, DOUX
+# 66-100 %, the Magika Liv 51 %, a bodysuit's layer 48 %); pieces that only touch here and there shares under 50 %
+# (Distress Shorts 15/7 %, Moon hair layers 47/48 % with whole 41 %, Magika Ashley 35 %).
+SEAM_GAP = 0.0005
+SEAM_POINTS = 8
+SEAM_SHARE = 0.5
+COPY_SHARE = 0.4
+# The move is voted for (`_voted`): SEAM_VOTERS border points of the piece with the shorter border, each difference to
+# the other's border binned SEAM_BIN (m) wide, the SEAM_PEAKS fullest bins tried on SEAM_SAMPLE of its border points,
+# and on all of them only when a share reaches SEAM_SHARE * SEAM_LIKELY there; whole is counted on SEAM_CHECK points.
+# Over the 96 exports this took at most 2.3 s (the DOUX Yeji hair's 11 pieces), 1.1 s for the Magika Admire hair's 10
+# of up to 54,542 vertices. Sliding the border onto the other's from a few starts instead (translation-only ICP) found
+# other seams with each sample size, and 10 s for the Admire: it stopped 7 mm short of the Isla Jump's two halves, 4 %
+# of their borders on each other where 90 % meet. Within a group, a pair whose move disagrees with the others' by over
+# SEAM_AGREE (m) is left out.
+SEAM_VOTERS = 16
+SEAM_BIN = 0.004
+SEAM_PEAKS = 8
+SEAM_SAMPLE = 256
+SEAM_LIKELY = 0.6
+SEAM_CHECK = 2048
+SEAM_AGREE = 0.001
+
+
+def _border(points, tris):
+    """(the open border's points, every point) of the triangles ``tris`` of ``points``, points on one spot (within
+    WELD: Second Life splits its meshes along UV seams) taken once."""
+    key = np.round(np.asarray(points, dtype=np.float64) / WELD).astype(np.int64)
+    _keys, first, weld = np.unique(key, axis=0, return_index=True, return_inverse=True)
+    weld = weld.ravel()
+    spots = points[first]
+    if not len(tris):
+        return spots[:0], spots
+    corners = weld[np.asarray(tris, dtype=np.int64).reshape(-1, 3)]
+    edges = np.sort(np.concatenate((corners[:, [0, 1]], corners[:, [1, 2]], corners[:, [2, 0]])), axis=1)
+    edges = edges[edges[:, 0] != edges[:, 1]]
+    codes, counts = np.unique(edges[:, 0] * len(spots) + edges[:, 1], return_counts=True)
+    once = codes[counts == 1]
+    return spots[np.unique(np.concatenate((once // len(spots), once % len(spots))))], spots
+
+
+def _sample(points, count, seed=0):
+    if len(points) <= count:
+        return points
+    return points[np.random.default_rng(seed).choice(len(points), count, replace=False)]
+
+
+def _voted(voters, border):
+    """Moves that may lay the points ``voters`` on the points ``border``: every difference of a point of ``border``
+    and a voter binned SEAM_BIN wide, the mean difference in each of the SEAM_PEAKS fullest bins. Points that meet all
+    give one difference, so the move that lays the most voters on the border fills a bin (or the few it straddles)."""
+    differences = (border[None] - voters[:, None]).reshape(-1, 3)
+    bins = np.floor(differences / SEAM_BIN).astype(np.int64)
+    bins -= bins.min(axis=0)
+    span = bins.max(axis=0) + 1
+    codes = (bins[:, 0] * span[1] + bins[:, 1]) * span[2] + bins[:, 2]
+    _codes, inverse, votes = np.unique(codes, return_inverse=True, return_counts=True)
+    inverse = inverse.ravel()
+    return [differences[inverse == k].mean(axis=0) for k in np.argsort(-votes, kind="stable")[:SEAM_PEAKS]]
+
+
+def _on(tree, points):
+    """Whether each of ``points`` lies within SEAM_GAP of a point of ``tree``."""
+    return tree.query(points, distance_upper_bound=SEAM_GAP)[0] < SEAM_GAP
+
+
+def _settle(moving, tree, move, reach=SEAM_GAP, steps=5):
+    """``move`` refined on the points of ``moving`` that lie within ``reach`` of those of ``tree`` only."""
+    move = np.array(move, dtype=np.float64)
+    for _step in range(steps):
+        distance, nearest = tree.query(moving + move, distance_upper_bound=reach)
+        near = distance < reach
+        if near.sum() < 3:
+            break
+        step = (tree.data[nearest[near]] - (moving[near] + move)).mean(axis=0)
+        move += step
+        if np.linalg.norm(step) < 1e-8:
+            break
+    return move
+
+
+def seams(points, tris):
+    """The pieces (``points``: each one's world points, ``tris``: its triangles) whose open borders meet after one
+    move (see SEAM_GAP): (i, j, the move of piece i laying its border on piece j's) for each pair, i < j."""
+    return _seams(points, tris)[0]
+
+
+def _seams(points, tris):
+    """`seams`, and for each piece the first piece it is again (itself when none, see below)."""
+    from .robust_transfer import dependencies
+    dependencies.add_dll_directories()
+    from scipy.spatial import cKDTree
+
+    borders, spots = [], []
+    for where, faces in zip(points, tris):
+        border, welded = _border(np.asarray(where, dtype=np.float64), faces)
+        borders.append((border, cKDTree(border), _sample(border, SEAM_SAMPLE)) if len(border) >= SEAM_POINTS else None)
+        spots.append(welded)
+    trees = {}
+
+    def lies_on(where, others, move=0.0):
+        """The share of the points ``where`` (at most SEAM_CHECK) within SEAM_GAP of piece ``others``' after
+        ``move``."""
+        if others not in trees:
+            trees[others] = cKDTree(spots[others])
+        return _on(trees[others], _sample(where, SEAM_CHECK) + move).mean()
+
+    def whole(k, others, move=0.0):
+        return lies_on(spots[k], others, move)
+
+    def mirrored(k):
+        """Piece k's welded points mirrored in Y about the middle of its bounds."""
+        flipped = spots[k].copy()
+        flipped[:, 1] = flipped[:, 1].min() + flipped[:, 1].max() - flipped[:, 1]
+        return flipped
+
+    # A piece that is another one again (as many points and border points, all on the other's) is searched as that
+    # one: hair exports hold several (four pairs among the Magika Admire's ten pieces).
+    same = list(range(len(borders)))
+    for k, border in enumerate(borders):
+        same[k] = next((other for other in range(k) if same[other] == other and border is not None and
+                        borders[other] is not None and len(spots[other]) == len(spots[k]) and
+                        len(borders[other][0]) == len(border[0]) and whole(k, other) == 1.0), k)
+    known, found = {}, []
+    for i in range(len(borders)):
+        for j in range(i + 1, len(borders)):
+            if borders[i] is None or borders[j] is None or same[i] == same[j]:
+                continue
+            p, q = sorted((same[i], same[j]))
+            if (p, q) not in known:
+                # The piece with the shorter border moves: most of it lies on the other's where they meet.
+                a, b = (q, p) if len(borders[q][0]) < len(borders[p][0]) else (p, q)
+                move = _seam(borders[a], borders[b])
+                # Copies and layers lie on each other: much of each piece on the other. Of pieces that meet, the
+                # smaller can lie much on the larger (the Yoonon Top's: 48 %, the larger's 13 % on it), so the lesser
+                # share counts.
+                if move is not None and min(whole(a, b, move), whole(b, a, -move)) >= COPY_SHARE:
+                    move = None
+                # A left and a right boot at one spot: round tops meet, the shafts lie on each other mirrored.
+                if move is not None and lies_on(mirrored(a), b, move) >= COPY_SHARE:
+                    move = None
+                known[p, q] = move if move is None or a == p else -move
+            move = known[p, q]
+            if move is not None:
+                found.append((i, j, move if same[i] == p else -move))
+    return found, same
+
+
+def _seam(a, b):
+    """The move laying the border of piece ``a`` on that of ``b`` (each: its border points, their tree, a sample of
+    them) where it meets that (see SEAM_POINTS, SEAM_SHARE), or None."""
+    border_a, tree_a, sample_a = a
+    border_b, tree_b, sample_b = b
+    # Each voted move settled on the sample (within a bin, then within SEAM_GAP), the one laying the most of it on b's
+    # border kept; of the best two, the one laying the most of a's whole border there (a move one row of points along a
+    # seam can do nearly as well on a sample).
+    tried = []
+    for move in _voted(_sample(sample_a, SEAM_VOTERS), border_b):
+        move = _settle(sample_a, tree_b, _settle(sample_a, tree_b, move, SEAM_BIN))
+        tried.append((int(_on(tree_b, sample_a + move).sum()), move))
+    tried.sort(key=lambda found: -found[0])
+    likely = SEAM_SHARE * SEAM_LIKELY
+    if tried[0][0] < likely * len(sample_a) and _on(tree_a, sample_b - tried[0][1]).mean() < likely:
+        return None
+    settled = [_settle(border_a, tree_b, move) for _count, move in tried[:2 if len(sample_a) < len(border_a) else 1]]
+    move = max(settled, key=lambda move: int(_on(tree_b, border_a + move).sum()))
+    on_b, on_a = _on(tree_b, border_a + move), _on(tree_a, border_b - move)
+    if on_b.sum() < SEAM_POINTS or max(on_b.mean(), on_a.mean()) < SEAM_SHARE:
+        return None
+    return move
+
+
+def _links(pairs):
+    links = {}
+    for i, j, move in pairs:
+        links.setdefault(i, []).append((j, -move))  # piece i moved by move lies on piece j
+        links.setdefault(j, []).append((i, move))
+    return links
+
+
+def _moves_along(pairs, anchor, count):
+    """Each piece's move along ``pairs`` from ``anchor`` (unmoved), breadth first; None unless it reaches ``count``
+    pieces."""
+    links = _links(pairs)
+    moves, queue = {anchor: np.zeros(3)}, [anchor]
+    while queue:
+        k = queue.pop(0)
+        for other, step in links.get(k, ()):
+            if other not in moves:
+                moves[other] = moves[k] + step
+                queue.append(other)
+    return moves if len(moves) == count else None
+
+
+def _agree(moves, pairs):
+    return [(i, j, move) for i, j, move in pairs if np.linalg.norm(moves[i] - moves[j] - move) <= SEAM_AGREE]
+
+
+def seam_groups(sizes, pairs):
+    """The pieces (``sizes``: each one's vertex count) put together by ``pairs`` (from `seams`): (the groups, each
+    (its pieces' indices, each one's move), in the order of their first piece; the pairs they keep). In a group the
+    piece with the most vertices stays and the others move along the pairs. Where the pairs close a loop, one of them
+    may be wrong, so each way through the group that leaves one pair out is tried: the moves the most pairs agree with
+    (within SEAM_AGREE) are kept, of those the ones moving the pieces least (in a loop of three with one wrong pair,
+    each way agrees with two), and the pairs that disagree are left out."""
+    pairs = [(i, j, np.asarray(move, dtype=np.float64)) for i, j, move in pairs]
+    links = _links(pairs)
+    moves, groups = {}, []
+    for first in range(len(sizes)):
+        if first in moves:
+            continue
+        members, queue = {first}, [first]
+        while queue:
+            for other, _step in links.get(queue.pop(), ()):
+                if other not in members:
+                    members.add(other)
+                    queue.append(other)
+        anchor = max(sorted(members), key=lambda k: sizes[k])
+        inside = [pair for pair in pairs if pair[0] in members]
+        if len(inside) < len(members):
+            found = _moves_along(inside, anchor, len(members))
+        else:
+            ways = [way for way in (_moves_along(inside[:k] + inside[k + 1:], anchor, len(members))
+                                    for k in range(len(inside))) if way is not None]
+            found = min(ways, key=lambda way: (-len(_agree(way, inside)),
+                                               sum(np.linalg.norm(move) for move in way.values())))
+        moves.update(found)
+        members = sorted(members)
+        groups.append((members, [moves[k] for k in members]))
+    return groups, _agree(moves, pairs)
+
+
+# Pieces put together stay together while they are placed (every pair of vertices that met within 0.5 mm on the Second
+# Life body), but Line Up then moves each piece on its own (`lineup.plan`, `even_sides`, `lineup.ease` per mesh, the
+# carry), and they part again in places. Measured on 12 Firestorm exports (2026-12-11): medians about 0, p90 up to 4 mm,
+# the worst pairs 1.5-6.6 mm apart (the Isla Jump's halves 5.3 mm, the Africka Boots' soles 6.6, Artic Boots 5.9, Future
+# shorts 5.9, Valeria 4.9); with Fit Shape off `lineup.plan` alone opened them 1.6-6.1 mm, with it on mostly the ease
+# (Estreal: 0.008 mm after the carry, 4.85 after the ease), the Africka soles the carry (`sourcebody.carry`); each
+# piece's sides evened out and eased on its own, likely. So after Line Up the vertices that met are put back together
+# at their middle (`close_seams`), and each piece's vertices around move along smoothly (`spread_seam`), none from
+# SEAM_SPREAD (m) along the surface on. On those exports, with Fit Shape on and off, the vertices that met end
+# 0.0000 mm apart and the edges around keep 0.78-1.32 times their length, but where the closing moves of seam vertices
+# a few mm apart differ by 1-3 mm (the Estreal jumpsuit 0.86-1.38, the kelsi panties 0.73-1.94); reaching out 10 or
+# 20 times the largest move instead changed none of it, nor did cotangent weights (2026-12-11).
+SEAM_SPREAD = 0.02
+
+
+def seam_vertices(points, pairs):
+    """For each pair (i, j, move) of pieces put together (``points``: each one's world points, put together): (i,
+    vertices of i, j, vertices of j), two vertices that are each other's nearest in the other piece and lie within
+    SEAM_GAP. (Each vertex with every one within SEAM_GAP, a seam where one piece lies on the other, as the Blues
+    Panty's two layers, chains its vertices into one, and closing it pulls them all to one point.)"""
+    from .robust_transfer import dependencies
+    dependencies.add_dll_directories()
+    from scipy.spatial import cKDTree
+
+    trees, found = {}, []
+    for i, j, _move in pairs:
+        for k in (i, j):
+            if k not in trees:
+                trees[k] = cKDTree(points[k])
+        distance, theirs = trees[j].query(points[i], distance_upper_bound=SEAM_GAP)
+        ours = np.flatnonzero(distance < SEAM_GAP)
+        theirs = theirs[ours]
+        back = trees[i].query(points[j][theirs])[1]
+        ours, theirs = ours[back == ours], theirs[back == ours]
+        if len(ours):
+            found.append((i, ours, j, theirs))
+    return found
+
+
+def _shift_mesh(obj, shift):
+    """Move the vertices of mesh ``obj`` (every shape key) by ``shift`` (a row per vertex, world space)."""
+    local = shift @ np.linalg.inv(np.array(obj.matrix_world)[:3, :3]).T
+    mesh = obj.data
+    blocks = list(mesh.shape_keys.key_blocks) if mesh.shape_keys is not None else []
+    for data in [mesh.vertices] + [block.data for block in blocks]:
+        co = np.empty(len(mesh.vertices) * 3)
+        data.foreach_get("co", co)
+        data.foreach_set("co", (co.reshape(-1, 3) + local).ravel())
+    mesh.update()
+
+
+def spread_seam(points, tris, seam, moves, reach):
+    """The move of each vertex of a piece (``points``, triangles ``tris``) whose vertices ``seam`` move by ``moves``
+    (a row each): harmonic over its surface (coincident vertices welded, each edge weighted 1 / length^2), so the
+    vertices around follow smoothly, none from ``reach`` (m, along the surface) away from the seam on, nor those of
+    parts the seam isn't on. (Taking the move of the nearest seam vertex instead, neighbours took different ones:
+    edges up to 4.5 times as long on 13 Firestorm exports.)"""
+    from .robust_transfer import dependencies
+    dependencies.add_dll_directories()
+    import scipy.sparse as sparse
+    from scipy.sparse.csgraph import dijkstra
+    from scipy.sparse.linalg import splu
+    from .robust_transfer.weighttransfer import find_vertex_merge_map
+
+    points = np.asarray(points, dtype=np.float64)
+    tris = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+    merge = find_vertex_merge_map(points, WELD)
+    count = int(merge.max()) + 1
+    members = np.bincount(merge, minlength=count).astype(np.float64)
+    centres = np.stack([np.bincount(merge, points[:, k], count) for k in range(3)], axis=1) / members[:, None]
+    values = np.zeros((count, 3))
+    hits = np.bincount(merge[seam], minlength=count)
+    np.add.at(values, merge[seam], moves)
+    fixed = hits > 0
+    values[fixed] /= hits[fixed, None]
+    edges = merge[np.concatenate((tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]))]
+    edges = np.unique(np.sort(edges[edges[:, 0] != edges[:, 1]], axis=1), axis=0)
+    if len(edges):
+        rows, cols = edges[:, 0], edges[:, 1]
+        lengths = np.maximum(np.linalg.norm(centres[rows] - centres[cols], axis=1), 1e-9)
+        distance = dijkstra(sparse.coo_matrix((lengths, (rows, cols)), shape=(count, count)).tocsr(), directed=False,
+                            indices=np.flatnonzero(fixed), min_only=True, limit=reach)
+        free = np.flatnonzero(~fixed & (distance < reach))
+        if len(free):
+            links = 1.0 / lengths ** 2
+            degree = np.bincount(rows, links, count) + np.bincount(cols, links, count)
+            laplacian = sparse.coo_matrix((np.concatenate((-links, -links, degree)),
+                                           (np.concatenate((rows, cols, np.arange(count))),
+                                            np.concatenate((cols, rows, np.arange(count))))),
+                                          shape=(count, count)).tocsr()[free]
+            # The free vertices' rows, L x = 0: what the fixed ones (the seam's moves, the rest none) give.
+            values[free] = splu(laplacian[:, free].tocsc()).solve(-(laplacian @ values))
+    return values[merge]
+
+
+def close_seams(pieces, met):
+    """Put the vertices that met (``met``, from `seam_vertices`) of ``pieces`` back together, each at the middle of
+    those it met (and those they met: where three pieces meet, as a stacked copy and the piece both meet), each
+    piece's vertices around moved along (`spread_seam`)."""
+    if not met:
+        return
+    from .robust_transfer import dependencies
+    dependencies.add_dll_directories()
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    involved = sorted({k for i, _ours, j, _theirs in met for k in (i, j)})
+    where = [lineup.mesh_positions(pieces[k]) for k in involved]
+    start = dict(zip(involved, np.cumsum([0] + [len(points) for points in where])))
+    everything = np.concatenate(where)
+    first = np.concatenate([start[i] + ours for i, ours, _j, _theirs in met])
+    second = np.concatenate([start[j] + theirs for _i, _ours, j, theirs in met])
+    _count, label = connected_components(
+        coo_matrix((np.ones(len(first)), (first, second)), shape=(len(everything), len(everything))), directed=False)
+    seam = np.unique(np.concatenate((first, second)))
+    sums = np.zeros((len(everything), 3))
+    np.add.at(sums, label[seam], everything[seam])
+    middle = sums[label[seam]] / np.bincount(label[seam], minlength=len(everything))[label[seam], None]
+    for k, points in zip(involved, where):
+        mine = (seam >= start[k]) & (seam < start[k] + len(points))
+        move = middle[mine] - everything[seam[mine]]
+        _shift_mesh(pieces[k], spread_seam(points, lineup.mesh_tris(pieces[k]), seam[mine] - start[k], move,
+                                           SEAM_SPREAD))
+
+
+def _named(obj, copies):
+    return obj.name if not copies else "{:s} (and {:d} {:s})".format(obj.name, copies,
+                                                                     "copy" if copies == 1 else "copies")
+
+
+def joined_names(pieces, pairs, same):
+    """(name, name) of each two pieces of ``pairs`` put together, pieces that are another one again (``same``, from
+    `_seams`) told once with it: "A (and 2 copies)"."""
+    sides = {}
+    for i, j, _move in pairs:
+        if same[i] > same[j]:
+            i, j = j, i
+        found = sides.setdefault((same[i], same[j]), (set(), set()))
+        found[0].add(i)
+        found[1].add(j)
+    return [(_named(pieces[p], len(left) - 1), _named(pieces[q], len(right) - 1))
+            for (p, q), (left, right) in sides.items()]
+
+
 @dataclass
 class SecondLifeResult:
     """What `line_up` did: the names of the pieces it ``placed`` on the Second Life body, those that ``failed``
@@ -639,7 +1034,7 @@ class SecondLifeResult:
     name when the pieces were carried from it to the body by shape; else ``not_around`` says why not ("" when it
     wasn't asked for). ``copies``: (name, name of the larger piece) of the pieces left as they were because they are
     smaller copies of another (see COPY_SIZE). ``turn``: degrees about Z the pieces were turned to fit the Second Life
-    body (see TURNS)."""
+    body (see TURNS). ``joined``: (name, name) of the pieces put together where their edges meet (see SEAM_GAP)."""
     placed: list
     failed: list
     skipped: list
@@ -648,6 +1043,7 @@ class SecondLifeResult:
     not_around: str = ""
     copies: list = field(default_factory=list)
     turn: float = 0.0
+    joined: list = field(default_factory=list)
 
 
 def _surface(objects):
@@ -783,13 +1179,14 @@ def plan_around(pieces, loaded, body, depsgraph, stretch):
 
 
 def line_up(context, meshes, body, stretch, fit, around=True):
-    """Line up the Second Life import ``meshes`` with ``body``: the pieces put on the Second Life body, turned
-    together (`place_import`) and each moved, then that body lined up with ``body`` and the pieces along with it
-    (`lineup.plan`); with ``fit`` and
-    ``around``, the pieces carried from that body to ``body`` by shape (`plan_around`; when that can't be done,
-    lined up as without it). Root prims and smaller copies of other pieces (`smaller_copies`) stay as they are;
-    pieces that can't be placed go to the torso and move with it. Returns a SecondLifeResult; raises SecondLifeError
-    or lineup.LineUpError, leaving the pieces as they were."""
+    """Line up the Second Life import ``meshes`` with ``body``: the pieces put on the Second Life body, those that
+    meet at their edges put together first (`seams`), all turned together (`place_import`) and each piece, or pieces
+    put together, moved; then that body lined up with ``body`` and the pieces along with it (`lineup.plan`); with
+    ``fit`` and ``around``, the pieces carried from that body to ``body`` by shape (`plan_around`; when that can't be
+    done, lined up as without it), and the edges put together closed again (`close_seams`). Root prims and smaller
+    copies of other pieces (`smaller_copies`) stay as they are; pieces put together that can't be placed as one are
+    placed each on its own, and pieces that can't be placed go to the torso and move with it. Returns a
+    SecondLifeResult; raises SecondLifeError or lineup.LineUpError, leaving the pieces as they were."""
     from .robust_transfer import dependencies
     problem = dependencies.problem()  # placing pieces needs SciPy, evening sides robust-laplacian too
     if problem is not None:
@@ -810,6 +1207,16 @@ def line_up(context, meshes, body, stretch, fit, around=True):
         with loaded_body(body_setting()) as loaded:
             for obj in pieces:
                 bake(obj)
+            # Pieces that meet at their edges are put together, and placed as one.
+            each = [lineup.mesh_positions(obj) for obj in pieces]
+            pairs, same = _seams(each, [lineup.mesh_tris(obj) for obj in pieces])
+            together, joined = seam_groups([len(where) for where in each], pairs)
+            for members, moves in together:
+                for k, move in zip(members, moves):
+                    if np.any(move):
+                        pieces[k].data.transform(Matrix.Translation(Vector(move)))
+                        each[k] = each[k] + move
+            met = seam_vertices(each, joined)
             points, tris, groups = _surface([loaded.body] + loaded.feet)
             normals = surface_normals(points, tris)
             rig = lineup.rig_parts(loaded.armature)
@@ -817,20 +1224,39 @@ def line_up(context, meshes, body, stretch, fit, around=True):
             groups = hands_only({name: column for name, column in groups.items() if name in deforming}, rig)
             torso = torso_centre(lineup.armature_rig(loaded.armature, rig=rig)[2])
             placed, failed = [], []
-            turn, matrix, spread, placements = place_import([lineup.mesh_positions(obj) for obj in pieces], points,
-                                                            normals)
+            turn, matrix, spread, placements = place_import(
+                [np.concatenate([each[k] for k in members]) for members, _moves in together], points, normals)
             if turn:
                 for obj in pieces:
                     obj.data.transform(Matrix(matrix.tolist()))
-            middles = [(where.min(axis=0) + where.max(axis=0)) / 2.0 for where in spread]
-            placements = choose_together(middles, placements, [len(where) for where in spread])
-            for obj, where, placement in zip(pieces, spread, placements):
-                if placement.ok:
-                    offset = placement.offset
-                    placed.append(obj)
-                else:
-                    offset = torso - (where.min(axis=0) + where.max(axis=0)) / 2.0
-                    failed.append(obj)
+            # Pieces put together that can't be placed as one (a wrong pair, or pieces too far apart for one place on
+            # the body) go back where they were and are placed each on its own, as without seams, and no longer count
+            # as put together.
+            units, apart = [], set()
+            for (members, moves), where, placement in zip(together, spread, placements):
+                if placement.ok or len(members) == 1:
+                    units.append((members, where, placement))
+                    continue
+                apart.update(members)
+                for k, move in zip(members, moves):
+                    if np.any(move):
+                        pieces[k].data.transform(Matrix.Translation(Vector(-(matrix[:3, :3] @ move))))
+                        each[k] = each[k] - move
+                    alone = lineup.apply_matrix(matrix, each[k])
+                    units.append(([k], alone, place(alone, points, normals)))
+            joined = [pair for pair in joined if pair[0] not in apart]
+            met = [pair for pair in met if pair[0] not in apart]
+            middles = [(where.min(axis=0) + where.max(axis=0)) / 2.0 for _members, where, _placement in units]
+            placements = choose_together(middles, [placement for _members, _where, placement in units],
+                                         [len(where) for _members, where, _placement in units])
+            # Each group's move (to the torso when it can't be placed) goes to all its pieces.
+            offsets = {}
+            for (members, where, _placement), placement in zip(units, placements):
+                offset = placement.offset if placement.ok else torso - (where.min(axis=0) + where.max(axis=0)) / 2.0
+                offsets.update((k, (offset, placement.ok)) for k in members)
+            for k, obj in enumerate(pieces):
+                offset, ok = offsets[k]
+                (placed if ok else failed).append(obj)
                 obj.data.transform(Matrix.Translation(Vector(offset)))
             for obj in placed:
                 borrow_groups(obj, points, groups)
@@ -840,6 +1266,8 @@ def line_up(context, meshes, body, stretch, fit, around=True):
             planned = placed or failed
             result, around_name, not_around = _plan(planned, loaded, body, depsgraph, stretch, fit, around)
             lineup.write_meshes(result)
+            # Pieces at the torso move as one; those Line Up moved each on its own are put back together.
+            close_seams(pieces, [pair for pair in met if pieces[pair[0]] in planned])
             if placed:
                 torso = Matrix(result.solution.transforms[lineup.TORSO].tolist())
                 for obj in failed:
@@ -861,4 +1289,5 @@ def line_up(context, meshes, body, stretch, fit, around=True):
     result.armature = None  # the Second Life rig is gone; its rest pose never moves
     return SecondLifeResult([obj.name for obj in placed], [obj.name for obj in failed],
                             [obj.name for obj in roots], result, around_name, not_around,
-                            [(obj.name, larger.name) for obj, larger in copies.items()], turn)
+                            [(obj.name, larger.name) for obj, larger in copies.items()], turn,
+                            joined_names(pieces, joined, same))

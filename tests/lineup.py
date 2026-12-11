@@ -507,6 +507,60 @@ def prims_from(body, regions, shared, out=0.003, turn=0.0):
     return result
 
 
+def halves_from(body, name, groups, shared, out=0.003, axis=1, turn=0.0):
+    """The faces of ``body`` whose vertices are all in the vertex groups ``groups`` (most weight), cut in two along
+    the plane across ``axis`` through their middle (the body faces +X: by default y, a left and a right half, "<name>
+    Left" and "<name> Right"; axis 0: "<name> Front" and "<name> Back"). Each half keeps every vertex of its faces, so
+    the two share those along the cut, ``out`` (m) out along their normals, turned ``turn`` degrees about Z (as a
+    maker may upload a piece), and is a prim at the point ``shared``, as Firestorm centres every piece on one spot.
+    Returns (prim, the half's true centre, its vertices' indices in ``body``) each."""
+    mesh = body.data
+    co = np.empty(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", co)
+    points = co.reshape(-1, 3) + out * np.array([tuple(v.normal) for v in mesh.vertices])
+    wanted = {body.vertex_groups[group].index for group in groups if group in body.vertex_groups}
+    best = [max(vert.groups, key=lambda element: element.weight).group if len(vert.groups) else -1
+            for vert in mesh.vertices]
+    faces = [tuple(poly.vertices) for poly in mesh.polygons if all(best[i] in wanted for i in poly.vertices)]
+    used = np.unique(np.concatenate([np.array(face) for face in faces]))
+    middle = (points[used, axis].min() + points[used, axis].max()) / 2.0
+    result = []
+    for side, sign in (("Left", 1.0), ("Right", -1.0)) if axis == 1 else (("Front", 1.0), ("Back", -1.0)):
+        half = [face for face in faces if sign * (points[list(face), axis].mean() - middle) > 0.0]
+        keep = np.unique(np.concatenate([np.array(face) for face in half]))
+        remap = {int(old): new for new, old in enumerate(keep)}
+        piece = points[keep]
+        if turn:
+            centre = (piece.min(axis=0) + piece.max(axis=0)) / 2.0
+            piece = centre + (piece - centre) @ _turn_z(turn).T
+        prim, centre = _prim("{:s} {:s}".format(name, side), piece,
+                             [tuple(remap[i] for i in face) for face in half], shared)
+        result.append((prim, centre, keep))
+    return result
+
+
+def shaft_prims(shared, radius=0.05, height=0.3, rings=31, segments=16, bulge=0.015):
+    """A left and a right boot shaft as prims at the point ``shared``: open tubes of round rings along Z, the left one
+    bulging out (+Y) above its middle and in (-Y) below it, as far each way, the right one its mirror image in Y. Their
+    end rings are round and alike, so the ends of one lie on the other's after no move, and little else does.
+    Returns (left, right)."""
+    angles = 2.0 * math.pi * np.arange(segments) / segments
+    points = []
+    for ring in range(rings):
+        z = height * ring / (rings - 1)
+        swell = bulge * math.sin(math.pi * z / height) ** 2
+        outer, inner = swell * (1.0 + 0.5 * math.sin(2.0 * math.pi * z / height)), \
+            swell * (1.0 - 0.5 * math.sin(2.0 * math.pi * z / height))
+        reach = radius + outer * np.maximum(np.sin(angles), 0.0) + inner * np.maximum(-np.sin(angles), 0.0)
+        points.extend(zip(reach * np.cos(angles), reach * np.sin(angles), np.full(segments, z)))
+    faces = [(ring * segments + s, ring * segments + (s + 1) % segments, (ring + 1) * segments + (s + 1) % segments,
+              (ring + 1) * segments + s) for ring in range(rings - 1) for s in range(segments)]
+    points = np.array(points)
+    mirrored = points * (1.0, -1.0, 1.0)
+    return (_prim("Shaft Left", points, faces, shared)[0],
+            _prim("Shaft Right", mirrored, [face[::-1] for face in faces], shared)[0])
+
+
 def _turn_z(degrees):
     angle = np.radians(degrees)
     return np.array(((np.cos(angle), -np.sin(angle), 0.0), (np.sin(angle), np.cos(angle), 0.0), (0.0, 0.0, 1.0)))

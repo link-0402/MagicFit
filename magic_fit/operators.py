@@ -4875,6 +4875,9 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
         if done.turn:
             what += " (turned {:.0f}° to fit the Second Life Body)".format(done.turn)
         self._report_lined_up(done.plan, what, body, started, around)
+        if done.joined:
+            self.report({'INFO'}, "Put together where their edges meet: {:s}".format(
+                ", ".join("{:s} and {:s}".format(*pair) for pair in done.joined)))
         if done.not_around:
             self.report({'WARNING'}, "Not fitted around the Second Life Body: {:s}".format(done.not_around))
         if done.failed:
