@@ -12,7 +12,7 @@ import traceback
 
 import bpy
 import numpy as np
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -88,6 +88,28 @@ def test_import_state_small_pieces():
           "{!s})".format(len(found), [obj.name for obj in roots]))
     check(secondlife.import_state(studs) == 'IMPORT' and secondlife.split_import(studs)[1] == [],
           "state: small pieces without their root are an import")
+
+
+def test_split_import_modifiers():
+    # An Array modifier on the large piece makes its bounds reach past the spot the pieces share: the stud there is
+    # still a piece, not a root.
+    fixture.clear()
+    big = fixture.box_prim("Big", (0.4, 0.3, 0.5), SHARED)
+    stud = fixture.box_prim("Stud", (0.03, 0.02, 0.04), SHARED)
+    root = fixture.root_prim()
+    big.modifiers.new("Array", 'ARRAY').count = 2
+    bpy.context.view_layer.update()
+    corners = np.array([tuple(corner) for corner in big.bound_box])
+    reach = np.linalg.norm(np.array(big.matrix_world @ Vector(tuple((corners.min(axis=0) + corners.max(axis=0)) / 2.0)))
+                           - SHARED)
+    started = time.perf_counter()
+    state = secondlife.import_state([stud, big, root])
+    took = time.perf_counter() - started
+    found, roots = secondlife.split_import([big, stud, root])
+    check(reach > 0.1 and found == [big, stud] and roots == [root] and state == 'IMPORT',
+          "split: with an Array on the large piece (its bounds' middle {:.0f} mm off the spot), the stud is a piece "
+          "({!s}, roots {!s}, {:s} in {:.2f} ms)".format(1000.0 * reach, [obj.name for obj in found],
+                                                       [obj.name for obj in roots], state, 1000.0 * took))
 
 
 def joined(objects):
@@ -340,10 +362,10 @@ def snapshot():
     return {name: sorted(item.name for item in getattr(bpy.data, name)) for name in DATA}
 
 
-def body_file(name="sl_body.blend"):
+def body_file(name="sl_body.blend", legs_in=0.0):
     path = os.path.join(tempfile.gettempdir(), name)
     fixture.clear()
-    fixture.write_second_life_blend(path)
+    fixture.write_second_life_blend(path, legs_in)
     return path
 
 
@@ -961,10 +983,12 @@ def test_seams():
     check(copy == [], "seams: a piece and a moved copy of it aren't put together ({:d} pairs)".format(len(copy)))
     # Two pieces that are one another, stacked as hair exports hold them, and a piece both meet: searched once, both
     # put together with it.
-    found, same = secondlife._seams([points[0], points[0].copy(), points[1]], [tris[0], tris[0], tris[1]])
+    found, same, matched = secondlife._seams([points[0], points[0].copy(), points[1]], [tris[0], tris[0], tris[1]])
     check(same == [0, 0, 2] and [pair[:2] for pair in found] == [(0, 2), (1, 2)] and
-          all(np.linalg.norm(pair[2] - truth) < 1e-4 for pair in found),
-          "seams: stacked copies are searched once and both meet ({!s}, {!s})".format(same, [p[:2] for p in found]))
+          all(np.linalg.norm(pair[2] - truth) < 1e-4 for pair in found) and
+          len(matched) == 2 and matched[0] == matched[1] >= secondlife.SEAM_POINTS,
+          "seams: stacked copies are searched once and both meet ({!s}, {!s}, {!s} border points on each other)".format(
+              same, [p[:2] for p in found], matched))
     (layer, _centre, _index), _other = fixture.halves_from(sl_body, "Layer", ("mTorso",), SHARED, out=0.006)
     layers = secondlife.seams([points[0], world_points(layer)], [tris[0], lineup.mesh_tris(layer)])
     check(layers == [], "seams: two layers 3 mm apart aren't put together ({:d} pairs)".format(len(layers)))
@@ -996,10 +1020,25 @@ def test_seams_mirrored():
     border = [secondlife._border(where, faces)[0] for where, faces in zip(points, tris)]
     ends = (cKDTree(border[1]).query(border[0])[0] < secondlife.SEAM_GAP).mean()
     whole = (cKDTree(points[1]).query(points[0])[0] < secondlife.SEAM_GAP).mean()
+    flipped = points[0] * (1.0, -1.0, 1.0)
+    flipped[:, 1] += points[0][:, 1].min() + points[0][:, 1].max()
+    mirrored = (cKDTree(points[1]).query(flipped)[0] < secondlife.SEAM_GAP).mean()
     found = secondlife.seams(points, tris)
-    check(found == [] and ends == 1.0 and whole < secondlife.COPY_SHARE,
+    check(found == [] and ends == 1.0 and whole < secondlife.COPY_SHARE and
+          mirrored > whole + secondlife.MIRROR_MARGIN,
           "seams: mirrored boot shafts aren't put together ({:d} pairs; ends {:.0f} % on each other, the rest "
-          "{:.0f} %)".format(len(found), 100.0 * ends, 100.0 * whole))
+          "{:.0f} %, mirrored {:.0f} %)".format(len(found), 100.0 * ends, 100.0 * whole, 100.0 * mirrored))
+    # A band around the waist (its own mirror image in Y) whose bottom ring is its seam with the bodice under it: half
+    # of it lies on the bodice, mirrored or not, as a smaller piece may (see COPY_SHARE). Put together.
+    bodice, bodice_tris = fixture.ring_tube(0.05, 0.12, 0.0, 0.3, 76)
+    band, band_tris = fixture.ring_tube(0.12, 0.124, 0.3, 0.304, 2)
+    shift = np.array((0.03, -0.11, 0.07))  # where Firestorm left it
+    on = (cKDTree(bodice).query(band)[0] < secondlife.SEAM_GAP).mean()
+    found = secondlife.seams([band + shift, bodice], [band_tris, bodice_tris])
+    off = np.linalg.norm(found[0][2] + shift) if len(found) == 1 else np.inf
+    check(on == 0.5 and [pair[:2] for pair in found] == [(0, 1)] and off < 1e-4,
+          "seams: a band that is its own mirror image, {:.0f} % of it on the bodice, is put together ({!s}, the move "
+          "{:.3f} mm off)".format(100.0 * on, [pair[:2] for pair in found], 1000.0 * off))
 
 
 def test_seam_groups():
@@ -1022,6 +1061,17 @@ def test_seam_groups():
     check(np.allclose(moves[0] - moves[2], up + side) and [pair[:2] for pair in kept] == [(0, 1), (1, 2)],
           "groups: a wrong pair from the largest piece is left out (piece 2 {!s} from piece 0)".format(
               np.round(moves[0] - moves[2], 3)))
+    # A wrong pair at no move (every piece comes in at one spot), its move the smallest: each way through the loop
+    # agrees with two pairs, and the pair with the fewest border points on each other is the one left out.
+    loop = [(0, 1, up), (1, 2, side), (0, 2, np.zeros(3))]
+    for matched, wanted in (([300, 200, 40], [(0, 1), (1, 2)]), ([300, 40, 200], [(0, 1), (0, 2)])):
+        groups, kept = secondlife.seam_groups([50, 10, 20], loop, matched)
+        moves = dict(zip(groups[0][0], groups[0][1]))
+        apart = up + side if wanted[1] == (1, 2) else np.zeros(3)
+        check([pair[:2] for pair in kept] == wanted and np.allclose(moves[0] - moves[2], apart),
+              "groups: in one loop the pair with the fewest border points on each other ({!s}) is left out (kept "
+              "{!s}, piece 2 {!s} from piece 0)".format(matched, [pair[:2] for pair in kept],
+                                                        np.round(moves[0] - moves[2], 3)))
 
 
 def test_spread_seam():
@@ -1060,15 +1110,19 @@ def test_joined_names():
     check(names == [("A (and 2 copies)", "B"), ("C", "D")], "names: stacked copies are named once ({!s})".format(names))
 
 
-def seam_scene(turn=0.0):
-    """A Second Life Body file, the FFXIV body as Line Up's target, and an import: the front and back halves of a
-    skirt over both hips (sharing the vertices along their cut, see `fixture.halves_from`; turned ``turn`` degrees),
-    a left boot, a board and the root prim. Returns (path, body, halves, boot, board, root)."""
-    path = body_file()
+SKIRT = ("mPelvis", "mHipLeft", "mHipRight")
+
+
+def seam_scene(turn=0.0, groups=SKIRT, axis=0, legs_in=0.0):
+    """A Second Life Body file (its legs ``legs_in`` degrees in), the FFXIV body as Line Up's target, and an import:
+    the front and back halves (``axis`` 1: left and right) of a skirt over the vertex groups ``groups`` (sharing the
+    vertices along their cut, see `fixture.halves_from`; turned ``turn`` degrees), a left boot, a board and the root
+    prim. Returns (path, body, halves, boot, board, root)."""
+    path = body_file("sl_body_legs_in.blend" if legs_in else "sl_body.blend", legs_in)
     body, _skeleton, _joints = fixture.build_body()
     bpy.context.scene.magic_fit.target = body
-    sl_body, rig, _sl_joints = fixture.build_second_life_body()
-    halves = fixture.halves_from(sl_body, "Skirt", ("mPelvis", "mHipLeft", "mHipRight"), SHARED, axis=0, turn=turn)
+    sl_body, rig, _sl_joints = fixture.build_second_life_body(legs_in)
+    halves = fixture.halves_from(sl_body, "Skirt", groups, SHARED, axis=axis, turn=turn)
     boot = fixture.prims_from(sl_body, [("boot_l", fixture.SL_REGIONS["boot_l"])], SHARED, turn=turn)[0][0]
     for obj in (sl_body, rig):
         data = obj.data
@@ -1111,6 +1165,50 @@ def test_line_up_seams():
                                                                                                  1000.0 * gap))
         finally:
             with_setting(None)
+
+
+def met_apart(pieces, met):
+    """How far apart (m) the vertices that met (``met``, from `secondlife.seam_vertices`) of ``pieces`` are, at most."""
+    return max(float(np.linalg.norm(world_points(pieces[i])[ours] - world_points(pieces[j])[theirs], axis=1).max())
+               for i, ours, j, theirs in met)
+
+
+def test_line_up_seams_close():
+    # The left and right halves of a skirt down to the knees, on a Second Life body whose legs turn 10° in (the FFXIV
+    # body's hang straight): Line Up moves each half on its own, each half's sides evened out (`even_sides`), and their
+    # cut parts by 5.6 mm; `close_seams` puts it back together. With Fit Shape on, first without the Second Life body's
+    # route (``around``): carried from that body by shape, these halves' vertices on one spot stay on one spot (0.000 mm
+    # apart; on real exports the ease parts them, see SEAM_SPREAD). On that route the front and back halves, the legs 6°
+    # in and Stretch Limbs on, part by 1.1 mm.
+    real_close = secondlife.close_seams
+    knees = SKIRT + ("mKneeLeft", "mKneeRight")
+    for fit, around, stretch, axis, legs_in in ((False, False, False, 1, 10.0), (True, False, False, 1, 10.0),
+                                                (True, True, True, 0, 6.0)):
+        path, body, halves, boot, board, root = seam_scene(groups=knees, axis=axis, legs_in=legs_in)
+        left, right = halves[0][0], halves[1][0]
+        seen = []
+
+        def close_seams(pieces, met):
+            seen.append((pieces, met, met_apart(pieces, met) if met else 0.0))
+            real_close(pieces, met)
+
+        secondlife.close_seams = close_seams
+        with_setting(path)
+        try:
+            result = secondlife.line_up(bpy.context, [left, right, boot, board, root], body, stretch, fit, around=around)
+        finally:
+            secondlife.close_seams = real_close
+            with_setting(None)
+        what = "seams closed, Fit Shape {:s}{:s}".format("on" if fit else "off", (
+            ", the Second Life body's route, front and back" if around else "") if fit else "")
+        pieces, met, before = seen[0] if len(seen) == 1 else (None, [], 0.0)
+        after = met_apart(pieces, met) if met else np.inf
+        apart, shared = seam_apart(halves)
+        check(result.joined == [(left.name, right.name)] and bool(result.around) == around and before > 0.0005 and
+              after < 1e-7 and apart < 1e-7,
+              "{:s}: put together {!s}, the {:d} vertices that met {:.3f} mm apart after Line Up, {:.5f} mm after "
+              "closing ({:d} shared, {:.5f} mm)".format(what, result.joined, sum(len(pair[1]) for pair in met),
+                                                        1000.0 * before, 1000.0 * after, shared, 1000.0 * apart))
 
 
 def test_line_up_seams_turned():
@@ -1166,7 +1264,7 @@ def test_line_up_seams_fallback():
         with_setting(path)
         secondlife.place = place
         if not seams_found:
-            secondlife._seams = lambda points, _tris: ([], list(range(len(points))))
+            secondlife._seams = lambda points, _tris: ([], list(range(len(points))), [])
         try:
             result = secondlife.line_up(bpy.context, [front, back, boot, board, root], body, False, True)
             ends.append([world_points(obj) for obj in (front, back, boot)])
@@ -1179,6 +1277,79 @@ def test_line_up_seams_fallback():
                   "together {!s})".format(result.placed, result.joined))
     off = max(np.abs(a - b).max() for a, b in zip(*ends))
     check(off < 0.0001, "fallback: the pieces end as without seams ({:.4f} mm off)".format(1000.0 * off))
+
+
+def test_line_up_seams_fallback_turned():
+    # As above, the import a quarter turn off: the halves turned back are moved back by their move turned too, and
+    # placed each on its own as without seams. Compared before Line Up's Plan: they are a float32 step apart there
+    # (3e-8 m, likely from the turn about another centre) with the same weights, which Line Up with Fit Shape took to
+    # 2.4 mm after it (2026-12-11; 0 without Fit Shape).
+    real_place, real_seams, real_plan = secondlife.place, secondlife._seams, lineup.plan
+    runs = []
+    for seams_found in (True, False):
+        path, body, halves, boot, board, root = seam_scene(turn=90.0)
+        front, back = halves[0][0], halves[1][0]
+        together = len(front.data.vertices) + len(back.data.vertices)
+        planned = []
+
+        def place(points, *args, **kwargs):
+            # Placed as one, the halves lie too far from the skin; the rest as found, so the turn is the same.
+            placement = real_place(points, *args, **kwargs)
+            if len(points) == together:
+                return secondlife.Placement(placement.offset, 1.0, placement.inside, placement.outside, placement.cost)
+            return placement
+
+        def plan(*args, **kwargs):
+            if not planned:
+                planned.append([world_points(obj) for obj in (front, back, boot)])
+            return real_plan(*args, **kwargs)
+
+        with_setting(path)
+        secondlife.place, lineup.plan = place, plan
+        if not seams_found:
+            secondlife._seams = lambda points, _tris: ([], list(range(len(points))), [])
+        try:
+            result = secondlife.line_up(bpy.context, [front, back, boot, board, root], body, False, True)
+            runs.append((planned[0], result.turn, result.joined, sorted(result.placed)))
+        finally:
+            secondlife.place, secondlife._seams, lineup.plan = real_place, real_seams, real_plan
+            with_setting(None)
+    (points, turn, joined, placed), (alone, alone_turn, _joined, alone_placed) = runs
+    off = max(np.abs(a - b).max() for a, b in zip(points, alone))
+    check(turn == alone_turn == -90.0 and joined == [] and placed == alone_placed == sorted([front.name, back.name,
+                                                                                             boot.name]) and off < 1e-6,
+          "fallback, turned: turned back {:.0f}° and {:.0f}°, put together {!s}, placed {!s}; before the Plan "
+          "{:.5f} mm from the pieces without seams".format(turn, alone_turn, joined, placed, 1000.0 * off))
+
+
+def test_line_up_seams_not_closed():
+    # A pair kept whose move leaves the halves' shared vertices 0.8 mm apart (a pair in a loop is kept agreeing within
+    # SEAM_AGREE, 1 mm; vertices meet within SEAM_GAP, 0.5 mm): none meet, so it isn't told as put together.
+    real_seams, real_vertices = secondlife._seams, secondlife.seam_vertices
+    path, body, halves, boot, board, root = seam_scene()
+    front, back = halves[0][0], halves[1][0]
+    met = []
+
+    def seams(points, tris):
+        pairs, same, matched = real_seams(points, tris)
+        return [(i, j, move + (0.0008, 0.0, 0.0)) for i, j, move in pairs], same, matched
+
+    def seam_vertices(points, pairs):
+        found = real_vertices(points, pairs)
+        met.append((len(pairs), found))
+        return found
+
+    with_setting(path)
+    secondlife._seams, secondlife.seam_vertices = seams, seam_vertices
+    try:
+        result = secondlife.line_up(bpy.context, [front, back, boot, board, root], body, False, True)
+    finally:
+        secondlife._seams, secondlife.seam_vertices = real_seams, real_vertices
+        with_setting(None)
+    check(met == [(1, [])] and result.joined == [] and
+          sorted(result.placed) == sorted([front.name, back.name, boot.name]),
+          "seams: a pair whose vertices don't meet isn't told as put together ({!s}, met {!s}, placed {!s})".format(
+              result.joined, [(count, len(found)) for count, found in met], result.placed))
 
 
 def test_line_up_boots():

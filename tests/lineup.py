@@ -561,6 +561,21 @@ def shaft_prims(shared, radius=0.05, height=0.3, rings=31, segments=16, bulge=0.
             _prim("Shaft Right", mirrored, [face[::-1] for face in faces], shared)[0])
 
 
+def ring_tube(radius, top_radius, bottom, top, rings, segments=96):
+    """An open tube of ``rings`` round rings along Z from ``bottom`` to ``top``, its radius going from ``radius`` to
+    ``top_radius``, a mirror image of itself in Y. Returns (points, triangles)."""
+    angles = 2.0 * math.pi * np.arange(segments) / segments
+    points = np.array([(r * math.cos(a), r * math.sin(a), z) for z, r in zip(np.linspace(bottom, top, rings),
+                                                                              np.linspace(radius, top_radius, rings))
+                       for a in angles])
+    tris = []
+    for ring in range(rings - 1):
+        for s in range(segments):
+            a, b = ring * segments + s, ring * segments + (s + 1) % segments
+            tris += [(a, b, a + segments), (b, b + segments, a + segments)]
+    return points, np.array(tris)
+
+
 def _turn_z(degrees):
     angle = np.radians(degrees)
     return np.array(((np.cos(angle), -np.sin(angle), 0.0), (np.sin(angle), np.cos(angle), 0.0), (0.0, 0.0, 1.0)))

@@ -107,21 +107,35 @@ def _small(obj):
 def _spot(obj):
     """Where piece ``obj`` sits: the middle of its bounds, in world space. A prim's mesh fills a cube about its
     origin, so that is its location, and it stays where it was once its transforms are applied (Ctrl+A puts every
-    origin at the world's)."""
-    corners = np.array([tuple(corner) for corner in obj.bound_box])
+    origin at the world's). The bounds of its own vertices: ``bound_box`` takes in what modifiers make (an Array
+    modifier moved a piece's middle away from the spot it shares with the others')."""
+    if obj.modifiers:
+        co = np.empty(len(obj.data.vertices) * 3, dtype=np.float32)
+        obj.data.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        corners = np.stack((co.min(axis=0), co.max(axis=0))) if len(co) else np.zeros((1, 3))
+    else:
+        corners = np.array([tuple(corner) for corner in obj.bound_box])
     return obj.matrix_world @ Vector(tuple((corners.min(axis=0) + corners.max(axis=0)) / 2.0))
 
 
-def _is_root(obj, prims):
+def _is_root(obj, prims, spots):
     """Whether ``obj`` is an export's root prim: small, away from every larger piece (each export's root sits
     at the origin, so two imports' roots share a spot). Without larger pieces (earrings, nails), away from every
-    other piece: an export's pieces share a spot (see `_spot`)."""
+    other piece: an export's pieces share a spot (see `_spot`). ``spots``: each piece's `_spot`, filled in as they
+    are needed (a piece with modifiers reads its vertices, once)."""
     if not _small(obj):
         return False
-    here = _spot(obj)
+
+    def spot(piece):
+        if piece not in spots:
+            spots[piece] = _spot(piece)
+        return spots[piece]
+
+    here = spot(obj)
     others = ([other for other in prims if other != obj and not _small(other)] or
               [other for other in prims if other != obj])
-    return all((_spot(other) - here).length > SAME_SPOT for other in others)
+    return all((spot(other) - here).length > SAME_SPOT for other in others)
 
 
 def import_state(meshes):
@@ -131,14 +145,18 @@ def import_state(meshes):
     pieces = bool(meshes) and all(is_piece(obj) for obj in meshes)
     if not any(is_prim(obj) for obj in meshes) and not (pieces and body_setting()):
         return 'NONE'
-    if pieces and any(not _is_root(obj, meshes) for obj in meshes):
+    # A piece that isn't small is no root: asked first, no piece's spot is read (`_spot` reads the vertices of pieces
+    # with modifiers: 15 of 20,000 vertices took 19 ms).
+    spots = {}
+    if pieces and (not all(_small(obj) for obj in meshes) or any(not _is_root(obj, meshes, spots) for obj in meshes)):
         return 'IMPORT'
     return 'MIXED'
 
 
 def split_import(meshes):
     """(pieces, root prims) of an import's prims."""
-    roots = [obj for obj in meshes if _is_root(obj, meshes)]
+    spots = {}
+    roots = [obj for obj in meshes if _is_root(obj, meshes, spots)]
     return [obj for obj in meshes if obj not in roots], roots
 
 
@@ -658,6 +676,11 @@ SEAM_GAP = 0.0005
 SEAM_POINTS = 8
 SEAM_SHARE = 0.5
 COPY_SHARE = 0.4
+# A piece lying on the other mirrored in Y (a left and a right boot) is no seam: at least COPY_SHARE of it does so, and
+# over MIRROR_MARGIN more than unmirrored. A piece that is its own mirror image lies on the other as much either way (both
+# counted on SEAM_CHECK points sampled alike, the one set the other's mirror image); the mirrored boot shafts of the tests
+# 100 % against 34 %, a band around the waist that is its own mirror image 50 % either way.
+MIRROR_MARGIN = 0.2
 # The move is voted for (`_voted`): SEAM_VOTERS border points of the piece with the shorter border, each difference to
 # the other's border binned SEAM_BIN (m) wide, the SEAM_PEAKS fullest bins tried on SEAM_SAMPLE of its border points,
 # and on all of them only when a share reaches SEAM_SHARE * SEAM_LIKELY there; whole is counted on SEAM_CHECK points.
@@ -739,7 +762,8 @@ def seams(points, tris):
 
 
 def _seams(points, tris):
-    """`seams`, and for each piece the first piece it is again (itself when none, see below)."""
+    """`seams`; for each piece the first piece it is again (itself when none, see below); and for each pair how many
+    border points its move lays on the other piece's border (what `seam_groups` trusts most)."""
     from .robust_transfer import dependencies
     dependencies.add_dll_directories()
     from scipy.spatial import cKDTree
@@ -774,7 +798,7 @@ def _seams(points, tris):
         same[k] = next((other for other in range(k) if same[other] == other and border is not None and
                         borders[other] is not None and len(spots[other]) == len(spots[k]) and
                         len(borders[other][0]) == len(border[0]) and whole(k, other) == 1.0), k)
-    known, found = {}, []
+    known, found, matched = {}, [], []
     for i in range(len(borders)):
         for j in range(i + 1, len(borders)):
             if borders[i] is None or borders[j] is None or same[i] == same[j]:
@@ -783,25 +807,30 @@ def _seams(points, tris):
             if (p, q) not in known:
                 # The piece with the shorter border moves: most of it lies on the other's where they meet.
                 a, b = (q, p) if len(borders[q][0]) < len(borders[p][0]) else (p, q)
-                move = _seam(borders[a], borders[b])
+                move, count = _seam(borders[a], borders[b])
                 # Copies and layers lie on each other: much of each piece on the other. Of pieces that meet, the
                 # smaller can lie much on the larger (the Yoonon Top's: 48 %, the larger's 13 % on it), so the lesser
                 # share counts.
                 if move is not None and min(whole(a, b, move), whole(b, a, -move)) >= COPY_SHARE:
                     move = None
-                # A left and a right boot at one spot: round tops meet, the shafts lie on each other mirrored.
-                if move is not None and lies_on(mirrored(a), b, move) >= COPY_SHARE:
-                    move = None
-                known[p, q] = move if move is None or a == p else -move
-            move = known[p, q]
+                # A left and a right boot at one spot: round tops meet, the shafts lie on each other mirrored. A piece
+                # that is its own mirror image (a band around the waist) lies on the other as much either way.
+                if move is not None:
+                    mirror = lies_on(mirrored(a), b, move)
+                    if mirror >= COPY_SHARE and mirror > whole(a, b, move) + MIRROR_MARGIN:
+                        move = None
+                known[p, q] = (move if move is None or a == p else -move), count
+            move, count = known[p, q]
             if move is not None:
                 found.append((i, j, move if same[i] == p else -move))
-    return found, same
+                matched.append(count)
+    return found, same, matched
 
 
 def _seam(a, b):
     """The move laying the border of piece ``a`` on that of ``b`` (each: its border points, their tree, a sample of
-    them) where it meets that (see SEAM_POINTS, SEAM_SHARE), or None."""
+    them) where it meets that (see SEAM_POINTS, SEAM_SHARE), and how many of a's border points it lays there; or
+    (None, 0)."""
     border_a, tree_a, sample_a = a
     border_b, tree_b, sample_b = b
     # Each voted move settled on the sample (within a bin, then within SEAM_GAP), the one laying the most of it on b's
@@ -814,13 +843,13 @@ def _seam(a, b):
     tried.sort(key=lambda found: -found[0])
     likely = SEAM_SHARE * SEAM_LIKELY
     if tried[0][0] < likely * len(sample_a) and _on(tree_a, sample_b - tried[0][1]).mean() < likely:
-        return None
+        return None, 0
     settled = [_settle(border_a, tree_b, move) for _count, move in tried[:2 if len(sample_a) < len(border_a) else 1]]
     move = max(settled, key=lambda move: int(_on(tree_b, border_a + move).sum()))
     on_b, on_a = _on(tree_b, border_a + move), _on(tree_a, border_b - move)
     if on_b.sum() < SEAM_POINTS or max(on_b.mean(), on_a.mean()) < SEAM_SHARE:
-        return None
-    return move
+        return None, 0
+    return move, int(on_b.sum())
 
 
 def _links(pairs):
@@ -849,14 +878,23 @@ def _agree(moves, pairs):
     return [(i, j, move) for i, j, move in pairs if np.linalg.norm(moves[i] - moves[j] - move) <= SEAM_AGREE]
 
 
-def seam_groups(sizes, pairs):
+def seam_groups(sizes, pairs, matched=None):
     """The pieces (``sizes``: each one's vertex count) put together by ``pairs`` (from `seams`): (the groups, each
     (its pieces' indices, each one's move), in the order of their first piece; the pairs they keep). In a group the
     piece with the most vertices stays and the others move along the pairs. Where the pairs close a loop, one of them
     may be wrong, so each way through the group that leaves one pair out is tried: the moves the most pairs agree with
-    (within SEAM_AGREE) are kept, of those the ones moving the pieces least (in a loop of three with one wrong pair,
-    each way agrees with two), and the pairs that disagree are left out."""
+    (within SEAM_AGREE) are kept, of those the ones whose pairs that disagree have the fewest border points on each
+    other (``matched``, one count per pair, from `_seams`; in a loop of three with one wrong pair, each way agrees with
+    two, and a wrong pair at no move is likely, every piece coming in at one spot), then the ones moving the pieces
+    least; and the pairs that disagree are left out."""
     pairs = [(i, j, np.asarray(move, dtype=np.float64)) for i, j, move in pairs]
+    matched = [1] * len(pairs) if matched is None else list(matched)
+    strength = {(i, j): count for (i, j, _move), count in zip(pairs, matched)}
+
+    def left_out(way, inside):
+        return (sum(strength[i, j] for i, j, _move in inside) -
+                sum(strength[i, j] for i, j, _move in _agree(way, inside)))
+
     links = _links(pairs)
     moves, groups = {}, []
     for first in range(len(sizes)):
@@ -875,7 +913,7 @@ def seam_groups(sizes, pairs):
         else:
             ways = [way for way in (_moves_along(inside[:k] + inside[k + 1:], anchor, len(members))
                                     for k in range(len(inside))) if way is not None]
-            found = min(ways, key=lambda way: (-len(_agree(way, inside)),
+            found = min(ways, key=lambda way: (-len(_agree(way, inside)), left_out(way, inside),
                                                sum(np.linalg.norm(move) for move in way.values())))
         moves.update(found)
         members = sorted(members)
@@ -1209,14 +1247,18 @@ def line_up(context, meshes, body, stretch, fit, around=True):
                 bake(obj)
             # Pieces that meet at their edges are put together, and placed as one.
             each = [lineup.mesh_positions(obj) for obj in pieces]
-            pairs, same = _seams(each, [lineup.mesh_tris(obj) for obj in pieces])
-            together, joined = seam_groups([len(where) for where in each], pairs)
+            pairs, same, matched = _seams(each, [lineup.mesh_tris(obj) for obj in pieces])
+            together, joined = seam_groups([len(where) for where in each], pairs, matched)
             for members, moves in together:
                 for k, move in zip(members, moves):
                     if np.any(move):
                         pieces[k].data.transform(Matrix.Translation(Vector(move)))
                         each[k] = each[k] + move
             met = seam_vertices(each, joined)
+            # A pair kept in a loop agrees with the others within SEAM_AGREE, but its vertices may not meet within
+            # SEAM_GAP: nothing of it is closed, so it isn't told as put together.
+            closed = {(i, j) for i, _ours, j, _theirs in met}
+            joined = [pair for pair in joined if pair[:2] in closed]
             points, tris, groups = _surface([loaded.body] + loaded.feet)
             normals = surface_normals(points, tris)
             rig = lineup.rig_parts(loaded.armature)
