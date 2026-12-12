@@ -101,6 +101,9 @@ MIN_GAIN = 0.25
 FIT_GAIN = 0.5
 # Points per block when averaging the body around them (`BodySurface.smoothed`).
 SMOOTHED_CHUNK = 128
+# The body smoothed at its own vertices is worked out in cubes this big, as a slide reaches them
+# (`BodySurface.smoothed_vertices`).
+SMOOTHED_BLOCK = 0.04
 # Mesh triangles turning farther than this from a neighbour (a cosine, 90 degrees) start another sheet,
 # which faces its own way (see `FitStroke._sheets`): a hem folded back inside, a copy for the back side,
 # the inside of a solid...
@@ -696,6 +699,8 @@ class BodySurface:
         self._bvh = bvh
         self.tris = tris
         self._tri_list = None  # see `from_geometry`
+        self._smoothed_vertices = {}  # see `smoothed_vertices`
+        self._blocks = None
 
         if same_welds and like is not None and len(like._weld) == len(co):
             weld, count = like._weld, len(like.co)
@@ -987,6 +992,40 @@ class BodySurface:
         directions[found] = total[found, :3] / length[found, None]
         bases[found] = total[found, 3:6] / total[found, 6:] + center
         return directions, bases, found
+
+    def smoothed_vertices(self, spread, vertices):
+        """The body smoothed over ``spread`` (see `smoothed`) at its welded vertices: directions away from
+        it and the points they start from, for all of them, filled in at least at ``vertices``.
+
+        Each vertex counts the body around it by how much it faces the vertex's own way (``facing``):
+        across a deep crease (between the breasts, the crotch, between fingers), the skin facing back
+        at it would otherwise cancel its own side out and turn its direction sideways or around.
+
+        Worked out once per spread, a block of vertices (``SMOOTHED_BLOCK``) at a time, the first time
+        one of them is asked for, each block by itself, so a vertex's result doesn't depend on which
+        vertices were asked for first."""
+        if self._blocks is None:
+            cells = np.floor(self.co / SMOOTHED_BLOCK).astype(np.int64)
+            block = np.unique(cells, axis=0, return_inverse=True)[1].reshape(-1)
+            order = np.argsort(block, kind="stable")
+            # Block b's vertices are order[starts[b]:starts[b + 1]].
+            starts = np.searchsorted(block[order], np.arange(block.max() + 2))
+            self._blocks = (block, order, starts)
+        block, order, starts = self._blocks
+        cached = self._smoothed_vertices.get(spread)
+        if cached is None:
+            cached = (self.normals.copy(), self.co.copy(), np.zeros(len(starts) - 1, dtype=bool))
+            self._smoothed_vertices[spread] = cached
+        directions, bases, done = cached
+        for b in np.unique(block[vertices]).tolist():
+            if done[b]:
+                continue
+            rows = order[starts[b]:starts[b + 1]]
+            near = Nearest()
+            near.location, near.normal, near.distance = self.co[rows], self.normals[rows], np.zeros(len(rows))
+            directions[rows], bases[rows], _found = self.smoothed(self.co[rows], near, spread, self.normals[rows])
+            done[b] = True
+        return directions, bases
 
     def _beyond(self, near, offset, distance):
         """Which points lie past an open edge of the body: their closest body point (``near``) is on the

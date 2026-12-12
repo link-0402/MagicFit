@@ -174,8 +174,10 @@ def steps():
     body_start = np.array([v.co[:] for v in body.data.vertices])
 
     def kept(after):
-        """How far the vertices are off their distances from the body, and the layers off their gap."""
-        return (np.abs(surface.nearest(after).distance - depth).max(),
+        """How much closer to the body and farther from it the vertices went at most (a closer one is negative),
+        and how far the layers are off their gap."""
+        change = surface.nearest(after).distance - depth
+        return (change.min(), change.max(),
                 np.abs(np.linalg.norm(after[inner] - after[inner + len(inner)], axis=1) / gap - 1.0).max())
 
     # --- A drag slides the selection along the body, the cloth around it following: 1 cm on screen.
@@ -188,8 +190,10 @@ def steps():
     went = after[grabbed].mean(axis=0) - middle
     check(abs(went[0] - 0.01) < 0.002 and abs(went[2]) < 0.001,
           "the drag took the selection where the mouse went on screen ({:.1f} of 10 mm sideways)".format(went[0] * 1000))
-    off, layers = kept(after)
-    check(off < 2e-6, "every vertex kept its distance from the body (off by {:.1e} m)".format(off))
+    closer, farther, layers = kept(after)
+    check(closer > -0.00005 and farther < 0.0001,
+          "every vertex kept about its distance from the body ({:.3f} mm closer, {:.3f} mm farther at most)".format(
+              -closer * 1000, farther * 1000))
     check(layers < 0.15, "the two layers kept their gap (within {:.0f}%)".format(layers * 100))
     moved = np.linalg.norm(after - start, axis=1) > 0.0
     check(not moved[far].any() and moved.sum() > len(grabbed),
@@ -223,9 +227,10 @@ def steps():
         went[0] * 1000, went[2] * 1000))
     check(abs(tool_settings.proportional_size - 0.025 * 1.1 * 1.1) < 1e-6,
           "the wheel grew the proportional size, also mid slide ({:.4f} m)".format(tool_settings.proportional_size))
-    off, layers = kept(after)
-    check(off < 2e-6 and layers < 0.15, "distances and layers kept again (off by {:.1e} m, within {:.0f}%)".format(
-        off, layers * 100))
+    closer, farther, layers = kept(after)
+    check(closer > -0.00005 and farther < 0.0001 and layers < 0.15,
+          "distances and layers kept again ({:.3f} mm closer, {:.3f} mm farther at most, within {:.0f}%)".format(
+              -closer * 1000, farther * 1000, layers * 100))
     with env.override():
         bpy.ops.ed.undo()
     yield 0.3
@@ -246,9 +251,10 @@ def steps():
     check(abs(went[0] - 0.04) < 0.006 and abs(went[2]) < 0.002,
           "the whole piece went where the mouse did ({:.1f} of 40 mm sideways)".format(went[0] * 1000))
     check(went[1] > 0.004, "around the body, not straight through it ({:.1f} mm back)".format(went[1] * 1000))
-    off, layers = kept(after)
-    check(off < 2e-6 and layers < 0.1, "with its distances and its layers (off by {:.1e} m, within {:.0f}%)".format(
-        off, layers * 100))
+    closer, farther, layers = kept(after)
+    check(closer > -0.00005 and farther < 0.0001 and layers < 0.1,
+          "with its distances and its layers ({:.3f} mm closer, {:.3f} mm farther at most, within {:.0f}%)".format(
+              -closer * 1000, farther * 1000, layers * 100))
     edges = np.array([e.vertices[:] for e in obj.data.edges])
     ratio = (np.linalg.norm(after[edges[:, 0]] - after[edges[:, 1]], axis=1) /
              np.linalg.norm(start[edges[:, 0]] - start[edges[:, 1]], axis=1))

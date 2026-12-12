@@ -190,6 +190,98 @@ def slider(body, co, tris, selected, movable=None, **options):
                             tris=tris, **options)
 
 
+DOME_HEIGHT, DOME_SIGMA = 0.03, 0.035
+
+
+def smoothstep(t):
+    t = np.clip(t, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def nipple_height(x, y):
+    """A breast-like dome 30 mm high with a nipple on top, the size of a real body's: an areola 1.2 mm high to 12 mm out
+    and a nub 3.1 mm higher to 5 mm out, both with steep sides (up to about 70 degrees)."""
+    r = np.hypot(x, y)
+    return (DOME_HEIGHT * np.exp(-0.5 * (x * x + y * y) / DOME_SIGMA ** 2) +
+            0.0012 * smoothstep((0.012 - r) / 0.0015) + 0.0031 * smoothstep((0.005 - r) / 0.0015))
+
+
+def dome_normal(points):
+    """The dome's normal under ``points``, without the nipple."""
+    x, y = points[:, 0], points[:, 1]
+    z = DOME_HEIGHT * np.exp(-0.5 * (x * x + y * y) / DOME_SIGMA ** 2)
+    return unit(np.stack((x * z, y * z, np.full_like(x, DOME_SIGMA ** 2)), axis=1))
+
+
+def nipple_body(size=0.11, step=0.0006):
+    """The dome with the nipple (see `nipple_height`) as an open body facing +Z, edges as long as a real body's there."""
+    count = int(round(size / step)) + 1
+    xs = np.linspace(-size / 2.0, size / 2.0, count)
+    x, y = np.meshgrid(xs, xs, indexing="ij")
+    co = np.stack((x.ravel(), y.ravel(), nipple_height(x, y).ravel()), axis=1)
+    return body_surface(co, grid_tris(np.arange(count * count).reshape(count, count)))
+
+
+def nipple_patch(body, inner):
+    """A two-layer patch of cloth, 50 by 30 mm with edges 2.5 mm long, on the dome with its middle 30 mm below the nipple:
+    positions, triangles, the twins, and how many of the triangles are the layers' (the others join them at the rim)."""
+    xs = np.arange(-0.025, 0.025 + 1e-9, 0.0025)
+    ys = np.arange(-0.015, 0.015 + 1e-9, 0.0025) - 0.03
+    x, y = np.meshgrid(xs, ys, indexing="ij")
+    near = body.nearest(np.stack((x.ravel(), y.ravel(), nipple_height(x, y).ravel()), axis=1))
+    tris = grid_tris(np.arange(x.size).reshape(x.shape))
+    co, all_tris, pairs = two_layers(near.location, near.normal, tris, inner=inner)
+    return co, all_tris, pairs, 2 * len(tris)
+
+
+def block(x0, x1, y0, y1, bottom, top, step):
+    """A closed block over x0..x1 by y0..y1, from ``bottom`` up to ``top`` (a height, or one per x and y), its top and
+    bottom grids ``step`` apart: positions and triangles."""
+    x, y = np.meshgrid(np.linspace(x0, x1, int(round((x1 - x0) / step)) + 1),
+                       np.linspace(y0, y1, int(round((y1 - y0) / step)) + 1), indexing="ij")
+    z = top(x, y) if callable(top) else np.full(x.shape, top)
+    co = np.concatenate((np.stack((x.ravel(), y.ravel(), z.ravel()), axis=1),
+                         np.stack((x.ravel(), y.ravel(), np.full(x.size, bottom)), axis=1)))
+    upper = np.arange(x.size).reshape(x.shape)
+    rim = np.concatenate((upper[:, 0], upper[-1, 1:], upper[-2::-1, -1], upper[0, -2:0:-1]))
+    after = np.roll(rim, -1)
+    return co, np.concatenate((grid_tris(upper), grid_tris(upper + x.size)[:, ::-1],
+                               np.stack((rim, rim + x.size, after + x.size), axis=1),
+                               np.stack((rim, after + x.size, after), axis=1)))
+
+
+def blocks(*parts):
+    """A body made of the blocks ``parts`` (see `block`)."""
+    starts = np.cumsum([0] + [len(co) for co, _tris in parts])
+    return body_surface(np.concatenate([co for co, _tris in parts]),
+                        np.concatenate([tris + start for (_co, tris), start in zip(parts, starts)]))
+
+
+def flat_cloth(middle):
+    """A two-layer square of cloth 30 by 30 mm with edges 2.5 mm long, ``INNER`` over the ground (z = 0), its middle at
+    x = ``middle``: positions, triangles, the twins."""
+    xs = np.arange(-0.015, 0.015 + 1e-9, 0.0025)
+    x, y = np.meshgrid(xs + middle, xs, indexing="ij")
+    flat = np.stack((x.ravel(), y.ravel(), np.zeros(x.size)), axis=1)
+    return two_layers(flat, np.tile([0.0, 0.0, 1.0], (len(flat), 1)), grid_tris(np.arange(x.size).reshape(x.shape)))
+
+
+def new_folds(before, after, tris):
+    """How many pairs of neighboring triangles fold over by more than 60 degrees after, and didn't before."""
+    sides = np.sort(np.concatenate((tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]])), axis=1)
+    owner = np.tile(np.arange(len(tris)), 3)
+    order = np.lexsort((sides[:, 1], sides[:, 0]))
+    sides, owner = sides[order], owner[order]
+    shared = (sides[1:] == sides[:-1]).all(axis=1)
+    a, b = owner[:-1][shared], owner[1:][shared]
+
+    def folded(co):
+        normals = unit(np.cross(co[tris[:, 1]] - co[tris[:, 0]], co[tris[:, 2]] - co[tris[:, 0]]))
+        return np.einsum("ij,ij->i", normals[a], normals[b]) < 0.5
+
+    return int((folded(after) & ~folded(before)).sum())
+
+
 FLAT = flat_body()
 CHEST = chest_body()
 CUP = cup(CHEST)
@@ -238,8 +330,10 @@ def test_cup_off_the_bump():
     after = slide.co
     check(np.array_equal(slide.touched, np.arange(len(co))), "the whole cup moves")
     near = CHEST.nearest(after)
-    change = np.abs(near.distance - before.distance).max()
-    check(change < 1e-6, "every vertex is as far from the body as before (off by {:.1e} m at most)".format(change))
+    change = near.distance - before.distance
+    check(change.min() > -0.00005 and change.max() < 0.001,
+          "every vertex is about as far from the body as before ({:.3f} mm closer, {:.3f} mm farther at most)".format(
+              -change.min() * 1000, change.max() * 1000))
     check(int((near.distance < 0.0).sum()) == 0, "nothing went into the body")
     gap = gaps(co, after, pairs)
     check(0.97 < np.median(gap) < 1.03 and np.percentile(gap, 95) < 1.25 and gap.min() > 0.75,
@@ -273,9 +367,10 @@ def test_cloth_around_follows():
     slide = slider(CHEST, co, tris, selected, proportional_size=0.06)
     slide.slide(0.025 * SIDE)
     after = slide.co
-    change = np.abs(CHEST.nearest(after).distance - CHEST.nearest(co).distance).max()
-    check(len(slide.indices) == len(co) and change < 1e-6,
-          "every vertex follows and keeps its distance (off by {:.1e} m at most)".format(change))
+    change = CHEST.nearest(after).distance - CHEST.nearest(co).distance
+    check(len(slide.indices) == len(co) and change.min() > -0.00005 and change.max() < 0.001,
+          "every vertex follows and keeps about its distance ({:.3f} mm closer, {:.3f} mm farther at most)".format(
+              -change.min() * 1000, change.max() * 1000))
     grabbed = ratios(co, after, edges[selected[edges].all(axis=1)])
     check(np.percentile(grabbed, 1) > 0.85 and np.percentile(grabbed, 99) < 1.2,
           "the grabbed part keeps its edge lengths ({})".format(spread(grabbed)))
@@ -290,6 +385,119 @@ def test_cloth_around_follows():
     check(int((np.sign(now[flat]) != np.sign(was[flat])).sum()) == 0, "no triangle flipped over")
     gap = gaps(co, after, pairs)
     check(0.97 < np.median(gap) < 1.03 and np.percentile(gap, 95) < 1.25, "the layers keep their gap ({})".format(spread(gap)))
+
+
+def test_over_the_nipple():
+    # Cloth slid up over a small, steep bump (a nipple) goes over it as a whole: not pushed around its sides, where
+    # the body's closest spots face sideways, so it doesn't crumple, and the bump doesn't come through it. That is
+    # why distances are kept from the body smoothed, and the cloth is lifted over what pokes out of it.
+    body = nipple_body()
+    tip = np.array([0.0, 0.0, nipple_height(0.0, 0.0)])
+    for case, inner, size in (("the whole patch", INNER, None), ("one vertex, proportional 4 cm", 0.0005, 0.04)):
+        co, tris, pairs, layered = nipple_patch(body, inner)
+        selected = np.ones(len(co), bool)
+        if size is not None:
+            # The middle of the outer layer's top hem.
+            outer = np.arange(len(co) // 2, len(co))
+            selected[:] = False
+            selected[outer[np.argmin(10.0 * np.abs(co[outer, 0]) - co[outer, 1])]] = True
+        slide = slider(body, co, tris, selected, proportional_size=size)
+        for _ in range(15):
+            slide.slide(np.array([0.0, 0.002, 0.0]))
+        after = slide.co
+        went = np.linalg.norm(after[selected] - co[selected], axis=1).mean()
+        check(went > 0.02, "{}: it went up over the nipple ({:.1f} of 30 mm)".format(case, went * 1000))
+        folds = new_folds(co, after, tris)
+        check(folds == 0, "{}: nothing folds over ({} new folds)".format(case, folds))
+        middles = np.concatenate((after[tris].mean(axis=1), 0.5 * (after[pairs[:, 0]] + after[pairs[:, 1]]),
+                                  0.5 * (after[edges_of(tris)[:, 0]] + after[edges_of(tris)[:, 1]])))
+        inside = int((body.nearest(middles).distance < -0.0003).sum())
+        check(inside == 0, "{}: the nipple doesn't come through it ({} triangle and edge middles inside)".format(case, inside))
+        layers = tris[:layered]
+        was = np.sign(np.einsum("ij,ij->i", np.cross(co[layers[:, 1]] - co[layers[:, 0]], co[layers[:, 2]] - co[layers[:, 0]]),
+                                dome_normal(co[layers].mean(axis=1))))
+        now = np.sign(np.einsum("ij,ij->i", np.cross(after[layers[:, 1]] - after[layers[:, 0]],
+                                                     after[layers[:, 2]] - after[layers[:, 0]]),
+                                dome_normal(after[layers].mean(axis=1))))
+        flips = int((was != now).sum())
+        check(flips == 0, "{}: no triangle flipped over ({})".format(case, flips))
+        lifted = body.nearest(after).distance - body.nearest(co).distance
+        check(lifted.min() > -0.0005 and np.percentile(lifted, 95) < 0.002 and lifted.max() < 0.003,
+              "{}: it stands off the body by no more than the nipple is high ({:.2f} mm at most, {:.2f} mm for 95%; "
+              "{:.2f} mm closer at most)".format(case, lifted.max() * 1000, np.percentile(lifted, 95) * 1000,
+                                                 -lifted.min() * 1000))
+        if size is None:
+            edges = edges_of(tris)
+            near = np.linalg.norm(0.5 * (after[edges[:, 0]] + after[edges[:, 1]]) - tip, axis=1) < 0.015
+            kept = ratios(co, after, edges[near])
+            check(near.sum() > 100 and np.percentile(kept, 1) > 0.8 and np.percentile(kept, 99) < 1.25,
+                  "{}: over the nipple it keeps its edge lengths ({})".format(case, spread(kept)))
+            gap = gaps(co, after, pairs)
+            check(np.percentile(gap, 99) < 1.35, "{}: the two layers keep their gap ({})".format(case, spread(gap)))
+
+
+def test_off_the_nipple():
+    # Cloth slid off a small, steep bump (a nipple) settles back to within 1 mm (`sliding.SETTLE`) of its distance
+    # from the body: it doesn't keep the bump's height, though its start distance from the smoothed body, measured
+    # over the bump, includes it.
+    body = nipple_body()
+    tip = np.array([0.0, 0.0, nipple_height(0.0, 0.0)])
+    xs = np.arange(-0.015, 0.015 + 1e-9, 0.0025)
+    x, y = np.meshgrid(xs, xs, indexing="ij")
+    near = body.nearest(np.stack((x.ravel(), y.ravel(), nipple_height(x, y).ravel()), axis=1))
+    co, tris, pairs = two_layers(near.location, near.normal, grid_tris(np.arange(x.size).reshape(x.shape)), inner=0.0005)
+    slide = slider(body, co, tris, np.ones(len(co), bool))
+    for _ in range(20):
+        slide.slide(np.array([0.0, -0.002, 0.0]))
+    after = slide.co
+    went = np.linalg.norm(after - co, axis=1).mean()
+    check(went > 0.035, "it went down off the nipple ({:.1f} of 40 mm)".format(went * 1000))
+    change = body.nearest(after).distance - body.nearest(co).distance
+    on_tip = np.linalg.norm(co - tip, axis=1) < 0.005
+    check(change.max() < 0.003 and np.percentile(change, 95) < 0.0015,
+          "it settles back to within about 1 mm of its distance from the body ({:.2f} mm farther at most, {:.2f} mm "
+          "for 95%, {:.2f} mm for what lay on the nipple's tip)".format(change.max() * 1000, np.percentile(change, 95) * 1000,
+                                            change[on_tip].max() * 1000))
+    folds = new_folds(co, after, tris)
+    edges = edges_of(tris)
+    middles = np.concatenate((after[tris].mean(axis=1), 0.5 * (after[pairs[:, 0]] + after[pairs[:, 1]]),
+                              0.5 * (after[edges[:, 0]] + after[edges[:, 1]])))
+    inside = int((body.nearest(middles).distance < -0.0003).sum())
+    check(folds == 0 and inside == 0, "nothing folds over ({} new folds) or goes into the body ({} triangle and edge "
+                                      "middles inside)".format(folds, inside))
+    kept = ratios(co, after, edges)
+    check(np.percentile(kept, 1) > 0.75, "it keeps its edge lengths ({})".format(spread(kept)))
+    # The layers' gap isn't checked: on the nipple's steep side the two layers' lines meet the body at different
+    # start distances, and pairs there can spread.
+
+
+def test_across_a_crease():
+    # Cloth slid from flat ground across a narrow crease or gap bridges it: only cloth that started on a bump settles
+    # back, so this isn't pulled down into it, and nothing folds.
+    crease = blocks(block(-0.06, 0.06, -0.06, 0.06, -0.05, lambda x, y: -0.006 * np.exp(-0.5 * (x / 0.003) ** 2), 0.0005))
+    gap = blocks(block(-0.08, -0.003, -0.04, 0.04, -0.02, 0.0, 0.001), block(0.003, 0.08, -0.04, 0.04, -0.02, 0.0, 0.001))
+    for case, body in (("a crease 6 mm deep", crease), ("a gap 6 mm wide", gap)):
+        co, tris, _pairs = flat_cloth(-0.03)
+        slide = slider(body, co, tris, np.ones(len(co), bool))
+        for _ in range(15):
+            slide.slide(np.array([0.002, 0.0, 0.0]))
+        folds = new_folds(co, slide.co, tris)
+        check(folds == 0, "across {}: nothing folds ({} new folds, {:.2f} mm lower at most)".format(
+            case, folds, -(slide.co[:, 2] - co[:, 2]).min() * 1000))
+
+
+def test_line_to_another_part():
+    # Cloth hanging over the edge of a ledge, whose lines meet only the floor far below it, doesn't take the floor
+    # for the body under it: pulled back onto the ledge, it isn't lifted by as much as the floor was below it (50 mm).
+    # It does rise some: what hung over the edge keeps its distance from the body smoothed around the edge.
+    body = blocks(block(-0.08, 0.0, -0.04, 0.04, -0.005, 0.0, 0.001), block(-0.08, 0.08, -0.04, 0.04, -0.09, -0.05, 0.004))
+    co, tris, _pairs = flat_cloth(0.0)
+    slide = slider(body, co, tris, np.ones(len(co), bool))
+    for _ in range(5):
+        slide.slide(np.array([-0.002, 0.0, 0.0]))
+    rise = (slide.co[:, 2] - co[:, 2]).max()
+    check(rise < 0.02, "pulled back onto a ledge, it isn't lifted by the floor below ({:.2f} mm higher at most)".format(
+        rise * 1000))
 
 
 def test_reach_and_hidden():
@@ -340,6 +548,23 @@ def test_restart_and_replay():
           "back to the smaller size: what it no longer reaches is back in place, and still counts as touched")
 
 
+def test_smoothed_in_blocks():
+    # The body smoothed at its vertices is worked out a block at a time, as a slide reaches them: asked for a few
+    # vertices first and then all, or all at once, every vertex comes out the same, to the bit.
+    every = np.arange(len(CHEST.co))
+    few = np.flatnonzero(np.linalg.norm(CHEST.co - APEX, axis=1) < 0.02)
+    pieces = body_surface(CHEST.co, CHEST.corners)
+    pieces.smoothed_vertices(sliding.SMOOTHING, few)
+    done = pieces._smoothed_vertices[sliding.SMOOTHING][2]
+    first = int(done.sum())
+    apart = pieces.smoothed_vertices(sliding.SMOOTHING, every)
+    whole = body_surface(CHEST.co, CHEST.corners).smoothed_vertices(sliding.SMOOTHING, every)
+    check(0 < first < len(done) and done.all(),
+          "asked for a few vertices, only the blocks under them are worked out ({} of {})".format(first, len(done)))
+    check(all(np.array_equal(a, b) for a, b in zip(apart, whole)),
+          "a few vertices first and then all, or all at once: the same smoothed body, to the bit")
+
+
 def test_loose_parts():
     # A sheet standing on the floor, 10 cm tall: only its foot is close enough to follow the body.
     xs, zs = np.linspace(-0.02, 0.02, 9), np.linspace(0.002, 0.1, 50)
@@ -379,9 +604,11 @@ def test_without_scipy():
     finally:
         dependencies.missing = missing
     check(slide._system == () and bool(eased._system), "without SciPy the easing is left out")
-    change = np.abs(CHEST.nearest(slide.co).distance - CHEST.nearest(co).distance).max()
+    change = CHEST.nearest(slide.co).distance - CHEST.nearest(co).distance
     went = np.linalg.norm(slide.co.mean(axis=0) - co.mean(axis=0))
-    check(change < 1e-6 and went > 0.03, "it still slides ({:.1f} mm) and keeps every distance".format(went * 1000))
+    check(change.min() > -0.00005 and change.max() < 0.001 and went > 0.03,
+          "it still slides ({:.1f} mm) and keeps about every distance ({:.3f} mm closer, {:.3f} mm farther at most)".format(
+              went * 1000, -change.min() * 1000, change.max() * 1000))
     edges = edges_of(tris)
     plain, kept = ratios(co, slide.co, edges), ratios(co, eased.co, edges)
     check(np.percentile(kept, 99) - np.percentile(kept, 1) < np.percentile(plain, 99) - np.percentile(plain, 1),

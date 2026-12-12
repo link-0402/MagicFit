@@ -12,10 +12,23 @@ runs into the body the mesh bunches up. `FitSlide` moves the mesh along the body
   share of that one move (the vertices proportional editing reaches, theirs), so the cloth keeps its
   own shape: which way a vertex goes never depends on which spot of the body happens to be closest to
   it.
-- Every vertex keeps its distance from the body. After the move, each one goes straight toward the
-  body or away from it until it is as far from it as when the slide started (inside the body, as far
-  inside). Layers, hems, thickness and folds keep their distances, so they stay what they are, and
-  nothing is snapped to the surface.
+- Every vertex keeps its distance from the body, as the body is smoothed over ``SMOOTHING``. After the
+  move, each one goes straight toward that smoothed body or away from it until it is as far from it as
+  when the slide started (inside the body, as far inside). Layers, hems, thickness and folds keep
+  their distances, so they stay what they are, and nothing is snapped to the surface. Small bumps and
+  narrow creases are bridged rather than followed: beside a nipple, the real body's closest spots face
+  sideways, and going toward them would push the cloth around it and crumple it; a crease or a gap the
+  cloth slides onto stays bridged.
+- Cloth that started on a bump settles back once it leaves it, rather than keeping the bump's height:
+  a vertex goes down by at most as much as its start distance from the smoothed body exceeded its real
+  one (the bump under it), so off the bump it ends within ``SETTLE`` (1 mm) of its start distance from
+  the real body, along its line. That holds for each step where the vertex follows the body fully; one
+  that follows it partly settles over several steps, and where its line meets no body nothing holds
+  it.
+- Where the real body would come through the cloth all the same (a nipple), the cloth is lifted over
+  it like a tent, so it stands off the body around it by up to the bump's height. The tent's radius is
+  the height it lifts by over ``TENT_SLOPE``, but at most ``TENT``: tents higher than
+  ``TENT * TENT_SLOPE`` (1.5 mm) are steeper than ``TENT_SLOPE``.
 - The cloth keeps its shape. Lying on another part of the body takes another shape (a cup that leaves
   the breast gets flatter), and going straight toward the body squeezes or stretches the mesh along
   it. So before each step the mesh is eased (`_ease`): every edge wants to be what it would be had
@@ -60,6 +73,21 @@ REACH = 2.0
 # Parts follow the body fully up to this share of the Max Distance from it, and less and less from
 # there to all of it.
 CLING_FULL = 0.5
+# Vertices keep their distances from the body smoothed over this far (see `fitting.BodySurface.smoothed`).
+SMOOTHING = 0.02
+# How far along its direction away from the smoothed body a vertex looks for the real body under it.
+LOOK = 0.2
+# Where the real body would come through, the cloth is lifted over it in a tent whose radius is its
+# height over this slope, but at most this (so tents higher than TENT * TENT_SLOPE are steeper); tents
+# are worked out in chunks of this many.
+TENT = 0.015
+TENT_SLOPE = 0.1
+TENT_CHUNK = 64
+# How much farther from the real body (along its line) than it started a vertex may end, each step it
+# follows the body fully, going down by no more than the bump it started on: cloth slid off a bump
+# settles back to within this. A tighter limit flips small triangles of hardware standing off the body,
+# and cloth near the armpit.
+SETTLE = 0.001
 # Easing (see `_ease`): how often per step, the length edges shorter than it count as, and how much a
 # vertex is held where it is, as a share of the pull of its edges.
 EASE_ROUNDS = 2
@@ -71,12 +99,28 @@ def _dot(a, b):
     return np.einsum("ij,ij->i", a, b)
 
 
-def _away(points, near):
-    """The unit directions straight away from the body at ``points``, given the body's spots closest to
-    them (``near``, a `fitting.Nearest`)."""
-    off = np.abs(near.distance) > 1e-7
-    return np.where(off[:, None], (points - near.location) / np.where(off, near.distance, 1.0)[:, None],
-                    near.normal)
+def _tent(points, need):
+    """How far each of (n, 3) ``points`` is lifted by the tents over the others: each point that needs
+    to go ``need`` farther from the body raises the points around it by ``need`` times smoothstep(1 -
+    distance / radius), its radius ``need / TENT_SLOPE`` but at most ``TENT``; a point takes the
+    highest of those."""
+    tent = np.zeros(len(points))
+    sources = np.flatnonzero(need > 0.0)
+    if not len(sources):
+        return tent
+    radii = np.minimum(TENT, np.maximum(need / TENT_SLOPE, 1e-6))
+    # Chunks of sources close together (sorted by cells ``TENT`` wide), each against the points around
+    # it only.
+    order = sources[np.lexsort(np.floor(points[sources] / TENT).T[::-1])]
+    for first in range(0, len(order), TENT_CHUNK):
+        rows = order[first:first + TENT_CHUNK]
+        reach = radii[rows].max()
+        low, high = points[rows].min(axis=0) - reach, points[rows].max(axis=0) + reach
+        close = np.flatnonzero(((points >= low) & (points <= high)).all(axis=1))
+        off = points[close][None, :, :] - points[rows][:, None, :]
+        t = np.clip(1.0 - np.sqrt(np.einsum("ijk,ijk->ij", off, off)) / radii[rows, None], 0.0, 1.0)
+        tent[close] = np.maximum(tent[close], (need[rows, None] * (t * t * (3.0 - 2.0 * t))).max(axis=0))
+    return tent
 
 
 def _rotation_vector(rotation):
@@ -104,6 +148,10 @@ class FitSlide(FitMove):
     editing reaches part of it, hidden ones stay. ``co`` holds the positions of all vertices as the
     slide has left them (world space) and ``touched`` the ones it has moved.
 
+    Every vertex keeps its distance from the body smoothed over ``SMOOTHING``, settles back by up to the
+    bump it started on (to within ``SETTLE`` of its start distance from the real body), and is lifted
+    over what of the real body would come through (see the module).
+
     Parts farther from the body than ``max_distance`` (None: no limit) don't follow its shape, they only
     move along; nor do parts past an open edge of the body (below a torso on its own).
     """
@@ -118,13 +166,15 @@ class FitSlide(FitMove):
         self.at = self.points.copy()
         self.moved = self.points.copy()
         self.co = self.start.copy()
-        # Per welded vertex, once the slide reaches it: how much it follows the body (0..1), how far from
-        # the body it started (negative inside), and the spot of the body closest to it now with the
-        # body's normal there and the direction straight away from the body. ``rest`` keeps those three
-        # as they started.
+        # Per welded vertex, once the slide reaches it: how much it follows the body (0..1), how far it
+        # started from the smoothed body (negative inside) and from the real body along the same line
+        # (infinite where that line doesn't meet it, or only far off), and the spot of the body closest to it now with the
+        # body's normal there and the direction straight away from the smoothed body. ``rest`` keeps
+        # those three as they started.
         self.measured = np.zeros(count, dtype=bool)
         self.cling = np.zeros(count)
         self.depth = np.zeros(count)
+        self.real_depth = np.full(count, np.inf)
         self.spot = self.points.copy()
         self.normal = np.zeros((count, 3))
         self.away = np.zeros((count, 3))
@@ -159,8 +209,10 @@ class FitSlide(FitMove):
         new = self.moving[~self.measured[self.moving]]
         if len(new):
             # Measured where the slide found them, also for vertices it reaches later (a larger
-            # proportional size): that is the distance they keep.
-            near = self.body.nearest(self.points[new])
+            # proportional size): the distance from the smoothed body they keep, and the one from the real
+            # body they settle back toward (see `_step`).
+            points = self.points[new]
+            near = self.body.nearest(points)
             over = near.found & ~near.beyond
             cling = np.ones(len(new))
             if self.max_distance is not None:
@@ -168,9 +220,16 @@ class FitSlide(FitMove):
                 t = np.clip((np.abs(near.distance) - full) / max(self.max_distance - full, 1e-12), 0.0, 1.0)
                 cling = 1.0 - t * t * (3.0 - 2.0 * t)
             self.cling[new] = np.where(over, cling, 0.0)
-            self.depth[new] = near.distance
+            away, base = self._smoothed(near)
+            self.depth[new] = _dot(points - base, away)
+            hit = self.body.along(points, away, np.full(len(new), LOOK))
+            real_depth = _dot(points - hit.location, away)
+            # A line that meets the body more than ``TENT`` nearer or farther than the smoothed body is
+            # (another part of it) counts as meeting none.
+            keep = hit.found & (np.abs(real_depth - self.depth[new]) < TENT)
+            self.real_depth[new] = np.where(keep, real_depth, np.inf)
             for now, rest, value in zip((self.spot, self.normal, self.away), self.rest,
-                                        (near.location, near.normal, _away(self.points[new], near))):
+                                        (near.location, near.normal, away)):
                 rest[new] = np.where(over[:, None], value, rest[new])
                 # Vertices reached later haven't moved yet.
                 now[new] = rest[new]
@@ -253,14 +312,29 @@ class FitSlide(FitMove):
         self.moved[moving] = carried(self.moved[moving])
         target = carried(self.at[moving])
 
-        # Then back to its own distance from the body, straight toward it or away from it.
+        # Then back to its own distance from the smoothed body, straight toward it or away from it, settled
+        # back by up to the bump it started on; and over what of the real body would come through: lifted
+        # where it would, and around that in a tent.
         rows = np.flatnonzero(self.cling[moving] > 0.0)
         if len(rows):
             groups = moving[rows]
-            near = self.body.nearest(target[rows])
+            points = target[rows]
+            near = self.body.nearest(points)
             over = near.found & ~near.beyond
-            away = _away(target[rows], near)
-            lift = np.where(over, self.cling[groups] * (self.depth[groups] - near.distance), 0.0)
+            away, base = self._smoothed(near)
+            lift = self.depth[groups] - _dot(points - base, away)
+            hit = self.body.along(points, away, np.full(len(rows), LOOK))
+            real = np.where(hit.found & np.isfinite(self.real_depth[groups]),
+                            self.real_depth[groups] - _dot(points - hit.location, away), -np.inf)
+            # At most ``SETTLE`` farther from the real body than it started, but lowered for that by no more
+            # than the bump it started on (how much farther it was from the smoothed body than from the real
+            # one): cloth settles back from a bump it started on, but isn't pulled into a crease or a gap it
+            # slides onto, which stays bridged.
+            bump = np.maximum(self.depth[groups] - self.real_depth[groups], 0.0)
+            lift = np.maximum(np.minimum(lift, np.where(np.isfinite(real), real + SETTLE, np.inf)), lift - bump)
+            # Past an open edge of the body, nothing lifts the others.
+            lift = lift + _tent(points, np.where(over, np.maximum(real - lift, 0.0), 0.0))
+            lift = np.where(over, self.cling[groups] * lift, 0.0)
             target[rows] += lift[:, None] * away
             self.spot[groups] = np.where(over[:, None], near.location, target[rows])
             self.normal[groups] = np.where(over[:, None], near.normal, self.normal[groups])
@@ -278,8 +352,8 @@ class FitSlide(FitMove):
         turned now; edges shorter than ``EASE_FLOOR`` count as that long, so errors count by the edge's
         length. Vertices that don't move hold their neighbors, and every vertex is held a little where
         it is (``EASE_HOLD``). Where that leads the vertices, what is grabbed stays where the slide took
-        it as a whole (easing rearranges it, it doesn't pull it back), and no vertex goes toward the body
-        or away from it, by how much it follows the body."""
+        it as a whole (easing rearranges it, it doesn't pull it back), and no vertex goes toward the
+        smoothed body or away from it, by how much it follows the body."""
         if rounds < 1:
             return
         if self._system is None:
@@ -362,6 +436,14 @@ class FitSlide(FitMove):
         gain = float(np.linalg.norm(step)) / np.maximum(np.linalg.norm(flat, axis=1), 1e-30)
         near = self.body.nearest(spots + flat * np.minimum(gain, MAX_GAIN)[:, None])
         return np.where((near.found & ~near.beyond)[:, None], near.location, spots + step)
+
+    def _smoothed(self, near):
+        """The body smoothed over ``SMOOTHING`` under the spots ``near`` gives (a `fitting.Nearest`): unit
+        directions away from it, and the points they start from."""
+        directions, bases = self.body.smoothed_vertices(SMOOTHING, np.unique(near.corners[near.found]))
+        away = np.einsum("ij,ijk->ik", near.bary, directions[near.corners])
+        away /= np.maximum(np.linalg.norm(away, axis=1, keepdims=True), 1e-30)
+        return away, np.einsum("ij,ijk->ik", near.bary, bases[near.corners])
 
     def _facing(self, groups, weight):
         """The way the body faces under the welded vertices ``groups``, weighted, or None when they lie
