@@ -2998,6 +2998,314 @@ def test_delete_chain_unsynced():
           "delete chain: a bone extruded from it and not read back goes with it ({})".format(left))
 
 
+# -----------------------------------------------------------------------------
+# Even Bones: a chain's joints spread evenly along a smooth curve through the ones the user left
+
+def chain_points(armature, names):
+    """The joints of chain ``names`` (root to tip) in world space: its first bone's head, then each bone's tail."""
+    bones = armature.data.bones
+    return np.array([world(armature, bones[names[0]].head_local)] + [world(armature, bones[name].tail_local)
+                                                                       for name in names])
+
+
+def shape_chain(armature, names, points):
+    """Lay chain ``names`` on ``points`` (world space, one more than its bones) in Edit Mode, as the user drags
+    joints, then back to Object Mode; not read back."""
+    bpy.context.view_layer.objects.active = armature
+    bpy.ops.object.mode_set(mode='EDIT')
+    to_armature = armature.matrix_world.inverted()
+    for b, name in enumerate(names):
+        edit = armature.data.edit_bones[name]
+        edit.head = to_armature @ Vector(points[b])
+        edit.tail = to_armature @ Vector(points[b + 1])
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def scaled(points, length):
+    """``points`` scaled from the first so their polyline is ``length`` long."""
+    points = np.asarray(points, dtype=np.float64)
+    return points[0] + (points - points[0]) * (length / float(np.linalg.norm(np.diff(points, axis=0), axis=1).sum()))
+
+
+def even_count(points):
+    """The bones Even Bones gives a chain on ``points``: one per 10 cm of the curve through them, 2 at least."""
+    length = float(np.linalg.norm(np.diff(hairrig._through(points), axis=0), axis=1).sum())
+    return max(math.ceil(length / hairrig.BONE_SPACING - 1e-9), hairrig.CHAIN_BONES[0])
+
+
+def spread_ratio(points):
+    """The longest bone of a chain on ``points`` over its shortest."""
+    lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    return float(lengths.max() / lengths.min())
+
+
+def longest_chain(armature):
+    chains = state_chains(armature)
+    return max(range(len(chains)), key=lambda c: len(chains[c][1]))
+
+
+def test_even_chain():
+    _obj, armature, _plans, _bones, _co, _tris, _part, _names = rig_scene()
+    state = armature.magic_fit_hair_rig
+    pick = longest_chain(armature)
+    names = state_chains(armature)[pick][1]
+    listed = [(chain.kind, chain.light, chain.sheet, chain.order) for chain in state.chains]
+    stored = state.bones_hash
+    others = {bone.name: (world(armature, bone.head_local), world(armature, bone.tail_local))
+              for bone in armature.data.bones if bone.name not in names}
+    # A middle joint slid 40 % of the way up its bone, toward the root.
+    old = chain_points(armature, names)
+    moved = old.copy()
+    middle = len(names) // 2
+    moved[middle] += 0.4 * (old[middle - 1] - old[middle])
+    shape_chain(armature, names, moved)
+    check(spread_ratio(moved) > 1.5, "even chain: the slid joint makes the bones uneven ({:.2f})".format(
+        spread_ratio(moved)))
+    evened = hairrig.even_chains(bpy.context, armature, hair.RACE, pick)
+    state = armature.magic_fit_hair_rig
+    count = even_count(moved)
+    new = chain_points(armature, evened[0]) if evened else old
+    print("      {:d} bones -> {:d}, longest bone over shortest {:.4f}".format(len(names), len(evened[0]),
+                                                                              spread_ratio(new)))
+    check(len(evened) == 1 and len(evened[0]) == count and evened[0][:min(count, len(names))] ==
+          names[:min(count, len(names))], "even chain: a bone per 10 cm of the curve ({:d}), names kept ({})".format(
+              count, evened))
+    check(spread_ratio(new) <= 1.01, "even chain: the bones are as long as each other within 1 % ({:.4f})".format(
+        spread_ratio(new)))
+    check(float(np.linalg.norm(new[0] - moved[0])) < 1e-5 and float(np.linalg.norm(new[-1] - moved[-1])) < 1e-5,
+          "even chain: the root and the tip stay")
+    check([(chain.kind, chain.light, chain.sheet, chain.order) for chain in state.chains] == listed,
+          "even chain: every chain keeps its kind, light flag, sheet and order")
+    check(all(np.allclose(world(armature, armature.data.bones[name].head_local), head, atol=1e-6)
+              and np.allclose(world(armature, armature.data.bones[name].tail_local), tail, atol=1e-6)
+              for name, (head, tail) in others.items()), "even chain: the other bones stay where they were")
+    check(state.bones_hash == stored and hairrig.rig_edited(armature), "even chain: counts as a user edit (hash kept)")
+    check(json_matches_state(armature) and chains_are_clean(armature), "even chain: the rig property follows")
+    # A second press changes nothing: the curve through the even joints is a little shorter, but the chain is even.
+    rests = {bone.name: (world(armature, bone.head_local), world(armature, bone.tail_local))
+             for bone in armature.data.bones}
+    again = hairrig.even_chains(bpy.context, armature, hair.RACE, pick)
+    check(again == evened and sorted(bone.name for bone in armature.data.bones) == sorted(rests) and all(
+        np.allclose(world(armature, bone.head_local), rests[bone.name][0], atol=1e-6)
+        and np.allclose(world(armature, bone.tail_local), rests[bone.name][1], atol=1e-6)
+        for bone in armature.data.bones), "even chain: a second press changes nothing")
+    try:
+        hairrig.even_chains(bpy.context, armature, hair.RACE, len(state.chains))
+        refused = None
+    except hairing.HairError as error:
+        refused = str(error)
+    check(refused == "No chain {:d} in the list".format(len(state.chains) + 1),
+          "even chain: refuses a chain not in the list")
+
+
+def test_even_chain_longer():
+    _obj, armature, _plans, _bones, _co, _tris, _part, _names = rig_scene()
+    pick = longest_chain(armature)
+    names = state_chains(armature)[pick][1]
+    number = hairrig._parse(names[0])[0]
+    points = scaled(chain_points(armature, names), 0.62)
+    shape_chain(armature, names, points)
+    evened = hairrig.even_chains(bpy.context, armature, hair.RACE, pick)[0]
+    bones = armature.data.bones
+    check(evened == [hairrig.bone_name(number - 1, k) for k in range(7)] and 7 > hairrig.CHAIN_BONES[1],
+          "even longer: 62 cm gets 7 bones, past the planner's 5, the new ones named on ({})".format(evened))
+    new = chain_points(armature, evened)
+    check(spread_ratio(new) <= 1.01 and float(np.linalg.norm(new[-1] - points[-1])) < 1e-5,
+          "even longer: as long as each other ({:.4f}), the tip stays".format(spread_ratio(new)))
+    check(all(bones[name].parent.name == parent and bones[name].use_connect and bones[name].use_deform
+              for parent, name in zip(evened, evened[1:])) and bones[evened[0]].parent.name == hairing.HEAD,
+          "even longer: each bone hangs from the one before, connected, and deforms")
+    check(all(bones[name].collections.get(hairrig.CHAIN_COLLECTION) is not None for name in evened),
+          "even longer: the new bones are in the chain collection")
+    check(state_chains(armature)[pick][1] == evened and chains_are_clean(armature),
+          "even longer: the list has the chain's 7 bones")
+    # Too long for the names (a to z).
+    shape_chain(armature, evened, scaled(chain_points(armature, evened), 2.65))
+    try:
+        hairrig.even_chains(bpy.context, armature, hair.RACE, pick)
+        refused = None
+    except hairing.HairError as error:
+        refused = str(error)
+    check(refused == "Chain {:02d} would get 27 bones, more than 26: shorten it".format(number)
+          and state_chains(armature)[pick][1] == evened,
+          "even longer: a chain needing more than 26 bones is refused, unchanged ({})".format(refused))
+
+
+def test_even_chain_shorter():
+    _obj, armature, _plans, _bones, _co, _tris, _part, _names = rig_scene()
+    pick = longest_chain(armature)
+    names = state_chains(armature)[pick][1]
+    stored = armature.magic_fit_hair_rig.bones_hash
+    points = scaled(chain_points(armature, names), 0.12)
+    shape_chain(armature, names, points)
+    # A branch hanging from the chain's last bone, connected to its tail.
+    bpy.ops.object.mode_set(mode='EDIT')
+    last = armature.data.edit_bones[names[-1]]
+    branch = armature.data.edit_bones.new("j_ex_hair_90_a")
+    branch.head, branch.tail, branch.parent = last.tail, last.tail - Vector((0.03, 0.0, 0.05)), last
+    branch.use_connect = True
+    bpy.ops.object.mode_set(mode='OBJECT')
+    hairrig.sync_rig(bpy.context, armature, hair.RACE)
+    armature.magic_fit_hair_rig.bones_hash = stored
+    branch_head = world(armature, armature.data.bones["j_ex_hair_90_a"].head_local)
+    evened = hairrig.even_chains(bpy.context, armature, hair.RACE, pick)[0]
+    bones = armature.data.bones
+    check(len(names) >= 3 and evened == names[:2] and not any(name in bones for name in names[2:]),
+          "even shorter: 12 cm keeps 2 bones, the tip end's go ({} -> {})".format(names, evened))
+    moved = bones["j_ex_hair_90_a"]
+    check(moved.parent.name == evened[-1] and not moved.use_connect
+          and np.allclose(world(armature, moved.head_local), branch_head, atol=1e-6),
+          "even shorter: the branch hanging from a bone that went hangs from the last kept one, where it was")
+    check(["j_ex_hair_90_a"] in [chain[1] for chain in state_chains(armature)] and chains_are_clean(armature),
+          "even shorter: the branch is still a chain")
+    # A short one-bone chain gets 2 bones on a straight line.
+    bpy.context.view_layer.objects.active = armature
+    bpy.ops.object.mode_set(mode='EDIT')
+    armature.data.edit_bones.remove(armature.data.edit_bones[evened[1]])
+    armature.data.edit_bones[evened[0]].tail = armature.data.edit_bones[evened[0]].head + Vector((0.0, 0.0, -0.04))
+    bpy.ops.object.mode_set(mode='OBJECT')
+    root = world(armature, bones[evened[0]].head_local)
+    single = hairrig.even_chains(bpy.context, armature, hair.RACE, pick)[0]
+    new = chain_points(armature, single)
+    check(len(single) == 2 and np.allclose(new, root + np.outer([0.0, 0.5, 1.0], (0.0, 0.0, -0.04)), atol=1e-6),
+          "even shorter: one 4 cm bone becomes 2 of 2 cm on its line")
+
+
+def test_even_chain_curve():
+    _obj, armature, _plans, _bones, _co, _tris, _part, _names = rig_scene()
+    pick = longest_chain(armature)
+    names = state_chains(armature)[pick][1]
+    # Its joints on a quarter circle of 20 cm hanging down and bending back, unevenly spaced.
+    radius = 0.20
+    root = chain_points(armature, names)[0]
+    center = root + np.array((0.0, radius, 0.0))
+    angles = 0.5 * math.pi * (np.arange(len(names) + 1) / len(names)) ** 1.5
+    points = root + radius * np.column_stack((np.zeros(len(angles)), 1.0 - np.cos(angles), -np.sin(angles)))
+    shape_chain(armature, names, points)
+    curve = hairrig._through(points)
+    through = max(float(np.min(np.linalg.norm(curve - point, axis=1))) for point in points)
+    check(through < 1e-9, "even curve: the curve passes through every joint ({:.1e})".format(through))
+    evened = hairrig.even_chains(bpy.context, armature, hair.RACE, pick)[0]
+    new = chain_points(armature, evened)
+    off = np.abs(np.linalg.norm(new - center, axis=1) - radius)
+    # Joints spread along the polyline would cut the corners by up to its longest segment's sagitta.
+    sagitta = radius * (1.0 - math.cos(0.5 * float(np.diff(angles).max())))
+    print("      {:d} bones, joints up to {:.2f} mm off the circle; the polyline cuts it by {:.2f} mm".format(
+        len(evened), 1000.0 * float(off.max()), 1000.0 * sagitta))
+    # The joints are evenly spread by length along the curve: on a bend this tight (over 20 degrees per bone) the
+    # bones (chords) differ a little where the curve bends more (measured 1.2 % at 4 bones).
+    check(float(off.max()) < 0.4 * sagitta and spread_ratio(new) <= 1.02,
+          "even curve: the joints stay on the bend ({:.2f} mm off), evenly ({:.4f})".format(
+              1000.0 * float(off.max()), spread_ratio(new)))
+
+
+def chain_is_even(armature, names):
+    """Whether chain ``names`` runs joint to joint (each head on the tail before) with bones within 1 % of each
+    other."""
+    bones = armature.data.bones
+    joined = all(np.allclose(bones[b].head_local, bones[a].tail_local, atol=1e-6) for a, b in zip(names, names[1:]))
+    return joined and spread_ratio(chain_points(armature, names)) <= 1.01
+
+
+def test_even_chain_mirror():
+    # Bones j_ex_hair_NN_l and _r (the 12th and 18th) read as a left and right pair to X-Axis Mirror: moving one
+    # moved the other, and a 20-bone chain came out broken.
+    _obj, armature, _plans, _bones, _co, _tris, _part, _names = rig_scene()
+    pick = longest_chain(armature)
+    names = state_chains(armature)[pick][1]
+    shape_chain(armature, names, scaled(chain_points(armature, names), 1.95))
+    armature.data.use_mirror_x = True
+    evened = hairrig.even_chains(bpy.context, armature, hair.RACE, pick)[0]
+    check(len(evened) == 20 and chain_is_even(armature, evened) and armature.data.use_mirror_x,
+          "even mirror: 1.95 m gets 20 bones, even, with X-Axis Mirror still on ({:d})".format(len(evened)))
+    # Again with _l and _r there to move: a joint slid up first (mirror off, as the test moves it).
+    armature.data.use_mirror_x = False
+    points = chain_points(armature, evened)
+    points[13] += 0.5 * (points[12] - points[13])
+    shape_chain(armature, evened, points)
+    armature.data.use_mirror_x = True
+    again = hairrig.even_chains(bpy.context, armature, hair.RACE, pick)[0]
+    pair = [hairrig.BONE_PREFIX + evened[0][10:12] + suffix for suffix in ("_l", "_r")]
+    # Mirrored, the one written first would lie on the other side of the head, off the chain.
+    check(again == evened and set(pair) <= set(again) and chain_is_even(armature, again),
+          "even mirror: _l and _r keep their own heads and tails, joint to joint")
+    armature.data.use_mirror_x = False
+
+
+def test_even_chain_folded():
+    _obj, armature, _plans, _bones, _co, _tris, _part, _names = rig_scene()
+    pick = longest_chain(armature)
+    names = state_chains(armature)[pick][1]
+    # Two bones, the second running back up beside the first.
+    root = chain_points(armature, names)[0]
+    bpy.context.view_layer.objects.active = armature
+    bpy.ops.object.mode_set(mode='EDIT')
+    for name in names[2:]:
+        armature.data.edit_bones.remove(armature.data.edit_bones[name])
+    bpy.ops.object.mode_set(mode='OBJECT')
+    points = root + np.array(((0.0, 0.0, 0.0), (0.0, 0.0, -0.2), (0.0, 0.0001, 0.0)))
+    shape_chain(armature, names[:2], points)
+    try:
+        hairrig.even_chains(bpy.context, armature, hair.RACE, pick)
+        refused = None
+    except hairing.HairError as error:
+        refused = str(error)
+    check(refused == "Chain {:s} folds back on itself: move its joints apart".format(names[0][10:12])
+          and np.allclose(chain_points(armature, names[:2]), points, atol=1e-6),
+          "even folded: a chain folded back on itself is refused, unchanged ({})".format(refused))
+
+
+def test_even_chains_operator():
+    obj, armature, _plans, _bones, _co, _tris, _part, _names = rig_scene()
+    from magic_fit import operators
+    chains = state_chains(armature)
+    picked, other = chains[0][1], chains[1][1]
+    uneven = {}
+    for names in (picked, other):
+        old = chain_points(armature, names)
+        old[1] += 0.6 * (old[0] - old[1])
+        shape_chain(armature, names, old)
+        uneven[names[0]] = old
+    # In the armature's Edit Mode: the chains with a selected bone (here only the tail of one of picked's).
+    bpy.context.view_layer.objects.active = armature
+    bpy.ops.object.mode_set(mode='EDIT')
+    for edit in armature.data.edit_bones:
+        edit.select = edit.select_head = edit.select_tail = False
+    check(operators.check_even_chains_ready(bpy.context) == "Select a bone of the chains to even out",
+          "even operator: needs a selected hair bone in Edit Mode")
+    # A connected bone's head is its parent's tail: selected alone, it picks no chain of its own.
+    armature.data.edit_bones[other[1]].select_head = True
+    check(operators.check_even_chains_ready(bpy.context) == "Select a bone of the chains to even out",
+          "even operator: a connected bone's selected head doesn't count")
+    armature.data.edit_bones[other[1]].select_head = False
+    # Only a bone the user extruded from picked's tip, not read back yet: it is renamed first, and stays picked.
+    last = armature.data.edit_bones[picked[-1]]
+    extruded = armature.data.edit_bones.new(last.name + ".001")
+    extruded.head, extruded.tail, extruded.parent = last.tail, last.tail - Vector((0.0, 0.01, 0.06)), last
+    extruded.use_connect = True
+    extruded.select = extruded.select_tail = True
+    check(operators.check_even_chains_ready(bpy.context) is None, "even operator: ready with one selected")
+    result = bpy.ops.magic_fit.even_hair_chains()
+    check(result == {'FINISHED'} and bpy.context.object == armature and armature.mode == 'EDIT',
+          "even operator: done, still in the armature's Edit Mode ({}, {:s})".format(result, armature.mode))
+    bpy.ops.object.mode_set(mode='OBJECT')
+    chains = {names[0]: names for _kind, names in state_chains(armature)}
+    check(spread_ratio(chain_points(armature, chains[picked[0]])) <= 1.01 and "." not in "".join(chains[picked[0]]),
+          "even operator: the chain of the selected, renamed bone is even ({})".format(chains[picked[0]]))
+    check(np.allclose(chain_points(armature, chains[other[0]]), uneven[other[0]], atol=1e-6),
+          "even operator: the other chain stays as it was")
+    # Outside Edit Mode: the chain picked in the list, the hair mesh active.
+    state = armature.magic_fit_hair_rig
+    state.active = next(i for i, chain in enumerate(state.chains) if chain.bones.split(",")[0] == other[0])
+    bpy.context.view_layer.objects.active = obj
+    check(operators.check_even_chains_ready(bpy.context) is None, "even operator: ready in Object Mode")
+    result = bpy.ops.magic_fit.even_hair_chains()
+    chains = {names[0]: names for _kind, names in state_chains(armature)}
+    check(result == {'FINISHED'} and bpy.context.object == obj and obj.mode == 'OBJECT'
+          and spread_ratio(chain_points(armature, chains[other[0]])) <= 1.01,
+          "even operator: in Object Mode the chain picked in the list is evened, the hair stays active")
+
+
 def test_lanes_low_poly_card():
     # A lone low-poly card on the left: 30 cm long, 5 cm wide, two vertices across, its rows 5 or 7.5 cm apart, so
     # no level band holds 3 vertices. Before, no band was measured and the card got no chain, while Detect proposed
@@ -3132,6 +3440,8 @@ def main():
                      test_ramp_follows_edited_bone,
                      test_selection_chain, test_selection_two_cards, test_selection_stacked_cards, test_add_chain,
                      test_add_chain_keeps_edits, test_delete_chain, test_delete_chain_unsynced,
+                     test_even_chain, test_even_chain_longer, test_even_chain_shorter, test_even_chain_curve,
+                     test_even_chain_mirror, test_even_chain_folded, test_even_chains_operator,
                      test_lanes_low_poly_card, test_lanes_detect_builds,
                      test_dijkstra_scipy):
             print("==", test.__name__)

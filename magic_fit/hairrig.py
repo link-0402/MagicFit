@@ -39,7 +39,9 @@ version 2 lists each planned chain's sheet (its area) and order (Instant Edit's 
 hair bone points along its X axis in the game and along its Y axis in Blender: ALONG_X turns one into the
 other, here (`custom_rig`) and in the exporter. A chain the user adds along a selection (`add_chain`) takes the
 next free number and hangs from j_kao; deleting one from the list (`delete_chain`) hands what hangs from it to its
-parent. Both leave the stored hash as it was, so they count as the user's edits and Hair Weights keeps them.
+parent. Even Bones (`even_chains`) spreads a chain's joints evenly along a smooth curve through the joints the user
+left (`_through`), a bone per BONE_SPACING of it. All three leave the stored hash as it was, so they count as the
+user's edits and Hair Weights keeps them.
 
 Like `hairing`, nothing here depends on the 3D view.
 """
@@ -138,6 +140,17 @@ BONE_PATTERN = re.compile(r"j_ex_hair_([0-9]{2})_([a-z])")
 CHAIN_COLLECTION = "Hair Chains"
 # The most chains the names allow.
 MAX_CHAINS = 99
+# The most bones in a chain the names allow (a to z): Even Bones refuses a chain that would need more.
+MAX_CHAIN_BONES = 26
+# Samples per segment of the curve Even Bones spreads a chain's joints along (`_through`).
+CURVE_SAMPLES = 32
+# Even Bones leaves a chain whose longest bone is at most this times its shortest (and whose length asks for one bone
+# more or less than it has at most) as it is: the curve through even joints is a little shorter than the one before,
+# and evened again the chain would move or lose a bone.
+EVEN_RATIO = 1.01
+# Even Bones refuses a chain with an even bone shorter than this share of the even spacing: the chain folds back on
+# itself, and a bone across the fold would be about as long as the gap between its two sides.
+FOLD_SHARE = 0.25
 # Decimals (of metres, and of the bones' Z axes) `bones_hash` rounds the hair's bones to.
 HASH_PRECISION = 6
 # Chains built again when a part joins the hair keep the kind of the chain before whose first bone starts
@@ -1030,6 +1043,174 @@ def delete_chain(context, armature_object, index, race):
     state.active = max(min(index, len(state.chains) - 1), 0)
     state.bones_hash = stored
     return number
+
+
+def _through(points):
+    """A smooth curve through ``points`` ((m, 3), a chain's joints root to tip): a centripetal Catmull-Rom spline,
+    its end tangents from points mirrored past the ends, CURVE_SAMPLES samples per segment. It passes through every
+    point (the first and last are its ends) and doesn't cut the corners the polyline would. Points on one spot as the
+    one before are dropped; two points make a straight line."""
+    points = np.asarray(points, dtype=np.float64)
+    points = points[np.concatenate(([True], np.linalg.norm(np.diff(points, axis=0), axis=1) > 1e-9))]
+    if len(points) < 3:
+        return points
+    ends = np.vstack((2.0 * points[0] - points[1], points, 2.0 * points[-1] - points[-2]))
+    knots = np.concatenate(([0.0], np.cumsum(np.sqrt(np.linalg.norm(np.diff(ends, axis=0), axis=1)))))
+    share = np.arange(CURVE_SAMPLES)[:, None] / CURVE_SAMPLES
+    curve = []
+    # Barry and Goldman's pyramid, segment by segment, from each joint (included) to the next (not).
+    for k in range(1, len(ends) - 2):
+        p0, p1, p2, p3 = ends[k - 1:k + 3]
+        t0, t1, t2, t3 = knots[k - 1:k + 3]
+        t = t1 + share * (t2 - t1)
+        a1 = ((t1 - t) * p0 + (t - t0) * p1) / (t1 - t0)
+        a2 = ((t2 - t) * p1 + (t - t1) * p2) / (t2 - t1)
+        a3 = ((t3 - t) * p2 + (t - t2) * p3) / (t3 - t2)
+        b1 = ((t2 - t) * a1 + (t - t0) * a2) / (t2 - t0)
+        b2 = ((t3 - t) * a2 + (t - t1) * a3) / (t3 - t1)
+        segment = ((t2 - t) * b1 + (t - t1) * b2) / (t2 - t1)
+        segment[0] = p1
+        curve.append(segment)
+    curve.append(points[-1:])
+    return np.vstack(curve)
+
+
+def _even_joints(points):
+    """The even joints for a chain whose joints are ``points`` ((m, 3), world space, root to tip): (joints, tip,
+    length), a bone per BONE_SPACING of the curve through them (`_through`, ``length`` long), CHAIN_BONES[0] at
+    least, spread evenly by length along it from the root; the tip stays."""
+    curve = _through(points)
+    length = float(np.linalg.norm(np.diff(curve, axis=0), axis=1).sum())
+    # A chain of whole bone spacings keeps its count, whatever the rounding.
+    count = max(math.ceil(length / BONE_SPACING - 1e-9), CHAIN_BONES[0])
+    return _spread(curve, count), curve[-1].copy(), length
+
+
+def is_selected(edit):
+    """Whether edit bone ``edit`` counts as selected for Even Bones: the bone or its tail, or its head when it isn't
+    connected (a connected bone's head is its parent's tail, which Blender may select along with it)."""
+    return edit.select or edit.select_tail or (edit.select_head and not edit.use_connect)
+
+
+def even_chains(context, armature_object, race, index=None):
+    """Spread the joints of chains of ``armature_object``'s hair bones evenly (Even Bones): chain ``index``
+    (0-based, in the rig state's list), or with None every chain with a bone selected in the armature's Edit Mode
+    (`is_selected`; none outside it). Bones the user edited since are read back first (`sync_rig`, the selection
+    following the bones it renames). Each chain gets a bone per BONE_SPACING of the curve through its joints (its first
+    bone's head, then each bone's tail), at least CHAIN_BONES[0], spread evenly along it from the root to the tip,
+    which stay (`_even_joints`). A chain even already (its longest bone at most EVEN_RATIO times its shortest, its
+    length asking for one bone more or less than it has at most, and CHAIN_BONES[0] bones at least) is left as it is,
+    so a second press changes nothing. A chain that would need more than MAX_CHAIN_BONES, or that folds back on itself (a bone shorter than
+    FOLD_SHARE of the even spacing), is refused (HairError) before its bones change; the user's edits have been read
+    back by then, bones they added named. Its bones keep their names from the root on; the new ones take the chain's
+    next free names (`_free_name`), surplus ones go from the tip end. Each bone runs
+    from its joint to the next (the last one to the tip), its Z axis away from the head's vertical axis, hanging from
+    the one before. A bone of another chain hanging from the chain keeps its place, unconnected, and one hanging from
+    a bone that went hangs from the chain's last bone. X-Axis Mirror is off while the bones move (bones _l and _r
+    would move each other). The rest is read back again, and the stored `bones_hash` stays as it was, so the change
+    counts as a user edit (`rig_edited`), like `add_chain`. Chains keep their kinds, light flags, sheets and orders.
+    Returns each picked chain's bone names, root to tip."""
+    state = armature_object.magic_fit_hair_rig
+    if index is not None and not 0 <= index < len(state.chains):
+        raise HairError("No chain {:d} in the list".format(index + 1))
+    stored = state.bones_hash
+    first_name = state.chains[index].bones.split(",")[0] if index is not None else None
+    # Only edit bones are selected (Blender 5's bones aren't).
+    selected = set() if index is not None or armature_object.mode != 'EDIT' else {
+        edit.name for edit in armature_object.data.edit_bones if is_selected(edit)}
+    try:
+        renamed = dict(line.split(" → ", 1) for line in sync_rig(context, armature_object, race))
+        state = armature_object.magic_fit_hair_rig
+        bones = armature_object.data.bones
+        listed = [[name for name in chain.bones.split(",") if name] for chain in state.chains]
+        listed = [names for names in listed if names]
+        if index is None:
+            selected = {renamed.get(name, name) for name in selected}
+            picked = [names for names in listed if selected.intersection(names)]
+            if not picked:
+                raise HairError("Select a bone of the chains to even out")
+        else:
+            if not listed:
+                raise HairError("No chain {:d} in the list".format(index + 1))
+            picked = [next((names for names in listed if names[0] == first_name), listed[min(index, len(listed) - 1)])]
+        world = np.array(armature_object.matrix_world, dtype=np.float64)
+        to_armature = np.array(armature_object.matrix_world.inverted_safe(), dtype=np.float64)
+        plans = []
+        for names in picked:
+            points = [_transform(world, bones[names[0]].head_local)]
+            points += [_transform(world, bones[name].tail_local) for name in names]
+            joints, tip, length = _even_joints(points)
+            current = np.linalg.norm(np.diff(points, axis=0), axis=1)
+            # A chain with fewer bones than the planner's fewest (CHAIN_BONES) gets them.
+            if (float(current.max()) <= EVEN_RATIO * float(current.min()) and abs(len(joints) - len(names)) <= 1
+                    and len(names) >= CHAIN_BONES[0]):
+                continue
+            number = _parse(names[0])[0]
+            if len(joints) > MAX_CHAIN_BONES:
+                raise HairError("Chain {:02d} would get {:d} bones, more than {:d}: shorten it".format(
+                    number, len(joints), MAX_CHAIN_BONES))
+            spaced = np.linalg.norm(np.diff(np.vstack((joints, tip)), axis=0), axis=1)
+            if float(spaced.min()) < FOLD_SHARE * length / len(joints):
+                raise HairError("Chain {:02d} folds back on itself: move its joints apart".format(number))
+            plans.append((names, joints, tip))
+        if plans and bones.get(HEAD) is None:
+            raise HairError("Armature '{:s}' has no {:s} bone".format(armature_object.name, HEAD))
+        evened = {}
+        if plans:
+            mirror = armature_object.data.use_mirror_x
+            armature_object.data.use_mirror_x = False
+            try:
+                with hairing.editing_bones(context, armature_object) as edit_bones:
+                    axis = _transform(world, edit_bones[HEAD].head)
+                    for names, joints, tip in plans:
+                        evened[names[0]] = _even_chain(edit_bones, names, joints, tip, axis, to_armature)
+            finally:
+                armature_object.data.use_mirror_x = mirror
+            sync_rig(context, armature_object, race)
+    finally:
+        armature_object.magic_fit_hair_rig.bones_hash = stored
+    return [evened.get(names[0], names) for names in picked]
+
+
+def _even_chain(edit_bones, names, joints, tip, axis, to_armature):
+    """Lay the chain of bones ``names`` (root to tip) of ``edit_bones`` on ``joints`` and ``tip`` (world space,
+    `_even_joints`), as `even_chains` describes, the Z axes away from the head's vertical axis through ``axis``.
+    ``to_armature`` is the armature's inverted world matrix. Returns its bone names."""
+    from mathutils import Vector
+    kept = names[:len(joints)]
+    doomed = set(names[len(kept):])
+    chain = set(names)
+    last = edit_bones[kept[-1]]
+    # Before any bone moves: a connected child follows its parent's tail.
+    for edit in edit_bones:
+        if edit.parent is None or edit.name in chain or edit.parent.name not in chain:
+            continue
+        edit.use_connect = False
+        if edit.parent.name in doomed:
+            edit.parent = last
+    for name in doomed:
+        edit_bones.remove(edit_bones[name])
+    number = _parse(names[0])[0]
+    used = {edit.name for edit in edit_bones}
+    ends = list(joints[1:]) + [tip]
+    result = []
+    parent = None
+    for b, (joint, end) in enumerate(zip(joints, ends)):
+        if b < len(kept):
+            edit = edit_bones[kept[b]]
+        else:
+            edit = edit_bones.new(_free_name(used, number))
+            used.add(edit.name)
+            edit.parent = parent
+        edit.head = Vector(_transform(to_armature, joint).tolist())
+        edit.tail = Vector(_transform(to_armature, end).tolist())
+        edit.align_roll(Vector((to_armature[:3, :3] @ _away(joint, axis)).tolist()))
+        if b:
+            edit.use_connect = True
+        edit.use_deform = True
+        parent = edit
+        result.append(edit.name)
+    return result
 
 
 def custom_rig(armature_object, race, reference=None):

@@ -28,6 +28,7 @@ from .operators import (
     MAGIC_FIT_OT_add_hair_chain,
     MAGIC_FIT_OT_delete_hair_chain,
     MAGIC_FIT_OT_detect_hair_chains,
+    MAGIC_FIT_OT_even_hair_chains,
     MAGIC_FIT_OT_hair_weights,
     MAGIC_FIT_OT_heel_weights,
     MAGIC_FIT_OT_line_up,
@@ -1054,6 +1055,11 @@ class VIEW3D_PT_hair_weights_sidebar(tabs.TabPanel, bpy.types.Panel):
         row.scale_y = 1.4
         row.prop(settings, "hair_apply_to_selected", text="", icon='RESTRICT_SELECT_OFF')
         row.operator(MAGIC_FIT_OT_hair_weights.bl_idname, icon='OUTLINER_OB_CURVES')
+        if context.mode == 'EDIT_ARMATURE' and len(context.object.magic_fit_hair_rig.chains):
+            # Editing the hair armature's bones by hand: Even Bones evens out the chains with a selected bone.
+            row = col.row()
+            row.scale_y = 1.4
+            row.operator(MAGIC_FIT_OT_even_hair_chains.bl_idname, icon='IPO_LINEAR')
         if not adding:
             self.draw_result(context, col, settings)
             return
@@ -1120,7 +1126,8 @@ class VIEW3D_PT_hair_weights_sidebar(tabs.TabPanel, bpy.types.Panel):
     @staticmethod
     def draw_chains(layout, obj):
         """The chains of the hair's own skeleton, on its armature, with their kinds to change, the Show Chains
-        toggle (an eye), the − button that deletes the picked one and the button that builds them again."""
+        toggle (an eye), the − button that deletes the picked one, Even Bones for the picked one and the button that
+        builds them again."""
         armature = hairing.weighted_armature(obj)
         if armature is None:
             return
@@ -1137,6 +1144,7 @@ class VIEW3D_PT_hair_weights_sidebar(tabs.TabPanel, bpy.types.Panel):
         row = box.row()
         row.template_list("MAGIC_FIT_UL_hair_chains", "", rig_state, "chains", rig_state, "active", rows=4)
         row.column(align=True).operator(MAGIC_FIT_OT_delete_hair_chain.bl_idname, text="", icon='REMOVE')
+        box.operator(MAGIC_FIT_OT_even_hair_chains.bl_idname, icon='IPO_LINEAR')
         op = box.operator(MAGIC_FIT_OT_hair_weights.bl_idname, text="Rebuild Chains", icon='FILE_REFRESH')
         op.rebuild = True
 

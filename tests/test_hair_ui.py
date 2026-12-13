@@ -479,6 +479,79 @@ def steps():
     obj = bpy.data.objects["Hair"]
     settings = bpy.context.scene.magic_fit
 
+    # --- Even Bones: a button in the chain list's box, and in the hair armature's Edit Mode for the chains with a
+    # selected bone, which it leaves in Edit Mode; one undo takes back the bones and the chain list.
+    boxed = []
+    tool.VIEW3D_PT_hair_weights_sidebar.draw_chains(Recorder(boxed), obj)
+    check(any(call == 'operator' and args[:1] == ("magic_fit.even_hair_chains",) for call, _text, args, _item in boxed),
+          "even bones: a button in the chain list's box")
+    armature = hairing.weighted_armature(obj)
+    armature_name = armature.name
+    first = [name for name in armature.magic_fit_hair_rig.chains[0].bones.split(",") if name]
+    tails_before = {bone.name: Vector(bone.tail_local) for bone in armature.data.bones}
+    chains_before = [chain.bones for chain in armature.magic_fit_hair_rig.chains]
+    for picked in bpy.context.selected_objects:
+        picked.select_set(False)
+    armature.select_set(True)
+    bpy.context.view_layer.objects.active = armature
+    with env.override():
+        bpy.ops.object.mode_set('EXEC_DEFAULT', True, mode='EDIT')
+    yield 0.3
+    armature = bpy.data.objects[armature_name]
+    edit_bones = armature.data.edit_bones
+    for edit in edit_bones:
+        edit.select = edit.select_head = edit.select_tail = False
+    # Chain 01's tip dragged 25 cm further down: evened, it gets more bones.
+    edit_bones[first[-1]].tail += Vector((0.0, 0.0, -0.25))
+    edit_bones[first[-1]].select = True
+    dragged = Vector(edit_bones[first[-1]].tail)
+    # An undo step of its own, as the user's drag makes.
+    with env.override():
+        bpy.ops.ed.undo_push(message="Drag")
+    yield 0.2
+    armature_drawn = []
+    panel = tool.VIEW3D_PT_hair_weights_sidebar
+    with env.override(sidebar):
+        panel.draw(SimpleNamespace(layout=Recorder(armature_drawn), draw_pick_hint=panel.draw_pick_hint,
+                                   draw_result=panel.draw_result), bpy.context)
+    check(any(call == 'operator' and args[:1] == ("magic_fit.even_hair_chains",)
+              for call, _text, args, _item in armature_drawn), "even bones: the panel has it in the armature's Edit Mode")
+    DRAW_ERRORS.clear()
+    for area in env.window.screen.areas:
+        area.tag_redraw()
+    yield 0.4
+    check(not DRAW_ERRORS, "even bones: the panel drew in the armature's Edit Mode without errors")
+    with env.override(sidebar):
+        result = bpy.ops.magic_fit.even_hair_chains('EXEC_DEFAULT', True)
+    yield 0.4
+    armature = bpy.data.objects[armature_name]
+    evened = [name for name in armature.magic_fit_hair_rig.chains[0].bones.split(",") if name]
+    check(result == {'FINISHED'} and armature.mode == 'EDIT' and bpy.context.object == armature
+          and len(evened) > len(first), "even bones: chain 01 evened ({:d} -> {:d} bones), still in Edit Mode ({:s})".format(
+              len(first), len(evened), armature.mode))
+    with env.override():
+        bpy.ops.ed.undo()
+    yield 0.4
+    armature = bpy.data.objects[armature_name]
+    tails = {edit.name: Vector(edit.tail) for edit in armature.data.edit_bones} if armature.mode == 'EDIT' else {}
+    chains_now = [chain.bones for chain in armature.magic_fit_hair_rig.chains]
+    check(armature.mode == 'EDIT' and sorted(tails) == sorted(tails_before) and chains_now == chains_before,
+          "even bones: one undo takes back the bones and the chain list ({:s}, bones {} -> {}, list {:s})".format(
+              armature.mode, len(tails_before), sorted(set(tails) ^ set(tails_before)),
+              "same" if chains_now == chains_before else "changed"))
+    moved = [name for name in tails if name in tails_before and name != first[-1]
+             and (tails[name] - tails_before[name]).length > 1e-5]
+    check(not moved and first[-1] in tails and (tails[first[-1]] - dragged).length < 1e-5,
+          "even bones: ...back where the drag left them ({})".format(moved))
+    with env.override():
+        bpy.ops.object.mode_set(mode='OBJECT')
+    yield 0.2
+    obj = bpy.data.objects["Hair"]
+    settings = bpy.context.scene.magic_fit
+    bpy.data.objects[armature_name].select_set(False)
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+
     # --- The panels: the hair's own skeleton works out where hair hangs, so only Neck Weight stays. The button
     # building it also shows Hair Type, the chain counts (Back Chains with Hair Type Loose) and, under Options,
     # Chain Spacing; the brush builds no chains.

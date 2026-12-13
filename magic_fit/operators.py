@@ -510,6 +510,19 @@ def check_delete_chain_ready(context):
     return _own_skeleton_armature_problem(context, {armature})
 
 
+def check_even_chains_ready(context):
+    """Why the Even Bones button can't be used right now, or None when it can: in the hair armature's Edit Mode for
+    the chains with a selected bone, else for the chain picked in the list, as Delete Chain."""
+    if context.mode != 'EDIT_ARMATURE':
+        return check_delete_chain_ready(context)
+    armature = context.object
+    if armature is None or armature.type != 'ARMATURE' or not len(armature.magic_fit_hair_rig.chains):
+        return "The armature has no hair chains"
+    if not any(hairrig.is_selected(edit) for edit in hairrig._hair_bones(armature.data.edit_bones)):
+        return "Select a bone of the chains to even out"
+    return _own_skeleton_armature_problem(context, {armature})
+
+
 # Per whole-mesh button: (its Apply to All Selected setting, readiness check, what it gives, the engine
 # module and its error, whether the body is left out).
 WHOLE_MESH = {
@@ -3386,6 +3399,46 @@ class MAGIC_FIT_OT_delete_hair_chain(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class MAGIC_FIT_OT_even_hair_chains(bpy.types.Operator):
+    """Spread the joints of the selected chains (in the armature's Edit Mode; else the one picked in the list) evenly
+    along a smooth curve through them, a bone per 10 cm. Hair Weights keeps them"""
+    bl_idname = "magic_fit.even_hair_chains"
+    bl_label = "Even Bones"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        problem = check_even_chains_ready(context)
+        if problem is not None:
+            cls.poll_message_set(problem)
+            return False
+        return True
+
+    def execute(self, context):
+        editing = context.mode == 'EDIT_ARMATURE'
+        armature = context.object if editing else hairing.weighted_armature(context.object)
+        state = armature.magic_fit_hair_rig
+        race = state.race or context.scene.magic_fit.hair_race
+        try:
+            chains = hairrig.even_chains(context, armature, race, None if editing else state.active)
+        except (RuntimeError, hairing.HairError) as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        finally:
+            if editing:
+                # The bones are edited in Object Mode: the armature goes back into Edit Mode, as the user had it.
+                context.view_layer.objects.active = armature
+                bpy.ops.object.mode_set(mode='EDIT')
+        self.report({'INFO'}, "Evened out {:s} ({:s}): give the hair Hair Weights again".format(
+            hairrig.counted(len(chains), "chain"), hairrig.counted(sum(map(len, chains)), "bone")))
+        state = armature.magic_fit_hair_rig
+        total = sum(len([name for name in chain.bones.split(",") if name]) for chain in state.chains)
+        if total > hairrig.MAX_HAIR_BONES:
+            self.report({'WARNING'}, "The hair's own skeleton now has {:d} bones, more than {:d}".format(
+                total, hairrig.MAX_HAIR_BONES))
+        return {'FINISHED'}
+
+
 def _hair_skeleton_items(_self, context):
     reference = _hair_reference()
     race = context.scene.magic_fit.hair_race if context is not None else 'c0201'
@@ -5124,6 +5177,7 @@ classes = (
     MAGIC_FIT_OT_detect_hair_chains,
     MAGIC_FIT_OT_add_hair_chain,
     MAGIC_FIT_OT_delete_hair_chain,
+    MAGIC_FIT_OT_even_hair_chains,
     MAGIC_FIT_OT_pick_hair_skeleton,
     MAGIC_FIT_OT_earring_weights,
     MAGIC_FIT_OT_face_weights,
