@@ -1391,6 +1391,50 @@ def test_lanes_ponytail():
                       [round(float(chain.joints[0][0]), 3) for chain in tails]))
 
 
+def test_lanes_ponytail_from_tie():
+    # Hair Type Ponytail: the tube hangs from 1.53, and most of it below the scalp's lower edge behind the head, where
+    # back hair starts its chains (BELOW_EDGE). The tail's chains start at its top instead, where it is tied, and
+    # aren't light (it hangs below the edge). Loose, the same tube's back chain still starts at the edge.
+    model_rig = rig()
+    co, tris, part, names = long_hair()
+    measured = hairlanes.measure(co, tris, model_rig)
+    label, _short = hairlanes.areas(measured, ponytail=True)
+    tail = np.flatnonzero(label == hairlanes.BACK)
+    weight = measured.area[tail] + 1e-12
+    edge = measured.edge[tail]
+    known = np.isfinite(edge)
+    edge = float(hairlanes._quantiles(edge[known], weight[known], 0.5))
+    below = float(weight[measured.at[tail, 2] < edge].sum() / weight.sum())
+    top = float(model_rig.model(co[part == names.index("ponytail")])[:, 2].max())
+    print("      the scalp's edge behind at {:.3f}, {:.0%} of the tail below it, the tube's top at {:.3f}".format(
+        edge, below, top))
+    check(below >= hairlanes.BELOW_EDGE and top - edge >= 0.05,
+          "lanes ponytail from tie: the tail hangs mostly below the scalp's edge, its top 5 cm above it at least")
+    for n in (1, 2):
+        chains, _made, _short = hairlanes.plan(co, tris, model_rig, ponytail=True, counts=counts(ponytail=n))
+        tails = by(chains, "ponytail")
+        describe_columns(tails)
+        firsts = [float(model_rig.model(chain.joints[:1])[0][2]) for chain in tails]
+        check(len(tails) == n and all(top - 0.02 <= z <= top + 0.005 for z in firsts),
+              "lanes ponytail from tie: {:d} asked, every tail chain starts within 2 cm of the tube's top {:.3f}, "
+              "not at the scalp's edge {:.3f} (first joints at {})".format(n, top, edge, [round(z, 3) for z in firsts]))
+        check(tails and not any(chain.light for chain in tails), "lanes ponytail from tie: none light")
+    chains, _made, _short = hairlanes.plan(co, tris, model_rig, counts=counts(back=1))
+    loose = [float(model_rig.model(chain.joints[:1])[0][2]) for chain in by(chains, "back")]
+    check(len(loose) == 1 and abs(loose[0] - edge) <= 0.01,
+          "lanes ponytail from tie: Loose, the back chain still starts at the scalp's edge (first joint at {})".format(
+              [round(z, 3) for z in loose]))
+    # On c0801's head scraps of the cap hang on the crown, in the tail, about 9 cm above the tube with nothing between
+    # (STRAY_GAP): the tail still starts at the tube's top, not on them.
+    model_rig = rig(MIQOTE)
+    top = float(model_rig.model(co[part == names.index("ponytail")])[:, 2].max())
+    chains, _made, _short = hairlanes.plan(co, tris, model_rig, ponytail=True, counts=counts(ponytail=1))
+    firsts = [float(model_rig.model(chain.joints[:1])[0][2]) for chain in by(chains, "ponytail")]
+    check(len(firsts) == 1 and all(top - 0.02 <= z <= top + 0.005 for z in firsts),
+          "lanes ponytail from tie: on c0801, the tail starts within 2 cm of the tube's top {:.3f}, not on the cap's "
+          "scraps on the crown (first joint at {})".format(top, [round(z, 3) for z in firsts]))
+
+
 def test_lanes_budget():
     # Over the budget the bones get longer: as many chains, the bones within it or 2 per chain.
     model_rig = rig()
@@ -3424,7 +3468,7 @@ def main():
                      test_lanes_detect_width,
                      test_lanes_rig_counts, test_lanes_left_right_apart, test_lanes_order_and_sheets,
                      test_lanes_area_without_hair, test_lanes_short_ring, test_lanes_loose_ties_nothing,
-                     test_lanes_ponytail, test_lanes_noise, test_lanes_budget, test_lanes_detect, test_lanes_no_counts, test_lanes_empty,
+                     test_lanes_ponytail, test_lanes_ponytail_from_tie, test_lanes_noise, test_lanes_budget, test_lanes_detect, test_lanes_no_counts, test_lanes_empty,
                      test_lanes_moved_rig, test_lanes_card_hair_time, test_plan_layout_is_lanes, test_lanes_maeve,
                      test_lanes_briar, test_lanes_parted_bangs, test_lanes_flat_fringe,
                      test_lanes_neck_layer,test_lanes_neck_only_layer,

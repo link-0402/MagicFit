@@ -36,7 +36,10 @@ Each area is then cut into lanes side by side, a chain down each (`plan_area`, a
   that doesn't hang (it spreads more than HANG_RATIO times as far from the scalp as in height: a bun, a tail standing
   out) by its distance from the scalp. Its chains run between the first and last level whose band (LEVEL_STEP apart,
   LEVEL_BAND either side) holds THIN of its median band, and on hanging hair start no higher than the scalp's lower
-  edge when BELOW_EDGE of the area hangs below it.
+  edge when BELOW_EDGE of the area hangs below it. The hanging tail (Hair Type Ponytail) starts at its top, where it
+  is tied to the head, wherever the scalp's edge lies (its chains still aren't light when BELOW_EDGE of it hangs below
+  that edge), and below its highest STRAY_GAP thin levels in a row when the hair above them holds under STRAY_SHARE
+  of it: stray hair on the crown doesn't lift its root off the tie.
 - Lanes: a vertex's place across the area is an arc around the head (`across_back`, `across_side`, `across_front`).
   At every level the lane edges are the area-weighted k / count quantiles of it, smoothed down the levels
   (EDGE_SMOOTHING); below the widest level they go straight down once a lane would narrow past NARROW. A vertex on
@@ -144,8 +147,15 @@ HANG_RATIO = 1.5
 SPREAD = (0.02, 0.98)
 # Hanging hair starts its chains no higher than the scalp's lower edge in the area's direction (the area-weighted
 # median of `Hair.edge`) when at least BELOW_EDGE of it (by area) hangs below that edge: hair standing off the cap
-# higher up stays with the head.
+# higher up stays with the head. Not the tail (Hair Type Ponytail): its chains start at its top, where it is tied, but
+# aren't light when BELOW_EDGE of it hangs below the edge, as when they started there.
 BELOW_EDGE = 0.6
+# The hanging tail starts below its highest run of at least STRAY_GAP levels whose bands hold under THIN of its median
+# band, when the hair above that run's middle holds under STRAY_SHARE of the tail (by area): a few hanging scraps of
+# the cap on the crown, not the hair of an updo (c0801h0130 and c1401h0128 hold 75 to 81 % there, measured
+# 2026-12-13).
+STRAY_GAP = 3
+STRAY_SHARE = 0.1
 # Across an area, a vertex's place is an arc around the head: its angle times its distance from the head's axis, no
 # less than MIN_RADIUS (metres).
 MIN_RADIUS = 0.08
@@ -318,9 +328,9 @@ def areas(hair, ponytail=False):
 class Lane:
     """A chain of one area (`plan_area`): ``joints`` ((n, 3), the rig's model space) and ``tip`` ((3,)), ``members``
     (indices into `Hair`'s arrays of the lane's vertices), ``number`` (its place across the area, 0 first), ``light``
-    (most of its hair at its first row lies over the scalp, and it doesn't start at the scalp's lower edge: a light
-    chain, as `hairrig.ChainPlan`'s), ``moved`` (how many of its joints and tip the check moved onto its hair) and
-    ``lifted`` (how many of those it moved off their row)."""
+    (most of its hair at its first row lies over the scalp, and it doesn't start at the scalp's lower edge, nor runs
+    down a tail that BELOW_EDGE hangs below it: a light chain, as `hairrig.ChainPlan`'s), ``moved`` (how many of its
+    joints and tip the check moved onto its hair) and ``lifted`` (how many of those it moved off their row)."""
 
     __slots__ = ("joints", "tip", "members", "number", "light", "moved", "lifted")
 
@@ -370,24 +380,42 @@ def _bands(level, weight, grid):
     return total[high] - total[low], order, low, high
 
 
-def _span(level, weight):
-    """The first and last level (LEVEL_STEP apart, within the hair's own) whose band holds at least THIN of the
+def _filled(level, weight):
+    """The levels (LEVEL_STEP apart, within the hair's own) and whether each one's band holds at least THIN of the
     median band with hair."""
     grid = np.arange(float(level.min()), float(level.max()) + 0.5 * LEVEL_STEP, LEVEL_STEP)
     bands = _bands(level, weight, grid)[0]
-    on = np.flatnonzero(bands >= THIN * float(np.median(bands[bands > 0.0])))
+    return grid, bands >= THIN * float(np.median(bands[bands > 0.0]))
+
+
+def _span(level, weight):
+    """The first and last level (LEVEL_STEP apart, within the hair's own) whose band holds at least THIN of the
+    median band with hair."""
+    grid, full = _filled(level, weight)
+    on = np.flatnonzero(full)
     return float(grid[on[0]]), float(grid[on[-1]])
 
 
-def _levels(hair, members, weight, from_scalp=False):
+def _levels(hair, members, weight, from_scalp=False, tail=False):
     """(level, hangs, reach, edged) of an area's vertices ``members``: each one's level, whether the area hangs (never
     ``from_scalp``), the first and last level its chains run between (None when they lie under MIN_CHAIN_LENGTH
-    apart), and whether they start at the scalp's lower edge (BELOW_EDGE)."""
+    apart), and whether BELOW_EDGE of it hangs below the scalp's lower edge, where its chains then start. The hanging
+    ``tail`` starts at its top instead, below its highest STRAY_GAP thin levels when under STRAY_SHARE of it lies above
+    them."""
     drop, gap = hair.drop[members], hair.gap[members]
     hangs = not from_scalp and (np.ptp(_quantiles(gap, weight, SPREAD))
                                 <= HANG_RATIO * np.ptp(_quantiles(drop, weight, SPREAD)))
     level = drop if hangs else gap
     first, last = _span(level, weight)
+    if tail and hangs:
+        grid, full = _filled(level, weight)
+        on = np.flatnonzero(full)
+        runs = np.flatnonzero(np.diff(on) > STRAY_GAP)
+        if len(runs):
+            # The highest run of thin levels: the hair above its middle is stray when it holds under STRAY_SHARE.
+            middle = 0.5 * float(grid[on[runs[0]]] + grid[on[runs[0] + 1]])
+            if weight[level < middle].sum() < STRAY_SHARE * weight.sum():
+                first = float(grid[on[runs[0] + 1]])
     if last - first < hairrig.MIN_CHAIN_LENGTH:
         return level, hangs, None, False
     edged = False
@@ -397,10 +425,11 @@ def _levels(hair, members, weight, from_scalp=False):
         if known.any():
             edge = float(_quantiles(edge[known], weight[known], 0.5))
             if weight[hair.at[members, 2] < edge].sum() >= BELOW_EDGE * weight.sum():
-                # The level of the edge's height: a drop is measured from the top hanging vertex.
-                top = float(hair.at[:, 2].max())
-                first = max(first, min(top - edge, last - hairrig.MIN_CHAIN_LENGTH))
                 edged = True
+                if not tail:
+                    # The level of the edge's height: a drop is measured from the top hanging vertex.
+                    top = float(hair.at[:, 2].max())
+                    first = max(first, min(top - edge, last - hairrig.MIN_CHAIN_LENGTH))
     return level, hangs, (first, last), edged
 
 
@@ -735,7 +764,7 @@ def _sided(lanes):
 
 
 def plan_area(hair, members, across, count, bone_length=hairrig.BONE_SPACING, from_scalp=False, sides=False,
-              min_area=MIN_AREA, balance=False):
+              min_area=MIN_AREA, balance=False, tail=False):
     """The chains of one area of ``hair`` (`measure`): its vertices ``members`` (indices into `Hair`'s arrays) cut
     into ``count`` lanes side by side by ``across`` (one per hanging vertex, its place across the area, `across_back`,
     `across_side`, `across_front`), a `Lane` each, lane 0 lowest across. Lanes too short for a chain are left out;
@@ -743,23 +772,25 @@ def plan_area(hair, members, across, count, bone_length=hairrig.BONE_SPACING, fr
     measures its levels by the distance from the scalp, whether it hangs or not (short hair's ring). ``sides``
     (bangs): when the chains all start on one side of X = 0 though the hair on each side runs a chain on its own, the
     lanes are cut with ``balance`` instead, when that builds as many chains on both sides: once for the whole area,
-    the same at every level, each side's hair weighing the same."""
+    the same at every level, each side's hair weighing the same. ``tail`` (the tail, Hair Type Ponytail): its chains
+    start at its top, where it is tied, not at the scalp's lower edge (BELOW_EDGE), and below stray hair on the crown
+    (STRAY_GAP, STRAY_SHARE); they aren't light where BELOW_EDGE of it hangs below that edge (`_levels`)."""
     members = np.asarray(members, dtype=np.int64)
     if sides and count > 1:
-        plain = plan_area(hair, members, across, count, bone_length, from_scalp, min_area=min_area)
+        plain = plan_area(hair, members, across, count, bone_length, from_scalp, min_area=min_area, tail=tail)
         if len(_sided(plain)) < 2:
             left = hair.at[members, 0] >= 0.0
-            if all(plan_area(hair, members[half], across, 1, bone_length, from_scalp, min_area=0.0)
+            if all(plan_area(hair, members[half], across, 1, bone_length, from_scalp, min_area=0.0, tail=tail)
                    for half in (left, ~left)):
                 balanced = plan_area(hair, members, across, count, bone_length, from_scalp, min_area=min_area,
-                                     balance=True)
+                                     balance=True, tail=tail)
                 if len(balanced) >= len(plain) and len(_sided(balanced)) == 2:
                     return balanced
         return plain
     if not len(members) or float(hair.area[members].sum()) < min_area:
         return []
     weight = hair.area[members] + 1e-12
-    level, hangs, reach, edged = _levels(hair, members, weight, from_scalp)
+    level, hangs, reach, edged = _levels(hair, members, weight, from_scalp, tail)
     if reach is None:
         return []
     xyz, u = hair.at[members], np.asarray(across, dtype=np.float64)[members]
@@ -818,7 +849,8 @@ def plan_area(hair, members, across, count, bone_length=hairrig.BONE_SPACING, fr
         if chain is None:
             continue
         joints, tip, first, moved, lifted = chain
-        # Light: most of its hair at its first row lies over the scalp; never when it starts at the scalp's edge.
+        # Light: most of its hair at its first row lies over the scalp; never when it starts at the scalp's edge, nor
+        # on a tail hanging below it (BELOW_EDGE), whose top is tied over the scalp.
         at = np.abs(level[mine] - first) <= LEVEL_BAND
         over = hair.share[members[mine]] >= hairing.SCALP_HALF
         light = not edged and share[at & over].sum() > 0.5 * share[at].sum()
@@ -916,11 +948,12 @@ def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_B
 
     Each area is cut into as many lanes as ``counts`` (`hairrig.ChainCounts`) gives it (`plan_area`), without counts
     as many as `detect` proposes at ``spacing``: bangs across the front, left and right across the sides, the back,
-    or with ``ponytail`` (Hair Type Ponytail) the tail, across the back. The chains' kind is their area's. Short hair
-    is instead cut into Bang Chains equal sectors around the whole head, the first centered straight in front, one
-    bangs chain each, measured from the scalp; nothing is tied into a tail. Over ``max_bones`` bones the bones get
-    longer (`hairrig.BONE_SPACING` grows by `hairrig.BONE_GROWTH`) and every area is planned again, until the rig
-    fits or every chain has `hairrig.CHAIN_BONES`[0] bones; nothing merges.
+    or with ``ponytail`` (Hair Type Ponytail) the tail, across the back, its chains starting at its top (`plan_area`'s
+    ``tail``). The chains' kind is their area's. Short hair is instead cut into Bang Chains equal sectors around the
+    whole head, the first centered straight in front, one bangs chain each, measured from the scalp; nothing is tied
+    into a tail. Over ``max_bones`` bones the bones get longer (`hairrig.BONE_SPACING` grows by `hairrig.BONE_GROWTH`)
+    and every area is planned again, until the rig fits or every chain has `hairrig.CHAIN_BONES`[0] bones; nothing
+    merges.
 
     Before all that, the ``counts.bun`` largest masses standing on the head get a bun chain each (`hairbun.plan`; none
     without counts), whose bones count toward ``max_bones`` but keep their length. The hanging hair that follows one
@@ -961,7 +994,7 @@ def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_B
                     for lane in plan_area(hair, np.flatnonzero(sector == k), ring, 1, bone_length, from_scalp=True)]
         return [(name, lane.number, lane) for name, number, _kind, across in every if getattr(counts, name) > 0
                 for lane in plan_area(hair, np.flatnonzero(label == number), across(hair), getattr(counts, name),
-                                      bone_length, sides=number == BANGS)]
+                                      bone_length, sides=number == BANGS, tail=ponytail and number == BACK)]
 
     bone_length = hairrig.BONE_SPACING
     planned = lanes(bone_length)

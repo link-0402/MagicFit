@@ -1098,8 +1098,10 @@ def test_race_change_rebuilds():
     after = [bone_head(armature, bones[0]) for _kind, bones in rig_chains(armature) if bones]
     co, tris = mesh_arrays(obj)
     base = hairing.Reference.get().rig('c0801', 0)
-    plans = hairrig.plan_rig(co, tris, base.moved(hairing.armature_offset(armature, base)), ponytail=True,
-                             counts=operators.hair_chain_counts(bpy.context.scene.magic_fit))
+    # Planned with the settings the rebuild used: use_settings set Hair Type back to Loose.
+    settings = bpy.context.scene.magic_fit
+    plans = hairrig.plan_rig(co, tris, base.moved(hairing.armature_offset(armature, base)),
+                             ponytail=settings.hair_type == 'PONYTAIL', counts=operators.hair_chain_counts(settings))
     gap = max((float(np.linalg.norm(head - plan.joints[0])) for head, plan in zip(after, plans)), default=math.inf)
     check(len(after) == len(plans) and gap < 1e-5, "race change: the chains are planned for c0801's head ({}, "
           "{:.2e} m off; {:d} of them where they were for c0201)".format(
