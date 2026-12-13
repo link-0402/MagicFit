@@ -9,17 +9,25 @@ the same way. Clothing is welded first (split seams joined), and every metric is
   vertices that were outside the skin and end up more than 1 mm inside.
 - thickness: pairs of layers (a vertex and the spot of the next sheet along its normal, within LAYER_REACH,
   so gaps between parts don't count);
-  how much their distance changed.
+  how much their distance changed. ``gap``: the same pairs' distance from the plane of the hit triangle, so layers
+  sliding sideways over each other don't count.
 - detail: each vertex's Laplacian (cotangent weights of the From shape) in its own frame (normal and a tangent
   towards a fixed neighbour), before and after; the change says how much a bump or fold was flattened or
   exaggerated. The body's own change under the clothing is the floor.
 - poke: the body coming out through the faces of the clothing over it (between its vertices, which clearance doesn't
   see: a nipple through a low-poly top). Each body vertex's line out along its normal meets the clothing's first
   triangle within POKE_REACH on the From shape; on the To shape, how far that spot of the triangle is over the
-  vertex, along its normal. ``through`` counts body vertices that end up more than POKE mm outside it.
+  vertex, along its normal. ``through`` counts body vertices that end up more than POKE mm outside it. Where cloth
+  slides along a curved body that fixed spot reads as inside though cloth still covers the vertex, so the ray pokes
+  (``ray_*``) cast the line again on the To shape: of the vertices covered on the From shape (the line meets cloth
+  before the body itself), cloth along the line out before the body covers it; else the first cloth along the line
+  in, facing it and before the body's own surface, is how far it's out; else it's lost (no cloth over it either way).
 - rigid: how much the clearance of rigid parts worn on the skin (piercings, studs) changed, per part.
 - round trip: how far a vertex lands from where it was after going to a size and back.
-- flips and stretch: triangles turned over, edges stretched.
+- flips and stretch: triangles turned over (in world space, so also those turning with the body under them), edges
+  stretched. ``inverted``: of the flipped triangles, those turned over against the body, not with it: they face the
+  body the other way than before, against the body's normal at the spot nearest their centroid on the From shape
+  (the same spot of the body on both shapes).
 """
 
 import re
@@ -38,6 +46,15 @@ BANDS = ((-0.05, 0.0, "inside"), (0.0, 0.003, "0-3mm"), (0.003, 0.006, "3-6mm"),
 CLIP = 0.001
 POKE = 0.0005
 POKE_REACH = 0.02
+# Ray pokes: rays from a body vertex start this far off it (the body's own triangles there aren't hit), and an inward
+# cloth hit counts when its triangle faces the line at least this squarely.
+BODY_SELF = 1e-5
+RAY_START = 1e-6
+POKE_FACING = 0.5
+# Inverted triangles count when their centroid is within this of the body on the From shape and they're not within
+# ~10 degrees of edge-on to the body's normal there (|cos| below this).
+INVERT_REACH = 0.02
+INVERT_EDGE_ON = 0.17
 LAYER_REACH = 0.006
 LAYER_MIN = 1e-4
 LAYER_FACING = 0.5
@@ -79,6 +96,18 @@ def vertex_normals(co, tris):
         np.add.at(n, tris[:, k], face)
     length = np.linalg.norm(n, axis=1, keepdims=True)
     return n / np.maximum(length, 1e-12)
+
+
+def unit(v):
+    return v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-12)
+
+
+def plane_gaps(co, rows, corners):
+    """Each of ``rows``' distance from the plane of its triangle (``corners``), NaN where that is degenerate."""
+    n = tri_normals(co, corners)
+    length = np.linalg.norm(n, axis=1)
+    gap = np.abs(((co[rows] - co[corners[:, 0]]) * n).sum(1)) / np.maximum(length, 1e-12)
+    return np.where(length > 1e-12, gap, np.nan)
 
 
 def vertex_areas(co, tris):
@@ -221,14 +250,18 @@ def layer_pairs(co, tris, normals):
 
 def body_pokes(surface, co, tris):
     """For each vertex of the body ``surface`` under the welded clothing (``co``, ``tris``) within POKE_REACH along its
-    normal: (body vertex, clothing triangle, barycentric coordinates, distance)."""
-    empty = np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros(0)
+    normal: (body vertex, clothing triangle, barycentric coordinates, distance, valid). ``valid`` marks the rows the
+    ray pokes measure: the body's own surface isn't nearer along that line than the cloth (between arm and torso or
+    between the thighs it crosses another part of the body first). Every row is covered on the From shape, so none
+    is out through the cloth already."""
+    empty = np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros(0), np.zeros(0, bool)
     if not len(tris):
         return empty
     bvh = BVHTree.FromPolygons(co.tolist(), tris.tolist(), all_triangles=True)
+    body_cast = surface.bvh.ray_cast
     # One per welded body vertex.
     _u, first = np.unique(surface.weld, return_index=True)
-    rows, faces, hits, dists = [], [], [], []
+    rows, faces, hits, dists, valid = [], [], [], [], []
     for v, p, n in zip(first.tolist(), surface.co[first].tolist(), surface.normals[first].tolist()):
         hit, _normal, t, dist = bvh.ray_cast(p, n, POKE_REACH)
         if hit is not None:
@@ -236,12 +269,20 @@ def body_pokes(surface, co, tris):
             faces.append(t)
             hits.append(tuple(hit))
             dists.append(dist)
+            body = body_cast(Vector(p) + Vector(n) * BODY_SELF, n, POKE_REACH)
+            valid.append(body[0] is None or dist < body[3] + BODY_SELF)
     if not rows:
         return empty
     faces = np.array(faces)
     corners = tris[faces]
     bary = _barycentric(np.array(hits), co[corners[:, 0]], co[corners[:, 1]], co[corners[:, 2]])
-    return np.array(rows), faces, bary, np.array(dists)
+    return np.array(rows), faces, bary, np.array(dists), np.array(valid, dtype=bool)
+
+
+def spot_normals(surface, face, bary):
+    """The body's smooth normal at spots (triangle, barycentric coordinates) of ``surface``."""
+    corners = surface.tris[np.maximum(face, 0)]
+    return unit((surface.normals[corners] * bary[:, :, None]).sum(axis=1))
 
 
 class Detail:
@@ -351,6 +392,16 @@ class Garment:
         self.edges = edges_of(mt) if len(mt) else np.zeros((0, 2), np.int64)
         self.moving_tris = mt
         self.pokes = body_pokes(from_surface, self.co, mt)
+        # For inverted triangles: per moving triangle, the body spot nearest its centroid on the From shape (triangle,
+        # barycentric coordinates), whether it faced out from the body there, and whether it counts.
+        self.body_spot = None
+        if len(mt):
+            n0 = tri_normals(self.co, mt)
+            h, face, bary, _beyond, found = from_surface.nearest(self.co[mt].mean(axis=1))
+            cos = (unit(n0) * spot_normals(from_surface, face, bary)).sum(1)
+            counted = (found & (np.abs(h) < INVERT_REACH) & (np.abs(cos) >= INVERT_EDGE_ON)
+                       & (np.linalg.norm(n0, axis=1) > 1e-12))
+            self.body_spot = (face, bary, cos > 0.0, counted)
 
     def welded(self, positions):
         return np.asarray(positions, dtype=np.float64)[self.first]
@@ -412,7 +463,7 @@ class Garment:
             part_at = np.stack([np.bincount(inverse, co[rigid][:, k]) / np.bincount(inverse) for k in range(3)], 1)
             out["rigid"] = dict(stats(np.abs(part_err)), over_1mm=int((np.abs(part_err) > 1.0).sum()),
                                 worst=worst(np.abs(part_err), part_at, {"signed": part_err, "h0": part_h0}))
-        rows, faces, bary, d0 = self.pokes
+        rows, faces, bary, d0, _valid = self.pokes
         if len(rows):
             spot = (moved[self.moving_tris[faces]] * bary[:, :, None]).sum(axis=1)
             over = ((spot - to_surface.co[rows]) * to_surface.normals[rows]).sum(axis=1)
@@ -423,6 +474,7 @@ class Garment:
                            "worst": worst(-over * MM, to_surface.co[rows], {"d0": d0 * MM})}
         else:
             out["poke"] = {"n": 0, "through": 0, "through_2mm": 0, "deepest_mm": 0.0}
+        out["poke"].update(self.ray_pokes(moved, to_surface))
         skin = ok & ~self.moving
         if skin.any():
             out["skin"] = stats(np.abs(h1[skin]) * MM, self.area[skin])
@@ -436,8 +488,14 @@ class Garment:
             out["thickness"] = dict(stats(dt), over_1mm=int((dt > 1.0).sum()),
                                     worst=worst(_scatter(len(co), rows, dt), co,
                                                 {"t0": _scatter(len(co), rows, t0 * MM), "region": regions}))
+            g0 = plane_gaps(co, rows, corners)
+            dg = np.abs(plane_gaps(moved, rows, corners) - g0) * MM
+            out["gap"] = dict(stats(dg), over_1mm=int((dg > 1.0).sum()),
+                              worst=worst(_scatter(len(co), rows, dg), co,
+                                          {"g0": _scatter(len(co), rows, g0 * MM), "region": regions}))
         else:
             out["thickness"] = {"n": 0}
+            out["gap"] = {"n": 0}
         # Detail
         if self.detail is not None:
             normal, whole, relative = self.detail.change(co, moved)
@@ -456,7 +514,11 @@ class Garment:
             n0 = tri_normals(co, self.moving_tris)
             n1 = tri_normals(moved, self.moving_tris)
             big = np.linalg.norm(n0, axis=1) > 1e-12
-            out["flipped"] = int(((n0 * n1).sum(1) < 0)[big].sum())
+            flipped = ((n0 * n1).sum(1) < 0) & big
+            out["flipped"] = int(flipped.sum())
+            face, bary, outward, counted = self.body_spot
+            after = (n1 * spot_normals(to_surface, face, bary)).sum(1) > 0.0
+            out["inverted"] = int((flipped & counted & (after != outward)).sum())
             e = self.edges
             l0 = np.linalg.norm(co[e[:, 0]] - co[e[:, 1]], axis=1)
             l1 = np.linalg.norm(moved[e[:, 0]] - moved[e[:, 1]], axis=1)
@@ -477,6 +539,37 @@ class Garment:
             if back is not None:
                 pv["round_trip"] = (gap / MM).astype(np.float32)
         return out
+
+    def ray_pokes(self, moved, to_surface):
+        """The ray pokes of the clothing moved to ``moved`` (welded) on ``to_surface``, over body_pokes' valid rows."""
+        rows, _faces, _bary, d0, valid = self.pokes
+        rows, d0 = rows[valid], d0[valid]
+        if not len(rows):
+            return {"ray_n": 0, "ray_through": 0, "ray_through_2mm": 0, "ray_deepest_mm": 0.0, "ray_lost": 0}
+        cast = BVHTree.FromPolygons(moved.tolist(), self.moving_tris.tolist(), all_triangles=True).ray_cast
+        body_cast = to_surface.bvh.ray_cast
+        # How far out (m) per row: 0 covered, NaN lost.
+        depth = np.full(len(rows), np.nan)
+        for k, (p, n) in enumerate(zip(to_surface.co[rows].tolist(), to_surface.normals[rows].tolist())):
+            p, n = Vector(p), Vector(n)
+            # Either way, only cloth before the body's own surface along the line counts: the line in through a thin
+            # arm finds cloth on its far side, the line out may cross another part of the body first.
+            up = cast(p - n * RAY_START, n, POKE_REACH)
+            if up[0] is not None:
+                body = body_cast(p + n * BODY_SELF, n, POKE_REACH)
+                if body[0] is None or up[3] - RAY_START < body[3] + BODY_SELF:
+                    depth[k] = 0.0
+                    continue
+            hit, normal, _t, dist = cast(p, -n, POKE_REACH)
+            if hit is not None and abs(normal.dot(n)) >= POKE_FACING:
+                body = body_cast(p - n * BODY_SELF, -n, POKE_REACH)
+                if body[0] is None or dist < body[3] + BODY_SELF:
+                    depth[k] = dist
+        out = np.nan_to_num(depth, nan=0.0)
+        return {"ray_n": int(len(rows)), "ray_through": int((out > POKE).sum()),
+                "ray_through_2mm": int((out > 0.002).sum()), "ray_deepest_mm": float(out.max() * MM),
+                "ray_lost": int(np.isnan(depth).sum()),
+                "ray_worst": worst(np.where(depth > 0.0, depth * MM, np.nan), to_surface.co[rows], {"d0": d0 * MM})}
 
     def tris_of(self, faces):
         return self.moving_tris[faces]

@@ -59,11 +59,20 @@ them.
 | tight / near / mid | Mean change of the distance from the skin, for cloth 0-3, 3-6 and 6-15 mm off it (mm, area weighted) |
 | clip_out | Vertices that were outside the skin and end up more than 1 mm inside |
 | poke, poke_2mm, poke_max | Body vertices that come out through the clothing's faces (between its vertices) by more than 0.5 mm, 2 mm, and the farthest: each body vertex's line out meets the clothing's first triangle within 2 cm on the From shape, and that spot is measured again |
+| rpoke, rpoke_2mm, rpoke_max | Body vertices the clothing covered on the From shape (the line out meets cloth before the body itself) that come out through it by more than 0.5 mm, 2 mm, and the farthest, cast again on the To shape: cloth along the line out, before the body, covers; else the first cloth along the line in, facing it and before the body, is how far out |
+| rlost | Those vertices with no cloth either way on the To shape |
 | rigid_max, rigid_1mm | Clearance change of rigid parts worn on the skin (piercings, studs), per part |
 | thick_p95, thick_1mm | Change of the distance between layers (a vertex and the next sheet along its normal, within 6 mm) |
+| gap_p95, gap_1mm | The same pairs' change of distance from the plane of the next sheet's triangle, so layers sliding sideways over each other don't count |
 | detail_p95, detail_max | Change of each vertex's Laplacian along its normal, in its own frame: bumps and folds flattened or exaggerated. The body's own change under the garment is in the JSON as `body_floor_mm` |
 | flipped | Triangles turned over |
+| inverted | Of the flipped triangles, those turned over against the body: they face it the other way than before, against the body's normal at the spot nearest their centroid on the From shape, read at that spot on both shapes (within 2 cm, not edge-on). The rest turned with the body under them |
 | rt_p95, rt_max | How far vertices land from where they were after going to the size and back |
+
+`poke`, `flipped` and `thick_*` are kept for comparison with older runs; read `rpoke`, `inverted` and `gap_*`
+instead. The old ones follow a fixed spot of the cloth, or turns in world space, so cloth sliding along the body
+or turning with it counts as a fault: most of the old pokes and flips are that, and the old poke misses most real
+ones.
 
 Skin meshes (most faces with the game's skin material, mt_cNNNNbNNNN_bibo/_b/_a/_eve, or one named skin) are
 measured apart (`skin` in the JSON), the same way for every checkout. Every garment's JSON also holds the clearance

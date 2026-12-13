@@ -40,21 +40,30 @@ METRICS = (
     ("poke", part("poke", "through"), True, 0, "body vertices out through the clothing's faces by 0.5 mm+"),
     ("poke_2mm", part("poke", "through_2mm"), True, 0, "the same by 2 mm+"),
     ("poke_max", part("poke", "deepest_mm"), False, 2, "farthest body vertex out through the clothing (mm)"),
+    ("rpoke", part("poke", "ray_through"), True, 0, "covered body vertices now out through the clothing by 0.5 mm+"),
+    ("rpoke_2mm", part("poke", "ray_through_2mm"), True, 0, "the same by 2 mm+"),
+    ("rpoke_max", part("poke", "ray_deepest_mm"), False, 2, "farthest body vertex out through the clothing (ray, mm)"),
+    ("rlost", part("poke", "ray_lost"), True, 0, "covered body vertices now with no clothing either way"),
     ("rigid_max", part("rigid", "max"), False, 2, "worst clearance change of a rigid part on the skin (mm)"),
     ("rigid_1mm", part("rigid", "over_1mm"), True, 0, "rigid parts on the skin off by 1 mm+"),
     ("thick_p95", part("thickness", "p95"), False, 3, "95th percentile of layer thickness change (mm)"),
     ("thick_1mm", part("thickness", "over_1mm"), True, 0, "layer pairs changed 1 mm+"),
+    ("gap_p95", part("gap", "p95"), False, 3, "95th percentile of layer gap change, off the layer's face (mm)"),
+    ("gap_1mm", part("gap", "over_1mm"), True, 0, "layer pairs whose gap changed 1 mm+"),
     ("detail_p95", part("detail", "normal_mm", "p95"), False, 4, "95th percentile of detail change along the normal (mm)"),
     ("detail_max", part("detail", "normal_mm", "max"), False, 3, "largest detail change along the normal (mm)"),
     ("flipped", part("flipped"), True, 0, "triangles turned over"),
+    ("inverted", part("inverted"), True, 0, "flipped triangles turned over against the body"),
     ("rt_p95", part("round_trip", "p95"), False, 3, "95th percentile of the round trip's gap (mm)"),
     ("rt_max", part("round_trip", "max"), False, 2, "largest gap after the round trip (mm)"),
 )
 # Changes smaller than these (relative, or absolute in the metric's unit) are ties.
 TIE_RELATIVE = 0.05
-TIE_ABSOLUTE = {"seconds": 0.2, "clip_out": 2, "poke": 2, "poke_2mm": 2, "rigid_1mm": 1, "thick_1mm": 5, "flipped": 1}
-WORST = (("clearance", ("clearance", "worst")), ("poke", ("poke", "worst")), ("thickness", ("thickness", "worst")),
-         ("rigid", ("rigid", "worst")), ("detail", ("detail", "worst")), ("round trip", ("round_trip", "worst")))
+TIE_ABSOLUTE = {"seconds": 0.2, "clip_out": 2, "poke": 2, "poke_2mm": 2, "rpoke": 2, "rpoke_2mm": 2, "rlost": 2,
+                "rigid_1mm": 1, "thick_1mm": 5, "gap_1mm": 5, "flipped": 1, "inverted": 1}
+WORST = (("clearance", ("clearance", "worst")), ("poke", ("poke", "worst")), ("ray poke", ("poke", "ray_worst")),
+         ("thickness", ("thickness", "worst")), ("gap", ("gap", "worst")), ("rigid", ("rigid", "worst")),
+         ("detail", ("detail", "worst")), ("round trip", ("round_trip", "worst")))
 
 
 def load(folder):
