@@ -997,6 +997,11 @@ def test_no_hair_note():
     check("Built 1 of 2 Left Side chains: too little hair there for more" in notes
           and not [note for note in notes if note.startswith("No hair found")],
           "no hair note: 1 of 2 built says how many ({})".format(notes))
+    # No fringe for the Bang Chains, but strands framing the face that got chains of their own: says how many.
+    notes = operators.chain_count_notes(settings, dict(made, bangs=0, strands=2), False)
+    check("No fringe found for Bang Chains: built 2 chains on the strands framing the face" in notes
+          and not [note for note in notes if note.startswith("No hair found for Bang")],
+          "no hair note: no fringe but strand chains says how many ({})".format(notes))
     # Bun Chains asked for on hair with nothing standing on the head, short or not.
     settings.hair_bun_chains = 1
     bun_note = "No bun or topknot standing on the head found for Bun Chains: none built"

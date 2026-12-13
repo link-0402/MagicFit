@@ -395,6 +395,176 @@ def test_lanes_long_front_lock_is_side():
               "lanes front lock: ending {:+.2f} m from the neck pivot it is {:s}".format(bottom - neck, what))
 
 
+def face_strand(angle, bottom, width=0.03, gap=0.01, height=1.52):
+    """A strip ``width`` wide hanging from ``gap`` off the head ``angle`` degrees from the front (as `around`) at
+    ``height``, 2 cm out from there, down to height ``bottom``, its width running around the head: (vertices, quads)."""
+    a = math.radians(angle)
+    top = around(angle, height, gap)
+    out = np.array((math.sin(a), -math.cos(a), 0.0))
+    return hair.strip(top, top + out * 0.02 + np.array((0.0, 0.0, bottom - top[2])), width,
+                      np.array((math.cos(a), math.sin(a), 0.0)))
+
+
+def test_lanes_face_strand():
+    # A strand framing the face, a part of its own hanging free 65 degrees from the front (beyond FRONT_ANGLE), is
+    # bangs when it ends at chin height (below the bangs floor, above the strand floor), also with the hair and its
+    # head moved; the same strand reaching the chest, or hanging 80 degrees from the front, is side hair.
+    model_rig = rig()
+    neck = float(model_rig.by_name[hairing.NECK].head[2])
+    floor = hairrig.strand_floor(model_rig)
+    offset = np.array((0.05, -0.1, 0.3))
+    for angle, bottom, names, what in ((65.0, neck - 0.01, (hairlanes.BANGS,), "bangs"),
+                                       (65.0, neck - 0.10, (hairlanes.LEFT,), "side hair"),
+                                       (80.0, neck - 0.01, (hairlanes.LEFT,), "side hair")):
+        co, tris, (_cap_ids, strand_ids) = join([hair.cap(), face_strand(angle, bottom)])
+        measured = hairlanes.measure(co, tris, model_rig)
+        label, _short = hairlanes.areas(measured)
+        describe_lanes("strand at {:.0f} to {:.3f}".format(angle, bottom), measured, label, strand_ids)
+        check(bottom < measured.floor and abs(measured.strand - floor) < 1e-9
+              and lane_share(measured, label, strand_ids, *names) == 1.0,
+              "lanes face strand: {:.0f} degrees from the front, ending {:+.2f} m from the neck pivot, it is "
+              "{:s}".format(angle, bottom - neck, what))
+        moved = hairlanes.measure(co + offset, tris, model_rig.moved(offset))
+        moved_label, _short = hairlanes.areas(moved)
+        check(np.array_equal(moved_label, label),
+              "lanes face strand: moved with its head, {:.0f} degrees to {:+.2f} m gets the same areas".format(
+                  angle, bottom - neck))
+    # The same strand as a card over longer side hair (a strip 1.5 cm farther out hanging to the chest, 3 degrees
+    # round) doesn't hang free: it stays side hair, and so does the hair under it.
+    co, tris, (_cap_ids, strand_ids, under_ids) = join([hair.cap(), face_strand(65.0, neck - 0.01),
+                                                         face_strand(68.0, neck - 0.15, gap=0.025)])
+    measured = hairlanes.measure(co, tris, model_rig)
+    label, _short = hairlanes.areas(measured)
+    describe_lanes("strand over side hair", measured, label, strand_ids)
+    check(len(set(measured.part[np.isin(measured.index, strand_ids)].tolist())
+              & set(measured.part[np.isin(measured.index, under_ids)].tolist())) == 0
+          and lane_share(measured, label, strand_ids, hairlanes.LEFT) == 1.0
+          and lane_share(measured, label, under_ids, hairlanes.LEFT) == 1.0,
+          "lanes face strand: a strand over longer side hair is side hair, as is the hair under it")
+    # Curtains in one piece, split vertex by vertex, ending above the strand floor: across the front (left and right)
+    # and from the side round the back. Their vertices beyond FRONT_ANGLE stay side (or back) hair.
+    for what, angles in (("front curtain", np.arange(-70.0, 71.0, 10.0)),
+                         ("side curtain", np.arange(40.0, 161.0, 10.0))):
+        tops = np.array([around(angle, 1.52, 0.02) for angle in angles])
+        co, tris, (_cap_ids, curtain_ids) = join([hair.cap(), sheet(tops, tops - (0.0, 0.0, 0.15))])
+        measured = hairlanes.measure(co, tris, model_rig)
+        label, _short = hairlanes.areas(measured)
+        describe_lanes(what, measured, label, curtain_ids)
+        mine, angles_on = lanes_of(measured, label, curtain_ids)
+        beyond = np.abs(angles_on) > hairlanes.FRONT_ANGLE
+        check(float(measured.at[np.isin(measured.index, curtain_ids), 2].min()) >= floor
+              and len(set(mine.tolist())) > 1 and (beyond & (np.abs(angles_on) <= hairrig.STRAND_ANGLE)).any()
+              and not (mine[beyond] == hairlanes.BANGS).any(),
+              "lanes face strand: a {:s} split vertex by vertex has no bangs beyond FRONT_ANGLE".format(what))
+
+
+def bangs_sheets(chains):
+    """The bangs chains of ``chains`` by sheet: {sheet: [tips' X]}."""
+    sheets = {}
+    for chain in chains:
+        if chain.kind == "bangs":
+            sheets.setdefault(chain.sheet, []).append(round(float(chain.tip[0]), 3))
+    return sheets
+
+
+def test_lanes_free_strands():
+    # A fringe (locks -10 and 12 degrees from the front ending above the bangs floor) and two free cheek strands 65
+    # degrees out either side ending at chin height: the fringe gets the Bang Chains (2), each strand a chain of its
+    # own, a sheet each, outside the count (``made["strands"]``); Detect counts the fringe only. Two strands touching
+    # each other share one; a strand 52 degrees out touching the fringe (a third lock, at 30 degrees) still gets a chain
+    # of its own: strand hair never joins the fringe's lanes.
+    model_rig = rig()
+    neck = float(model_rig.by_name[hairing.NECK].head[2])
+    # The fringe: two locks side by side, 5 mm apart. A strip down the back so the hair isn't short (short hair is
+    # planned as a ring).
+    fringe = [face_strand(angle, neck + 0.03, height=1.57) for angle in (-10.0, 12.0)] + [side_strip(0.0, 0.30, 0.04)]
+    strands = [face_strand(65.0, neck - 0.01), face_strand(-65.0, neck - 0.01)]
+    for what, parts, expected in (
+            ("fringe and two strands", strands, [2, 1, 1]),
+            ("fringe and two touching strands", [face_strand(60.0, neck - 0.01, 0.02),
+                                                 face_strand(70.0, neck - 0.01, 0.02)], [2, 1]),
+            ("fringe and a strand touching it", [face_strand(30.0, neck + 0.03, height=1.57),
+                                                 face_strand(52.0, neck - 0.01, height=1.57)], [2, 1])):
+        co, tris, ids = join([hair.cap()] + fringe + parts)
+        chains, made, short = hairlanes.plan(co, tris, model_rig, counts=counts(bangs=2))
+        sheets = bangs_sheets(chains)
+        print("      {:s}: bangs sheets {}, made {}".format(what, sheets, made))
+        check(not short and sorted((len(x) for x in sheets.values()), reverse=True) == expected
+              and made["bangs"] == 2 and made["strands"] == sum(expected) - 2 and made["left"] == made["right"] == 0,
+              "lanes free strands: {:s} get bangs chains {} by sheet".format(what, expected))
+        if what == "fringe and two strands":
+            check(sorted(x[0] > 0.0 for x in sheets.values() if len(x) == 1) == [False, True],
+                  "lanes free strands: one strand chain on each side")
+            found, _short = hairlanes.detect(co, tris, model_rig)
+            detected, made, _short = hairlanes.plan(co, tris, model_rig)
+            print("      Detect: {}, made {}, bangs sheets {}".format(found, made, bangs_sheets(detected)))
+            check(found.get("bangs") == 1 and made["bangs"] == 1 and made["strands"] == 2
+                  and sum(chain.kind == "bangs" for chain in detected) == 3,
+                  "lanes free strands: Detect gives the fringe 1 Bang Chain, the strands one each besides")
+            # Bang Chains 0: no bangs chains, the strands' neither: they are side hair, in side chains, as at base.
+            chains, made, _short = hairlanes.plan(co, tris, model_rig, counts=counts(bangs=0))
+            on_strands = [chain.kind for chain in chains if np.isin(chain.vertices, np.concatenate(ids[-2:])).any()]
+            print("      Bang Chains 0: {}, chains on the strands {}".format(made, on_strands))
+            # Base: the strand rule off (no part lies between FRONT_ANGLE and STRAND_ANGLE).
+            widest = hairrig.STRAND_ANGLE
+            hairrig.STRAND_ANGLE = hairlanes.FRONT_ANGLE
+            try:
+                base, base_made, _short = hairlanes.plan(co, tris, model_rig, counts=counts(bangs=0))
+            finally:
+                hairrig.STRAND_ANGLE = widest
+            same = len(base) == len(chains) and all(
+                a.kind == b.kind and a.joints.shape == b.joints.shape and np.allclose(a.joints, b.joints)
+                for a, b in zip(base, chains))
+            check(not bangs_sheets(chains) and made == base_made and same and made["left"] > 0
+                  and made["right"] > 0 and len(on_strands) >= 2 and set(on_strands) == {"side"},
+                  "lanes free strands: Bang Chains 0 builds no bangs chains, the side chains base builds")
+            # Only the larger strand (4 cm wide) gets a chain when one strand chain is allowed; the other is side hair.
+            wide = join([hair.cap()] + fringe + [face_strand(65.0, neck - 0.01, 0.04), strands[1]])
+            most = hairlanes.STRAND_MAX
+            hairlanes.STRAND_MAX = 1
+            try:
+                chains, made, _short = hairlanes.plan(wide[0], wide[1], model_rig, counts=counts(bangs=2))
+            finally:
+                hairlanes.STRAND_MAX = most
+            alone = [x for x in bangs_sheets(chains).values() if len(x) == 1]
+            check(made["strands"] == 1 and len(alone) == 1 and alone[0][0] > 0.05 and made["right"] > 0,
+                  "lanes free strands: beyond STRAND_MAX the smaller strand is side hair ({})".format(made))
+    # Two strands and no fringe: each strand a chain of its own, none for the Bang Chains; Detect proposes 1 (0 would
+    # turn the strands off), and its counts build what no counts build.
+    co, tris, _ids = join([hair.cap(), side_strip(0.0, 0.30, 0.04)] + strands)
+    chains, made, short = hairlanes.plan(co, tris, model_rig, counts=counts(bangs=2))
+    sheets = bangs_sheets(chains)
+    found, _short = hairlanes.detect(co, tris, model_rig)
+    print("      two strands, no fringe: bangs sheets {}, made {}, Detect {}".format(sheets, made, found))
+    detected, plain_made, _short = hairlanes.plan(co, tris, model_rig)
+    found_counts = hairrig.ChainCounts(**{name: found.get(name, 0) for name in hairrig.ChainCounts._fields})
+    applied, applied_made, _short = hairlanes.plan(co, tris, model_rig, counts=found_counts)
+    check(not short and sorted(len(x) for x in sheets.values()) == [1, 1] and made["bangs"] == 0
+          and made["strands"] == 2 and found.get("bangs") == 1 and plain_made == applied_made
+          and plain_made["strands"] == 2 and len(detected) == len(applied),
+          "lanes free strands: without a fringe each strand has its own chain, no Bang Chains; Detect proposes 1")
+    # A shorter card laid over a longer one at 65 degrees, both ending above the strand floor: one strand, one chain,
+    # not bangs over side hair.
+    co, tris, (*_other_ids, inner_ids, outer_ids) = join(
+        [hair.cap()] + fringe + [face_strand(65.0, neck - 0.03), face_strand(66.0, neck + 0.01, gap=0.016)])
+    chains, made, _short = hairlanes.plan(co, tris, model_rig, counts=counts(bangs=2))
+    measured = hairlanes.measure(co, tris, model_rig)
+    label, _short = hairlanes.areas(measured)
+    cards = np.isin(measured.index, np.concatenate((inner_ids, outer_ids)))
+    print("      layered cards: made {}, card labels {}".format(made, np.unique(label[cards]).tolist()))
+    check((label[cards] == hairlanes.BANGS).all() and made["strands"] == 1 and made["left"] == 0,
+          "lanes free strands: a short card over a longer one, both above the strand floor, is one strand")
+    # A strand too small to build a chain of its own (1.2 cm wide) goes back to side hair.
+    co, tris, (*_other_ids, thin_ids) = join(
+        [hair.cap()] + fringe + [face_strand(65.0, neck - 0.01, 0.012)])
+    measured = hairlanes.measure(co, tris, model_rig)
+    label, _short, kept = hairlanes._areas(measured)
+    after, _shared, strands_planned = hairlanes._strand_lanes(measured, label, kept, hairrig.CHAIN_SPACING)
+    thin = np.isin(measured.index, thin_ids)
+    check(thin.any() and (label[thin] == hairlanes.BANGS).all() and (after[thin] == hairlanes.LEFT).all()
+          and not strands_planned, "lanes free strands: a strand too small for a chain of its own is side hair again")
+
+
 def test_lanes_middle_part():
     # A loose part hanging across the middle in front, most of it in neither side: narrow, it goes whole to one side
     # (a long lock centered on the face is one side's hair, not bangs and not halved); wide, it stays split (a 14 cm
@@ -1276,7 +1446,8 @@ def test_lanes_rig_counts():
     check(not short and len(by(chains, "back")) == 3 and len(left) == 2 and len(right) == 1 and len(sides) == 3,
           "lanes rig counts: 3 back, 2 side on +X, 1 side on -X ({})".format(kinds_of(chains)))
     bangs = len(by(chains, "bangs"))
-    check(made == {"back": 3, "ponytail": 0, "left": 2, "right": 1, "bangs": bangs, "bun": 0} and bangs <= 1,
+    check(made == {"back": 3, "ponytail": 0, "left": 2, "right": 1, "bangs": bangs, "bun": 0, "strands": 0}
+          and bangs <= 1,
           "lanes rig counts: made counts them ({}; {:d} bangs built)".format(made, bangs))
     check(chains and all(chain.kind in hairrig.KINDS for chain in chains) and not by(chains, "ponytail"),
           "lanes rig counts: every kind known, no ponytail ({})".format([chain.kind for chain in chains]))
@@ -1481,14 +1652,14 @@ def test_lanes_no_counts():
     co, tris = rig_counts_hair()
     found, _short = hairlanes.detect(co, tris, model_rig)
     _chains, made, _short = hairlanes.plan(co, tris, model_rig)
-    check(made == {name: found.get(name, 0) for name in hairrig.AREAS},
+    check(made == dict({name: found.get(name, 0) for name in hairrig.AREAS}, strands=0),
           "lanes no counts: as many chains as Detect gives ({} against {})".format(made, found))
 
 
 def test_lanes_empty():
     # Nothing hangs, or no mesh: no chains, nothing detected.
     model_rig = rig()
-    nothing = ([], dict.fromkeys(hairrig.AREAS, 0), False)
+    nothing = ([], dict.fromkeys(hairrig.AREAS + ("strands",), 0), False)
     cap_co, cap_tris, _ranges = join([hair.cap()])
     for name, (co, tris) in (("a cap alone", (cap_co, cap_tris)), ("no triangles", (cap_co, np.zeros((0, 3), int)))):
         check(hairlanes.plan(co, tris, model_rig) == nothing and hairlanes.detect(co, tris, model_rig) == ({}, False),
@@ -2934,6 +3105,90 @@ def test_selection_chain():
           "selection: nothing selected plans nothing")
 
 
+def test_strand_kind():
+    # chain_kind: a 25 cm chain rooted 65 degrees from the front is bangs when it hangs like a strand, side hair when
+    # not; 80 degrees out, or 40 degrees in (front hair, under the old rule), it is side hair; short front chains are
+    # bangs as before.
+    check(hairrig.chain_kind(65.0, 0.25, False, True) == "bangs" and hairrig.chain_kind(65.0, 0.25, False) == "side",
+          "strand kind: 65 degrees, 25 cm, is bangs hanging like a strand, side hair not")
+    check(hairrig.chain_kind(80.0, 0.25, False, True) == "side"
+          and hairrig.chain_kind(40.0, 0.25, False, True) == "side"
+          and hairrig.chain_kind(40.0, 0.15, False) == "bangs",
+          "strand kind: 80 or 40 degrees out is side hair; 40 degrees and 15 cm bangs as before")
+    # hangs_as_strand: from a root 65 degrees from the front, down to a tip at or above the strand floor within
+    # STRAND_ANGLE of the front; not below the floor, not swept back behind the ear, not drawn up over the head; the
+    # same with the rig moved.
+    model_rig = rig()
+    floor = hairrig.strand_floor(model_rig)
+    root = around(65.0, 1.60)
+    a = math.radians(65.0)
+    out = np.array((math.sin(a), -math.cos(a), 0.0))
+    offset = np.array((0.05, -0.1, 0.3))
+    b = math.radians(130.0)
+    behind = np.array((0.10 * math.sin(b), model_rig.by_name[hairing.HEAD].head[1] - 0.10 * math.cos(b), floor + 0.02))
+    for tip, hangs, what in ((root + out * 0.05 + (0.0, 0.0, floor + 0.001 - root[2]), True, "down to the floor"),
+                             (root + out * 0.05 + (0.0, 0.0, floor - 0.01 - root[2]), False, "1 cm below the floor"),
+                             (behind, False, "swept back behind the ear"),
+                             (root + (0.0, 0.05, 0.10), False, "up over the head")):
+        got = (hairrig.hangs_as_strand(model_rig, root, tip),
+               hairrig.hangs_as_strand(model_rig.moved(offset), root + offset, tip + offset))
+        check(got == (hangs, hangs), "strand kind: a chain from 65 degrees {:s} {:s} like a strand ({})".format(
+            what, "hangs" if hangs else "doesn't hang", got))
+    # Add Chain along such a strand, 65 degrees from the front, longer than BANGS_LENGTH: bangs ending at chin height,
+    # side hair reaching the chest, also with the hair and its head moved.
+    model_rig = rig()
+    neck = float(model_rig.by_name[hairing.NECK].head[2])
+    offset = np.array((0.05, -0.1, 0.3))
+    for bottom, kind in ((neck - 0.01, "bangs"), (neck - 0.10, "side")):
+        top = around(65.0, 1.62)
+        a = math.radians(65.0)
+        out = np.array((math.sin(a), -math.cos(a), 0.0))
+        co, tris, (lock,) = join([hair.strip(top, top + out * 0.10 + np.array((0.0, 0.0, bottom - top[2])), 0.02,
+                                             np.array((math.cos(a), math.sin(a), 0.0)))])
+        plans = [hairrig.plan_selection(co, tris, model_rig, lock),
+                 hairrig.plan_selection(co + offset, tris, model_rig.moved(offset), lock)]
+        print("      strand to {:+.2f}: {}".format(bottom - neck, [None if plan is None else (
+            plan.kind, round(plan.angle, 1), round(plan.length, 3)) for plan in plans]))
+        check(all(plan is not None and plan.kind == kind and plan.length > hairrig.BANGS_LENGTH for plan in plans),
+              "strand kind: Add Chain along a strand at 65 degrees ending {:+.2f} m from the neck pivot is {:s}, "
+              "moved too".format(bottom - neck, kind))
+
+
+def test_strand_drawn():
+    # Chains the user draws (`hairrig.sync_rig`) 65 degrees from the front, longer than BANGS_LENGTH: bangs ending
+    # at chin height, side hair reaching the chest, also with the armature moved off the origin.
+    neck = float(rig().by_name[hairing.NECK].head[2])
+    for offset in ((0.0, 0.0, 0.0), (0.3, -0.2, 0.4)):
+        _obj, armature, _plans, _bones, _co, _tris, _part, _names = rig_scene()
+        armature.location = Vector(offset)
+        bpy.context.view_layer.update()
+        bpy.context.view_layer.objects.active = armature
+        bpy.ops.object.mode_set(mode='EDIT')
+        edit_bones = armature.data.edit_bones
+        lengths = []
+        # Their first bones named for the hair (`hairrig.BONE_PREFIX`), so they are hair bones.
+        for angle, bottom, name in ((65.0, neck - 0.01, "j_ex_hair_strand"), (-65.0, neck - 0.10, "j_ex_hair_chest")):
+            a = math.radians(angle)
+            out = np.array((math.sin(a), -math.cos(a), 0.0))
+            points = [around(angle, 1.60), None, None]
+            points[1] = points[0] + out * 0.03 + np.array((0.0, 0.0, -0.12))
+            points[2] = points[1] + out * 0.02 + np.array((0.0, 0.0, bottom - points[1][2]))
+            upper = edit_bones.new(name)
+            upper.head, upper.tail = Vector(points[0].tolist()), Vector(points[1].tolist())
+            upper.parent = edit_bones[hairing.HEAD]
+            lower = edit_bones.new(name + ".001")
+            lower.head, lower.tail = Vector(points[1].tolist()), Vector(points[2].tolist())
+            lower.parent = upper
+            lengths.append(float(np.linalg.norm(points[1] - points[0]) + np.linalg.norm(points[2] - points[1])))
+        renamed = dict(line.split(" → ", 1) for line in hairrig.sync_rig(bpy.context, armature, hair.RACE))
+        kinds = {bones[0]: kind for kind, bones in state_chains(armature)}
+        got = [kinds.get(renamed.get(name)) for name in ("j_ex_hair_strand", "j_ex_hair_chest")]
+        print("      offset {}: lengths {}, kinds {}".format(offset, np.round(lengths, 3).tolist(), got))
+        check(min(lengths) > hairrig.BANGS_LENGTH and got == ["bangs", "side"],
+              "strand drawn: armature at {}, the strand ending at chin height is bangs, the one reaching the chest "
+              "side hair".format(offset))
+
+
 def test_selection_two_cards():
     model_rig = rig()
     a = hair.strip((-0.03, 0.10, 1.52), (-0.03, 0.14, 1.20), 0.02, (1.0, 0.0, 0.0))
@@ -3453,7 +3708,9 @@ def main():
     magic_fit.register()
     try:
         for test in (test_lanes_areas_by_where_it_hangs, test_lanes_forward_card_is_side, test_lanes_one_piece_is_split,
-                     test_lanes_long_front_lock_is_side, test_lanes_middle_part, test_lanes_short,
+                     test_lanes_long_front_lock_is_side, test_lanes_face_strand, test_lanes_free_strands,
+                     test_lanes_middle_part,
+                     test_lanes_short,
                      test_lanes_ponytail_areas,
                      test_lanes_nothing_hangs, test_lanes_count_and_order, test_lanes_never_cross,
                      test_lanes_rows_shared, test_lanes_mirrored, test_lanes_u_bottom, test_lanes_fan_and_narrow,
@@ -3482,7 +3739,8 @@ def main():
                      test_lanes_bun_detect, test_lanes_bun_none, test_bun_weights, test_bun_moved_rig,
                      test_bun_moved_armature, test_bun_branch, test_bun_hand_set, test_own_neck_weight,
                      test_ramp_follows_edited_bone,
-                     test_selection_chain, test_selection_two_cards, test_selection_stacked_cards, test_add_chain,
+                     test_selection_chain, test_strand_kind, test_strand_drawn, test_selection_two_cards,
+                     test_selection_stacked_cards, test_add_chain,
                      test_add_chain_keeps_edits, test_delete_chain, test_delete_chain_unsynced,
                      test_even_chain, test_even_chain_longer, test_even_chain_shorter, test_even_chain_curve,
                      test_even_chain_mirror, test_even_chain_folded, test_even_chains_operator,

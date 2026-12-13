@@ -22,8 +22,11 @@ Then every hanging vertex gets one area (`areas`), by where it hangs:
   is split vertex by vertex, unless it hangs across the middle in front, no wider than MIDDLE_WIDTH (a lock centered
   on the face): that one goes whole to the side of its mean X.
 - Bangs: a whole part that isn't back hair, whose hanging hair lies within FRONT_ANGLE of straight in front on
-  average (by area) and ends no lower than the neck pivot (j_kubi) + BANGS_ABOVE. In a split part, its vertices
-  within FRONT_ANGLE of the front at that height or higher.
+  average (by area) and ends no lower than the neck pivot (j_kubi) + BANGS_ABOVE, or beyond FRONT_ANGLE but within
+  `hairrig.STRAND_ANGLE` and ends no lower than `hairrig.strand_floor`, hanging free: no more than a little other
+  hair (STRAND_SHARE of its area) hangs STRAND_GAP below its bottom within STRAND_AROUND of its direction (a strand
+  framing the face that ends above the shoulders, not a card over longer side hair). In a split part, only its
+  vertices within FRONT_ANGLE of the front at the first height or higher: a side curtain isn't carved up.
 - With Hair Type Ponytail the back area is the tail: the back hair, and every whole part rooted behind the ears,
   wherever it then hangs (of its top ROOT_SHARE by height, most lies beyond ROOT_BEHIND from the front; a tie within
   ROOT_TIE is not most). A split part stays split; its back vertices are the tail.
@@ -84,6 +87,13 @@ The whole rig (`plan`; `detect` proposes its counts):
 - Areas in order: bangs (`across_front`), left and right (`across_side`), the back or with Hair Type Ponytail the
   tail (`across_back`), each cut into as many lanes as its count (Detect's without counts); the chains' kind is their
   area's (bangs, side, back, ponytail). An area with no chain to run builds none and Detect leaves it out.
+- Free strands (`_strand_lanes`): the bangs hair falls into clusters, loose parts within STRAND_APART of each other.
+  The bangs by the FRONT_ANGLE rule (the fringe) are the bangs Bang Chains and Detect count lanes across; the bangs by
+  the strand rule never join them, even touching: they fall into clusters among themselves, and each gets bangs
+  chains of its own outside that count, `lane_count`'s of its width (1 to STRAND_CHAINS), its own sheet
+  (``made["strands"]`` counts them), the largest STRAND_MAX clusters at most. A cluster whose lanes build no chain,
+  one beyond STRAND_MAX, and every one with Bang Chains 0 is side hair again. Detect proposes Bang Chains 1 for
+  strands with no fringe. Cards over each other that the strand rule may all take don't count as hair under one.
 - Bun Chains (`hairbun`): the largest masses of hair standing on the head get a bun chain each, first; the hair
   that follows one more than `hairbun.BUN_TAKES` is taken out of the hanging hair before the areas are found, so no
   other chain runs through a bun. Detect measures the areas without it too, and never proposes Bun Chains.
@@ -94,8 +104,8 @@ The whole rig (`plan`; `detect` proposes its counts):
   again, until the rig fits or every chain has two bones; nothing merges. The bun chains' bones count toward it but
   keep their length.
 - The chains are in name order, by their first joint's angle around the head, then (within ANGLE_TIE) its X, the bun
-  chains last (largest first). Each area is one sheet,
-  numbered by its first chain; a chain's order is its place across its area.
+  chains last (largest first). Each area, and each free strand, is one sheet, numbered by its first chain; a chain's
+  order is its place across its area.
 
 Like `hairing`, nothing here depends on the 3D view.
 """
@@ -111,8 +121,30 @@ from . import hairing, hairrig
 BACK, LEFT, RIGHT, BANGS = 0, 1, 2, 3
 # Bangs lie within this (degrees around the head's axis) of straight in front...
 FRONT_ANGLE = 50.0
-# ...no lower than this (metres) above the neck pivot (j_kubi).
+# ...no lower than this (metres) above the neck pivot (j_kubi). A whole part is bangs too within `hairrig.STRAND_ANGLE`
+# of the front on average, ending no lower than `hairrig.strand_floor`, when it hangs free: a strand framing the face.
 BANGS_ABOVE = 0.02
+# A part hangs free when the other hanging hair lying at least STRAND_GAP (metres) below its bottom, within
+# STRAND_AROUND (degrees) of its direction around the head, holds under STRAND_SHARE of its area (`_hair_under`): a
+# card in the upper layer over longer side hair stays side hair. Parts the strand rule may take themselves (by angle
+# and bottom) don't count: cards of one strand laid over each other.
+STRAND_GAP = 0.02
+STRAND_AROUND = 10.0
+STRAND_SHARE = 0.1
+# The strand-rule bangs fall into clusters, loose parts coming within STRAND_APART (metres) of each other
+# (`_clusters`, parts sharing a CLUSTER_CELL cube joined, measured on the vertices thinned to one per cube); the
+# fringe never takes them.
+# Each cluster gets chains of its own outside the Bang Chains count: `lane_count`'s of its width, 1 to STRAND_CHAINS
+# (user ruling 2026-12-13: "shared up to a certain size, unless they're not connected and far enough apart"). On the
+# 48 corpus hairs whose bangs took strands (then with the fringe), the 1 cm clusters lay 1.1 to 1.8 cm from the
+# fringe's hair (clumps of one fringe), or 2.6 cm (c0801h0174), 2.8, 3.1 and on, most 5.5 cm or more (measured
+# exactly, 2026-12-13). Thinning only measures a gap longer (by up to the cells' diagonals), so STRAND_APART sits
+# near the top of the empty band between 1.8 and 2.6 cm. At most STRAND_MAX clusters get chains, the largest by
+# area; the others stay side hair, so strands can't run the rig over its budget (no corpus hair has more than 2).
+STRAND_APART = 0.025
+CLUSTER_CELL = 0.005
+STRAND_CHAINS = 2
+STRAND_MAX = 4
 # A loose part goes whole to the area holding at least this share of its hanging hair, each vertex counted by its
 # area times DEPTH_BIAS + its depth down the part (0 at its top, 1 at its bottom): where a part ends decides more
 # than where it starts.
@@ -203,12 +235,14 @@ class Hair:
     ``gap`` (metres from the scalp beyond ``cap``, `hairing.HairRig.scalp_gap`), ``edge`` (the height of the scalp's
     lower edge in its direction, `hairing.HeadField.scalp_floor`; -inf where none) and ``share`` (its scalp share,
     `hairing.HairRig.scalp`), ``group`` (its welded vertex). For the whole hair: ``floor`` (the neck pivot's height +
-    BANGS_ABOVE), ``cap`` (the hair's cap depth) and ``edges`` ((m, 2), the mesh's edges between welded vertices)."""
+    BANGS_ABOVE), ``strand`` (`hairrig.strand_floor`), ``cap`` (the hair's cap depth) and ``edges`` ((m, 2), the
+    mesh's edges between welded vertices)."""
 
-    __slots__ = ("index", "at", "area", "phi", "far", "part", "drop", "gap", "edge", "share", "floor", "cap", "group",
-                 "edges")
+    __slots__ = ("index", "at", "area", "phi", "far", "part", "drop", "gap", "edge", "share", "floor", "strand", "cap",
+                 "group", "edges")
 
-    def __init__(self, index, at, area, phi, far, part, drop, gap, edge, share, floor, cap, group=None, edges=None):
+    def __init__(self, index, at, area, phi, far, part, drop, gap, edge, share, floor, strand, cap, group=None,
+                 edges=None):
         self.index = index
         self.at = at
         self.area = area
@@ -220,6 +254,7 @@ class Hair:
         self.edge = edge
         self.share = share
         self.floor = floor
+        self.strand = strand
         self.cap = cap
         self.group = group
         self.edges = edges
@@ -251,7 +286,8 @@ def measure(points, tris, rig, cap=None, weld=None):
                 phi=np.arctan2(at[:, 0], -(at[:, 1] - axis_y)), far=np.hypot(at[:, 0], at[:, 1] - axis_y),
                 part=hairing.components(count, edges)[weld[index]], drop=at[:, 2].max() - at[:, 2],
                 gap=rig.scalp_gap(points[index], cap), edge=field.scalp_floor[field._bins(at)], share=share[index],
-                floor=float(rig.by_name[hairing.NECK].head[2]) + BANGS_ABOVE, cap=cap, group=weld[index], edges=edges)
+                floor=float(rig.by_name[hairing.NECK].head[2]) + BANGS_ABOVE, strand=hairrig.strand_floor(rig), cap=cap,
+                group=weld[index], edges=edges)
 
 
 def _without(hair, gone):
@@ -263,7 +299,7 @@ def _without(hair, gone):
     at = hair.at[keep]
     return Hair(index=hair.index[keep], at=at, area=hair.area[keep], phi=hair.phi[keep], far=hair.far[keep],
                 part=hair.part[keep], drop=at[:, 2].max() - at[:, 2], gap=hair.gap[keep], edge=hair.edge[keep],
-                share=hair.share[keep], floor=hair.floor, cap=hair.cap,
+                share=hair.share[keep], floor=hair.floor, strand=hair.strand, cap=hair.cap,
                 group=None if hair.group is None else hair.group[keep], edges=hair.edges)
 
 
@@ -285,15 +321,32 @@ def _buns(points, tris, rig, hair, weld, count):
 
 def areas(hair, ponytail=False):
     """(label, short): the area (BACK, LEFT, RIGHT or BANGS) of each of ``hair``'s vertices (`measure`), and whether
-    the hair is short. With ``ponytail`` (Hair Type Ponytail) BACK is the tail."""
+    the hair is short. With ``ponytail`` (Hair Type Ponytail) BACK is the tail. A whole part is bangs within
+    FRONT_ANGLE above ``hair.floor``, or beyond FRONT_ANGLE but within `hairrig.STRAND_ANGLE` above ``hair.strand``
+    when it hangs free (`_hair_under`: under STRAND_SHARE of its area) (on average, by its bottom); a split part's
+    vertices only by the first."""
+    label, short, _kept = _areas(hair, ponytail)
+    return label, short
+
+
+def _areas(hair, ponytail=False):
+    """(label, short, kept): `areas`, and for the vertices bangs only by the strand rule (a free strand framing the
+    face beyond FRONT_ANGLE) the label they would have without it (side hair); -1 for the others."""
     z = hair.at[:, 2]
     weight = hair.area + 1e-12
     turn = np.abs(hair.phi)
     zone = np.where(turn > math.radians(hairrig.SIDE_ANGLE), BACK, np.where(hair.at[:, 0] >= 0.0, LEFT, RIGHT))
     front = turn <= math.radians(FRONT_ANGLE)
     label = zone.copy()
+    kept = np.full(len(label), -1, dtype=label.dtype)
+    # The whole parts the strand rule may take, by angle and where they end: (vertices, bottom, side), and which
+    # vertices they hold.
+    candidates = []
+    candidate = np.zeros(len(label), dtype=bool)
     order = np.argsort(hair.part, kind="stable")
     starts = np.flatnonzero(np.diff(hair.part[order], prepend=-1))
+    by_phi = np.argsort(hair.phi, kind="stable")
+    phi = hair.phi[by_phi]
     for mine in np.split(order, starts[1:]):
         top, bottom = float(z[mine].max()), float(z[mine].min())
         depth = (top - z[mine]) / max(top - bottom, 1e-6)
@@ -318,11 +371,82 @@ def areas(hair, ponytail=False):
             if weight[mine][root & behind].sum() > (0.5 + ROOT_TIE) * weight[mine][root].sum():
                 label[mine] = BACK
                 continue
-        ahead = np.average(turn[mine], weights=weight[mine]) <= math.radians(FRONT_ANGLE)
-        if best != BACK and ahead and bottom >= hair.floor:
+        if best == BACK:
+            continue
+        # In front, or (below) a free strand framing the face.
+        mean = np.average(turn[mine], weights=weight[mine])
+        if mean <= math.radians(FRONT_ANGLE):
+            if bottom >= hair.floor:
+                label[mine] = BANGS
+        elif mean <= math.radians(hairrig.STRAND_ANGLE) and bottom >= hair.strand:
+            candidates.append((mine, bottom, best))
+            candidate[mine] = True
+    # A strand hangs free of the hair under it but other strands': cards laid over each other that all end above the
+    # strand floor are one strand, not a strand over side hair.
+    for mine, bottom, best in candidates:
+        if _hair_under(hair, mine, bottom, by_phi, phi, candidate) < STRAND_SHARE * weight[mine].sum():
             label[mine] = BANGS
+            kept[mine] = best
     short = float(weight[z < hair.floor - SHORT_BELOW].sum()) < SHORT_SHARE * float(weight.sum())
-    return label, short
+    return label, short, kept
+
+
+def _hair_under(hair, mine, bottom, by_phi, phi, skip):
+    """The hanging hair (m², `Hair.area`) outside the loose part of ``hair``'s vertices ``mine``, and outside the
+    vertices ``skip`` (the other parts the strand rule may take), that lies at least STRAND_GAP below its ``bottom``,
+    within STRAND_AROUND of its direction (its area-weighted mean angle around the head, within
+    `hairrig.STRAND_ANGLE` of the front: the window doesn't wrap round). ``by_phi`` orders the vertices by angle,
+    ``phi`` holds their angles in that order."""
+    direction = float(np.average(hair.phi[mine], weights=hair.area[mine] + 1e-12))
+    reach = math.radians(STRAND_AROUND)
+    near = by_phi[np.searchsorted(phi, direction - reach):np.searchsorted(phi, direction + reach, side="right")]
+    near = near[(hair.part[near] != hair.part[mine[0]]) & ~skip[near] & (hair.at[near, 2] <= bottom - STRAND_GAP)]
+    return float(hair.area[near].sum())
+
+
+def _clusters(hair, members):
+    """The cluster of each of ``hair``'s vertices ``members`` (numbered from 0): loose parts whose vertices come
+    within STRAND_APART of each other are one. Parts sharing a CLUSTER_CELL cube are one first; the vertices are then
+    thinned to one per cube, whatever its parts, so many cards laid over each other don't multiply the pairs."""
+    _parts, part = np.unique(hair.part[members], return_inverse=True)
+    part = part.reshape(-1)
+    cells, first, cell = np.unique(np.floor(hair.at[members] / CLUSTER_CELL).astype(np.int64), axis=0,
+                                   return_index=True, return_inverse=True)
+    cell = cell.reshape(-1) + len(_parts)
+    joined = [np.column_stack((part, cell))]
+    if len(cells) > 1:
+        joined.append(_touching(hair.at[members[first]], STRAND_APART) + len(_parts))
+    component = hairing.components(len(_parts) + len(cells), np.vstack(joined))
+    return np.unique(component[part], return_inverse=True)[1].reshape(-1)
+
+
+def _bangs_groups(hair, label, kept):
+    """(shared, strands): the vertices of ``hair``'s bangs (``label``, `_areas`) the Bang Chains lanes share, the
+    fringe: those bangs by the FRONT_ANGLE rule (``kept`` -1); and those bangs by the strand rule, cluster by cluster
+    (`_clusters`, among themselves only: touching the fringe doesn't join them to it), a free strand each."""
+    members = np.flatnonzero(label == BANGS)
+    strand = members[kept[members] >= 0]
+    if not len(strand):
+        return members, []
+    cluster = _clusters(hair, strand)
+    return members[kept[members] < 0], [strand[cluster == k] for k in np.unique(cluster)]
+
+
+def _strand_lanes(hair, label, kept, spacing):
+    """(label, shared, strands): `_bangs_groups`, each free strand with how many chains it gets (`lane_count` of its
+    width at ``spacing``, 1 to STRAND_CHAINS): [(its vertices, count)], the largest (by area) first, at most
+    STRAND_MAX of them. A strand whose lanes build no chain, or beyond STRAND_MAX, goes back to what it would be
+    without the strand rule, side hair (``kept``), in the ``label`` returned."""
+    shared, groups = _bangs_groups(hair, label, kept)
+    label = label.copy()
+    strands = []
+    for members in sorted(groups, key=lambda members: -float(hair.area[members].sum())):
+        count = lane_count(hair, members, across_front(hair), spacing, STRAND_CHAINS)
+        if len(strands) < STRAND_MAX and plan_area(hair, members, across_front(hair), count):
+            strands.append((members, count))
+        else:
+            label[members] = kept[members]
+    return label, shared, strands
 
 
 class Lane:
@@ -898,8 +1022,15 @@ def _ring(hair, count):
     return sector % count, (hair.phi - sector * size) * np.maximum(hair.far, MIN_RADIUS)
 
 
-def _detect(hair, label, short, spacing, ponytail):
-    """The counts Detect gives ``hair`` (`measure`) with areas ``label`` (`areas`): see `detect`."""
+def _area_of(sheet):
+    """The area name (`hairrig.AREAS`) of a sheet `plan` names: an area's name, or ("bangs", k) for a free strand."""
+    return sheet if isinstance(sheet, str) else sheet[0]
+
+
+def _detect(hair, label, short, spacing, ponytail, shared=None, strands=False):
+    """The counts Detect gives ``hair`` (`measure`) with areas ``label`` (`areas`): see `detect`. ``shared`` holds the
+    bangs vertices the Bang Chains lanes share (`_strand_lanes`; None: all of the bangs); with ``strands`` (free
+    strands that build chains of their own) Bang Chains is at least 1, as Bang Chains 0 turns them off."""
     if short:
         bins = np.unique(np.floor(np.degrees(hair.phi) % 360.0 / RING_BIN))
         arc = len(bins) * math.radians(RING_BIN) * float(_quantiles(hair.far, hair.area + 1e-12, 0.5))
@@ -912,7 +1043,7 @@ def _detect(hair, label, short, spacing, ponytail):
         return {"bangs": count}
     found = {}
     for name, number, _kind, across in _rig_areas(ponytail):
-        members = np.flatnonzero(label == number)
+        members = shared if number == BANGS and shared is not None else np.flatnonzero(label == number)
         # An area with no chain to run (too little hair, or too short) is left out, as `plan_area` builds none; so
         # is one whose lanes `plan_area` then builds none of.
         if float(hair.area[members].sum()) < MIN_AREA or _levels(hair, members, hair.area[members] + 1e-12)[2] is None:
@@ -920,6 +1051,8 @@ def _detect(hair, label, short, spacing, ponytail):
         count = lane_count(hair, members, across(hair), spacing, hairrig.COUNT_RANGES[name][1])
         if plan_area(hair, members, across(hair), count, sides=number == BANGS):
             found[name] = count
+    if strands:
+        found.setdefault("bangs", 1)
     return found
 
 
@@ -927,33 +1060,40 @@ def detect(points, tris, rig, *, cap=None, weld=None, spacing=hairrig.CHAIN_SPAC
     """The chain counts Detect proposes for hair ``points`` (world space, rest pose) with triangles ``tris`` hanging
     from ``rig`` (``cap`` and ``weld`` as `measure`; ``ponytail``: Hair Type Ponytail): ({name in `hairrig.AREAS`:
     count, within `hairrig.COUNT_RANGES`}, short). Each area with a chain to run gets `lane_count`'s lanes per
-    ``spacing`` (Chain Spacing); the others, and those whose lanes build no chain, are left out. Short hair (`areas`)
-    has only "bangs": the arc its hanging hair covers around the head (RING_BIN) per ``spacing``, rounded; nothing
-    when that ring builds no chain. The hair ``bun`` (Bun Chains) bun chains take is left out first, as `plan` leaves
-    it out; "bun" itself is never proposed."""
+    ``spacing`` (Chain Spacing), the bangs measured on the fringe only (free strands get chains of their own outside
+    the counts, `_strand_lanes`, and with no fringe make Bang Chains 1, as 0 turns them off); the others, and those
+    whose lanes build no chain, are left out. Short hair (`areas`) has only "bangs": the arc its hanging hair covers
+    around the head (RING_BIN) per ``spacing``, rounded; nothing when that ring builds no chain. The hair ``bun``
+    (Bun Chains) bun chains take is left out first, as `plan` leaves it out; "bun" itself is never proposed."""
     hair = measure(points, tris, rig, cap, weld)
     if hair is not None:
         hair = _buns(points, tris, rig, hair, weld, bun)[1]
     if hair is None:
         return {}, False
-    label, short = areas(hair, ponytail)
-    return _detect(hair, label, short, spacing, ponytail), short
+    label, short, kept = _areas(hair, ponytail)
+    shared, strands = None, []
+    if not short:
+        label, shared, strands = _strand_lanes(hair, label, kept, spacing)
+    return _detect(hair, label, short, spacing, ponytail, shared, bool(strands)), short
 
 
 def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_BONES, spacing=hairrig.CHAIN_SPACING,
          ponytail=False, counts=None):
     """(chains, made, short): the chains (`hairrig.ChainPlan`, world space) of a hair skeleton for hair ``points``
     (world space, rest pose) with triangles ``tris`` hanging from ``rig`` (``cap`` and ``weld`` as `measure`), how
-    many each area got ({name in `hairrig.AREAS`: count}) and whether the hair is short (`areas`).
+    many each area got ({name in `hairrig.AREAS`: count}, and "strands": the free strands' chains, outside the
+    counts and the bangs') and whether the hair is short (`areas`).
 
     Each area is cut into as many lanes as ``counts`` (`hairrig.ChainCounts`) gives it (`plan_area`), without counts
     as many as `detect` proposes at ``spacing``: bangs across the front, left and right across the sides, the back,
     or with ``ponytail`` (Hair Type Ponytail) the tail, across the back, its chains starting at its top (`plan_area`'s
-    ``tail``). The chains' kind is their area's. Short hair is instead cut into Bang Chains equal sectors around the
-    whole head, the first centered straight in front, one bangs chain each, measured from the scalp; nothing is tied
-    into a tail. Over ``max_bones`` bones the bones get longer (`hairrig.BONE_SPACING` grows by `hairrig.BONE_GROWTH`)
-    and every area is planned again, until the rig fits or every chain has `hairrig.CHAIN_BONES`[0] bones; nothing
-    merges.
+    ``tail``). The bangs lanes run across the fringe's clusters only; each free strand (`_strand_lanes`) gets its own
+    bangs chains, outside ``counts``, a sheet each (with Bang Chains 0 they are side hair). The chains' kind is
+    their area's.
+    Short hair is instead cut into Bang Chains equal sectors around the whole head, the first centered straight in
+    front, one bangs chain each, measured from the scalp; nothing is tied into a tail. Over ``max_bones`` bones the
+    bones get longer (`hairrig.BONE_SPACING` grows by `hairrig.BONE_GROWTH`) and every area is planned again, until
+    the rig fits or every chain has `hairrig.CHAIN_BONES`[0] bones; nothing merges.
 
     Before all that, the ``counts.bun`` largest masses standing on the head get a bun chain each (`hairbun.plan`; none
     without counts), whose bones count toward ``max_bones`` but keep their length. The hanging hair that follows one
@@ -962,11 +1102,11 @@ def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_B
     short).
 
     The chains are in name order: by their first joint's angle around the head (`hairrig._angle`), then within
-    ANGLE_TIE its X, the bun chains after all the others, the largest bun first. Each
-    area is one sheet, the sheets numbered from 0 in the order of their first chain (the bun chains are one, "bun",
-    numbered last); a chain's order is its place in its area: +X first behind, front to back at the sides, -X first
+    ANGLE_TIE its X, the bun chains after all the others, the largest bun first. Each area, and each free strand, is
+    one sheet, the sheets numbered from 0 in the order of their first chain (the bun chains are one, "bun", numbered
+    last); a chain's order is its place in its area: +X first behind, front to back at the sides, -X first
     across the front, from the front toward +X around short hair, the largest bun first."""
-    made = dict.fromkeys(hairrig.AREAS, 0)
+    made = dict.fromkeys(hairrig.AREAS + ("strands",), 0)
     hair = measure(points, tris, rig, cap, weld)
     if hair is None:
         return [], made, False
@@ -974,10 +1114,17 @@ def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_B
     if counts is not None:
         buns, hair = _buns(points, tris, rig, hair, weld, counts.bun)
     short = False
+    shared, strands = None, []
     if hair is not None:
-        label, short = areas(hair, ponytail)
+        label, short, kept = _areas(hair, ponytail)
+        if not short:
+            label, shared, strands = _strand_lanes(hair, label, kept, spacing)
+    if counts is not None and counts.bangs == 0 and strands:
+        # Bang Chains 0: no bangs chains, the free strands' neither: they are side hair again.
+        label = np.where(kept >= 0, kept, label)
+        strands = []
     if counts is None:
-        found = _detect(hair, label, short, spacing, ponytail)
+        found = _detect(hair, label, short, spacing, ponytail, shared, bool(strands))
         counts = hairrig.ChainCounts(**{name: found.get(name, 0) for name in hairrig.ChainCounts._fields})
     every = _rig_areas(ponytail)
     kinds = {name: kind for name, _number, kind, _across in every}
@@ -986,15 +1133,19 @@ def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_B
         kinds = {"bangs": "bangs"}
 
     def lanes(bone_length):
-        """(area name, place in the area, `Lane`) of every chain, its bones aimed at ``bone_length``."""
+        """(sheet, place in it, `Lane`) of every chain, its bones aimed at ``bone_length``: the sheet is its area's
+        name, or ("bangs", k) for the k-th free strand."""
         if hair is None:
             return []
         if short:
             return [("bangs", k, lane) for k in range(counts.bangs)
                     for lane in plan_area(hair, np.flatnonzero(sector == k), ring, 1, bone_length, from_scalp=True)]
         return [(name, lane.number, lane) for name, number, _kind, across in every if getattr(counts, name) > 0
-                for lane in plan_area(hair, np.flatnonzero(label == number), across(hair), getattr(counts, name),
-                                      bone_length, sides=number == BANGS, tail=ponytail and number == BACK)]
+                for lane in plan_area(hair, shared if number == BANGS else np.flatnonzero(label == number),
+                                      across(hair), getattr(counts, name), bone_length, sides=number == BANGS,
+                                      tail=ponytail and number == BACK)] + [
+            (("bangs", k), lane.number, lane) for k, (members, count) in enumerate(strands)
+            for lane in plan_area(hair, members, across_front(hair), count, bone_length)]
 
     bone_length = hairrig.BONE_SPACING
     planned = lanes(bone_length)
@@ -1009,7 +1160,8 @@ def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_B
         joints, tip = lane.joints + rig.offset, lane.tip + rig.offset
         length = float(np.linalg.norm(np.diff(np.vstack((joints, tip)), axis=0), axis=1).sum())
         chains.append((name, place, hairrig.ChainPlan(
-            kinds[name], joints, tip, float(hair.area[lane.members].sum()), False, hairrig._angle(rig, joints[0]),
+            kinds[_area_of(name)], joints, tip, float(hair.area[lane.members].sum()), False,
+            hairrig._angle(rig, joints[0]),
             np.sort(hair.index[lane.members]), light=lane.light, length=length, moved=lane.moved, lifted=lane.lifted)))
     # Chains within ANGLE_TIE of each other around the head (mirrored ones, left and right) go by X: a tie broken by
     # rounding would swap their names when the hair's points round differently.
@@ -1027,7 +1179,7 @@ def plan(points, tris, rig, *, cap=None, weld=None, max_bones=hairrig.MAX_HAIR_B
     sheets = {}
     for name, _place, chain in chains:
         chain.sheet = sheets.setdefault(name, len(sheets))
-        made[name] += 1
+        made[name if isinstance(name, str) else "strands"] += 1
     for name in sheets:
         mine = sorted(((place, chain) for other, place, chain in chains if other == name), key=lambda item: item[0])
         for order, (_place, chain) in enumerate(mine):

@@ -2856,7 +2856,8 @@ def hair_count_areas(settings, short):
 def chain_count_notes(settings, made, short):
     """What the build reports of the chain counts: short hair's chains around the head, each area with fewer
     chains than its count asks (``made``, `hairrig.plan_layout`) but some, and on hair that isn't short each area
-    asked for that got none; Bun Chains on any hair. Short hair with Bang Chains 0 says nothing of its bangs."""
+    asked for that got none; Bun Chains on any hair. Short hair with Bang Chains 0 says nothing of its bangs. Bangs
+    with no fringe but strands framing the face that got chains of their own (``made["strands"]``) say how many."""
     notes = []
     if short and settings.hair_bang_chains:
         notes.append("Short hair: {:s} all around the head (Bang Chains)".format(hairrig.counted(made["bangs"], "chain")))
@@ -2867,6 +2868,9 @@ def chain_count_notes(settings, made, short):
                 made[area], asked, AREA_LABELS[area]))
         elif asked and not made[area] and area == "bun":
             notes.append(NO_BUN_NOTE)
+        elif asked and not made[area] and area == "bangs" and made.get("strands") and not short:
+            notes.append("No fringe found for Bang Chains: built {:s} on the strands framing the face".format(
+                hairrig.counted(made["strands"], "chain")))
         elif asked and not made[area] and not short:
             notes.append("No hair found for {:s} Chains: none built".format(AREA_LABELS[area]))
     return notes

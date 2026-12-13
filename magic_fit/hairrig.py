@@ -22,8 +22,9 @@ band of distance from the root, smoothed over SPINE_SMOOTHING samples; a spine s
 chain. The chain has a bone per BONE_SPACING of spine (CHAIN_BONES), or as many as the user asks, its joints spread
 evenly along the lock's own middle line. Its kind (bangs, side, back or ponytail, `chain_kind`) comes from where the
 lock leaves the head and how long it is; only a round lock (PONYTAIL_ROUND) is a ponytail, and where the hair ends
-moves it between side and back (SIDE_ANGLE). It is light when most of its roots (by area) are over the scalp: it
-stands off the cap (a bun) rather than leaving the scalp at the hairline.
+moves it between side and back (SIDE_ANGLE), and makes a strand framing the face bangs (STRAND_ANGLE). It is light
+when most of its roots (by area) are over the scalp: it stands off the cap (a bun) rather than leaving the scalp at
+the hairline.
 
 The chains become bones on the hair's armature (`build_armature_rig`), j_ex_hair_01_a and on, hanging from
 j_kao. They are ordinary Blender bones, head on a joint and tail on the next, so they draw along the hair
@@ -35,8 +36,8 @@ Each bone's Z axis points away from the head's axis, and its bone colour is its 
 (`hairview.color_bones`). Every hair bone, the user's new ones too, is in the armature's CHAIN_COLLECTION bone
 collection, and only they are (`collect_hair_bones`); Show Chains solos it. The armature carries the rig as RIG_PROPERTY, written from
 `Object.magic_fit_hair_rig` after every change, for exporters (Instant Edit) to make the hair skeleton; its
-version 2 lists each planned chain's sheet (its area) and order (Instant Edit's exporter reads neither). A
-hair bone points along its X axis in the game and along its Y axis in Blender: ALONG_X turns one into the
+version 2 lists each planned chain's sheet (its area, or its free strand) and order (Instant Edit's exporter reads
+neither). A hair bone points along its X axis in the game and along its Y axis in Blender: ALONG_X turns one into the
 other, here (`custom_rig`) and in the exporter. A chain the user adds along a selection (`add_chain`) takes the
 next free number and hangs from j_kao; deleting one from the list (`delete_chain`) hands what hangs from it to its
 parent. Even Bones (`even_chains`) spreads a chain's joints evenly along a smooth curve through the joints the user
@@ -107,13 +108,24 @@ COUNT_RANGES = {"back": (0, 4), "ponytail": (0, 3), "left": (0, 2), "right": (0,
 # and every chain is planned again, until the rig fits or every chain has CHAIN_BONES[0] bones (user ruling: scale
 # the bones up rather than drop back chains).
 BONE_GROWTH = 1.25
-# The kinds of chain, by where the lock leaves the head and how long it is (see chain_kind); a bun chain (Bun Chains,
-# `hairbun`) holds a mass standing on the head, which follows it whole (`hairing.hair_weights`).
+# The kinds of chain, by where the lock leaves the head, how long it is and where it ends (see chain_kind); a bun
+# chain (Bun Chains, `hairbun`) holds a mass standing on the head, which follows it whole (`hairing.hair_weights`).
 KINDS = ("bangs", "side", "back", "ponytail", "bun")
 # Bangs: a root this close to straight in front (degrees around the head's axis, 0 in front)...
 BANGS_ANGLE = 45.0
 # ...and a spine no longer than this (metres).
 BANGS_LENGTH = 0.20
+# A lock rooted between STRAND_FROM and STRAND_ANGLE from the front (degrees; `hairlanes.FRONT_ANGLE` to here: front
+# hair keeps the BANGS_ANGLE rule) is bangs too, however long, when it hangs down to a tip within STRAND_ANGLE of the
+# front, no lower than STRAND_BELOW (metres) below the neck pivot (j_kubi, `strand_floor`, `hangs_as_strand`): a
+# strand framing the face that ends above the shoulders. Front hair hanging lower stays side hair: Instant Edit's
+# bangs physics has no collision shapes, so it would sink into the chest. The game's smallclothes tops lie 2 to 6 cm
+# below that floor where such strands hang (60 to 75 degrees from the front, 6 to 8 cm off the head's axis) on c0201
+# and c0101, 0.5 to 2 cm on c1101 (measured 2026-12-13); a floor 2 cm above the clavicles (j_sako, 8.5 cm below the
+# neck pivot on c0201, 11.4 on c0101) would lie inside the c0101 shoulder.
+STRAND_FROM = 50.0
+STRAND_ANGLE = 75.0
+STRAND_BELOW = 0.04
 # Side: a root this close to the front (degrees); farther round it is back hair. A tip on the other side of it moves
 # hanging hair across (plan_chain): side hair falling back over the shoulder is back hair, and back hair falling
 # forward is side hair.
@@ -126,9 +138,10 @@ PONYTAIL_LENGTH = 0.30
 PONYTAIL_ROUND = 0.01
 # The custom property on the armature object that holds the rig for exporters, as JSON: {"race": "c0801",
 # "version": 2, "chains": [{"kind": "back", "bones": ["j_ex_hair_01_a", ...], "sheet": 0, "order": 1}]}, each
-# chain's bones root to tip. Only a planned chain has "sheet" (from 0, shared by one area's chains, `hairlanes.plan`)
-# and "order" (its place among that sheet's chains, from 0, across the area; a chain the user deleted leaves a gap); a
-# chain the user added has neither. Version 1 had no "version", no sheets and no orders.
+# chain's bones root to tip. Only a planned chain has "sheet" (from 0, shared by one area's chains, or one free
+# strand's, `hairlanes.plan`) and "order" (its place among that sheet's chains, from 0, across the area; a chain the
+# user deleted leaves a gap); a chain the user added has neither. Version 1 had no "version", no sheets and no
+# orders.
 RIG_PROPERTY = "xiv_hair_rig"
 RIG_VERSION = 2
 # The hair's own bones are named BONE_PREFIX, the chain's number (01 on) and the bone's letter (a from the
@@ -304,11 +317,11 @@ class ChainPlan:
     the lock's end, where the last bone ends), and the lock's ``area`` (m²), ``whole``, ``angle`` (degrees),
     ``vertices`` (indices of the points) and ``light`` (see `Lock`). The joints lie on the spine's arc (`_arc`);
     ``middle`` ((n, 3), the joints when None) is where they would lie on the spine itself, down the middle of
-    the lock's hair. A chain of `hairlanes.plan` has the ``sheet`` it is in (from 0, one per area, the sheets
-    numbered in the order of their first chain) and its ``order`` among that sheet's chains (from 0, across the
-    area); a chain the user selects (`plan_selection`) has -1 for both. ``length`` is the spine's (metres). A chain
-    of `hairlanes` counts in ``moved`` how many of its joints and tip its check moved onto its hair, and in
-    ``lifted`` how many of those off their row; 0 for both here."""
+    the lock's hair. A chain of `hairlanes.plan` has the ``sheet`` it is in (from 0, one per area or free strand,
+    the sheets numbered in the order of their first chain) and its ``order`` among that sheet's chains (from 0,
+    across the area); a chain the user selects (`plan_selection`) has -1 for both. ``length`` is the spine's
+    (metres). A chain of `hairlanes` counts in ``moved`` how many of its joints and tip its check moved onto its
+    hair, and in ``lifted`` how many of those off their row; 0 for both here."""
 
     __slots__ = ("kind", "joints", "tip", "area", "whole", "angle", "vertices", "light", "middle", "sheet", "order",
                  "length", "moved", "lifted")
@@ -331,12 +344,29 @@ class ChainPlan:
         self.lifted = lifted
 
 
-def chain_kind(angle, length, whole):
+def strand_floor(rig):
+    """The lowest a strand framing the face ends and is still bangs (`hangs_as_strand`, `hairlanes.areas`):
+    STRAND_BELOW below ``rig``'s neck pivot (j_kubi), a height in its model space."""
+    return float(rig.by_name[hairing.NECK].head[2]) - STRAND_BELOW
+
+
+def hangs_as_strand(rig, root, tip):
+    """Whether a chain from world ``root`` to world ``tip`` on ``rig`` (`hairing.HairRig`) hangs like a strand framing
+    the face (`chain_kind`'s ``strand``): its tip lies below its root, within STRAND_ANGLE of the front and no lower
+    than `strand_floor`. A lock swept back behind the ear, or a chain drawn up over the head, doesn't."""
+    at = rig.model(tip)[2]
+    return bool(strand_floor(rig) <= at < rig.model(root)[2] and _angle(rig, tip) <= STRAND_ANGLE)
+
+
+def chain_kind(angle, length, whole, strand=False):
     """The kind of a chain whose lock leaves the head at ``angle`` (degrees around the head's vertical axis,
     0 straight in front, 180 straight behind), with a spine ``length`` (metres) long, kept ``whole`` or not
-    (WHOLE_WIDTH): bangs in front if short, side hair up to SIDE_ANGLE, then a long whole lock is a ponytail
-    and anything else back hair."""
+    (WHOLE_WIDTH): bangs in front if short, or beyond STRAND_FROM but within STRAND_ANGLE when it hangs like a strand
+    framing the face (``strand``, `hangs_as_strand`), side hair up to SIDE_ANGLE, then a long whole lock is a
+    ponytail and anything else back hair."""
     if angle <= BANGS_ANGLE and length <= BANGS_LENGTH:
+        return "bangs"
+    if STRAND_FROM < angle <= STRAND_ANGLE and strand:
         return "bangs"
     if angle <= SIDE_ANGLE:
         return "side"
@@ -429,11 +459,12 @@ def plan_chain(points, lock, rig=None, bone_length=BONE_SPACING):
     bone per ``bone_length`` (metres) of spine: its clamp(ceil(length / bone_length), CHAIN_BONES) joints are
     spread evenly by length along the spine's arc
     (`_arc`): the first on the root, the next ones one bone length further each, the last one bone length short
-    of the lock's end (the tip). With ``rig`` (`hairing.HairRig`), side hair whose tip lies behind SIDE_ANGLE is back
-    hair: it falls back over the shoulder, and as side hair it would keep a chain of its own there. Back hair hanging
-    down to a tip in front of SIDE_ANGLE is side hair: it falls forward over the shoulder. Back hair standing up (its
-    tip above its root: a bun on the crown, near the head's axis, where a 1 cm lean turns the angle round) stays back
-    hair."""
+    of the lock's end (the tip). With ``rig`` (`hairing.HairRig`), a lock rooted between STRAND_FROM and
+    STRAND_ANGLE that hangs like a strand framing the face (`hangs_as_strand`) is bangs (`chain_kind`), and side
+    hair whose tip lies behind SIDE_ANGLE is back hair: it falls back over the shoulder, and as side hair it would
+    keep a chain of its own there. Back hair hanging down to a tip in front of SIDE_ANGLE is side hair: it falls
+    forward over the shoulder. Back hair standing up (its tip above its root: a bun on the crown, near the head's
+    axis, where a 1 cm lean turns the angle round) stays back hair."""
     line = spine(points, lock)
     seg = np.linalg.norm(np.diff(line, axis=0), axis=1)
     length = float(seg.sum())
@@ -443,7 +474,7 @@ def plan_chain(points, lock, rig=None, bone_length=BONE_SPACING):
     # Only a round lock can be a ponytail (PONYTAIL_ROUND). Roundness is measured only where it decides (chain_kind's
     # last test).
     kind = chain_kind(lock.angle, length, lock.whole and lock.angle > SIDE_ANGLE and length >= PONYTAIL_LENGTH
-                      and _round(points, lock))
+                      and _round(points, lock), rig is not None and hangs_as_strand(rig, line[0], line[-1]))
     if kind == "side" and rig is not None and _angle(rig, line[-1]) > SIDE_ANGLE:
         kind = "back"
     elif kind == "back" and rig is not None and line[-1][2] < line[0][2] and _angle(rig, line[-1]) <= SIDE_ANGLE:
@@ -561,7 +592,8 @@ def plan_layout(points, tris, rig, *, cap=None, weld=None, max_bones=MAX_HAIR_BO
                 ponytail=False, counts=None):
     """(chains, made, short): the chains (`ChainPlan`, world space) of a hair skeleton for hair ``points`` (world
     space, rest pose) with triangles ``tris`` hanging from ``rig`` (`hairing.HairRig`), its cap ``cap`` off the head
-    (`hairing.cap_depth`, measured from these points when None), how many each area got ({name in AREAS: count}) and
+    (`hairing.cap_depth`, measured from these points when None), how many each area got ({name in AREAS: count}, and
+    "strands": the free strands' bangs chains, outside the counts) and
     whether the hair is short, as `hairlanes.plan` plans them: each area cut into as many lanes side by side as
     ``counts`` (`ChainCounts`) gives it, without counts as many as Detect proposes at ``spacing`` (metres, above 0);
     ``ponytail`` is Hair Type Ponytail, ``max_bones`` the budget."""
@@ -908,7 +940,8 @@ def sync_rig(context, armature_object, race):
     chain whose first bone has no such name gets the next free number. A new branch (a bone's second child
     on) starts a chain of its own: the next free number, its bones named a, b, ... down it; a branch made
     before keeps its chain. Chains keep their kinds, light flags, sheets and orders by number (`_known_kinds`,
-    `_known_light`, `_known_columns`); new ones get `chain_kind`, aren't light and are in no sheet. The hair's
+    `_known_light`, `_known_columns`); new ones get `chain_kind` (by their first bone's head, their length and their
+    last bone's tail), aren't light and are in no sheet. The hair's
     cap depth stays as stored. Returns the renamed bones as "old → new"."""
     kinds = _known_kinds(armature_object)
     light = _known_light(armature_object)
@@ -956,7 +989,8 @@ def sync_rig(context, armature_object, race):
         kind = kinds.get(number) if number not in fresh else None
         if kind is None:
             length = sum(float(np.linalg.norm(ends[name][1] - ends[name][0])) for name in old)
-            kind = chain_kind(_angle(rig, ends[old[0]][0]), length, False)
+            kind = chain_kind(_angle(rig, ends[old[0]][0]), length, False,
+                              hangs_as_strand(rig, ends[old[0]][0], ends[old[-1]][1]))
         sheet, order = columns.get(number, (-1, -1)) if number not in fresh else (-1, -1)
         result.append((kind, names, number in light and number not in fresh, sheet, order))
     result.sort(key=lambda chain: chain[1][0])
