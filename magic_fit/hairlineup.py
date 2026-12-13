@@ -16,8 +16,8 @@ without the hair's weights or armature:
   one outside, and none coming close counts as much as a bad one): sheets the game's hair cuts through the skull,
   flyaway strands and the opening for the face don't throw it. The hair is then scaled about that point and moved
   onto the head's middle. It isn't turned: it has to stand upright and face the front like the head, as imports
-  from the game, The Sims and VRChat do. Pieces of a Second Life export, as imported, face +X (Second Life's
-  forward): they're turned to the front first (`second_life_turn`).
+  from the game, The Sims and VRChat do. Unrigged pieces of a .dae export, as imported, face +X (the export's
+  forward): they're turned to the front first (`export_turn`).
 - Pushing it out (`push_out`). Hair made on another head clips where this one is fuller. Every point of the hair
   is seen from the middle of the head: from its centre for the skull and face, from the neck's axis (sideways)
   for the neck. Each direction rises by the most any point along it needs to clear the scalp by Distance, over
@@ -35,7 +35,7 @@ import math
 import numpy as np
 from mathutils.bvhtree import BVHTree
 
-from . import fitting, lineup, secondlife
+from . import fitting, lineup, pieces
 
 UP = np.array((0.0, 0.0, 1.0))
 # The middle of the head: the largest ball inside its skull whose top lies no farther straight up than this
@@ -73,7 +73,7 @@ PUSH_AROUND = 180
 # ...each rising by the most a point along it needs, over this far around it, easing out past that over about
 # PUSH_SMOOTH (m, the blur's sigma; the plateau reaches that much farther so its top keeps its height). Hair cards
 # are long triangles moved only at their corners: where the rise changes faster than over a card, a card cuts
-# through the layers it lay on. Blurred over 3.5 mm (2026-12-08), a Second Life hair (Soltera, 42,154 triangles)
+# through the layers it lay on. Blurred over 3.5 mm (2026-12-08), an exported hair of 42,154 triangles
 # came out of Push Out with 7,253 new triangle crossings (12,667 in all, from 5,821) and a shattered crown;
 # over 10 mm, 3,492, the same clearance and stretch, and nothing over 3 cm off the scalp moving.
 PUSH_SPREAD = 0.012
@@ -249,11 +249,11 @@ def turn_about_z(degrees):
     return np.array(((c, -s, 0.0), (s, c, 0.0), (0.0, 0.0, 1.0)))
 
 
-def second_life_turn(meshes):
-    """Degrees about Z that turn hair from a Second Life export to face the front (-Y, as the head does): its
-    largest prim's own front (+X, Second Life's forward) onto -Y, so -90 for an import as it came. A prim turned by
-    hand (its object turned, not applied) is turned only by what's left. 0 when no mesh is a prim."""
-    prims = [obj for obj in meshes if secondlife.is_prim(obj)]
+def export_turn(meshes):
+    """Degrees about Z that turn hair from an export of unrigged pieces to face the front (-Y, as the head does):
+    its largest prim's own front (+X, the export's forward) onto -Y, so -90 for an import as it came. A prim turned
+    by hand (its object turned, not applied) is turned only by what's left. 0 when no mesh is a prim."""
+    prims = [obj for obj in meshes if pieces.is_prim(obj)]
     if not prims:
         return 0.0
     forward = max(prims, key=lambda obj: len(obj.data.vertices)).matrix_world.col[0]
@@ -582,7 +582,7 @@ def plan(meshes, armatures, head_object, depsgraph, gap, push=True, keep=False):
     if keep:
         result.placement = Placement(1.0, np.zeros(3), 0.0)
     else:
-        turn = second_life_turn(meshes)
+        turn = export_turn(meshes)
         rotation = turn_about_z(turn)
         result.placement = place(points @ rotation.T, tris, head, gap)
         result.placement.turn, result.placement.rotation = turn, rotation

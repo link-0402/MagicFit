@@ -1,10 +1,10 @@
-"""The Line Up bench for Second Life imports: lines up one Firestorm .dae with the body of models.json through the
-operator, on the Second Life Body of models.json, and prints how the pieces sat on that body and how they sit on the
-FFXIV body after. Not a test of the repository: the exports are yours (see README.md). Run by run.ps1 -SecondLife,
-inside Blender:
+"""The Line Up bench for unrigged pieces: lines up one .dae export of unrigged pieces with the body of models.json
+through the operator, on the pieces' body file of models.json, and prints how the pieces sat on that body and how they
+sit on the FFXIV body after. Not a test of the repository: the exports are yours (see README.md). Run by run.ps1
+-Pieces, inside Blender:
 
-    secondlife.py -- <models.json> <out folder> <export .dae> [--checkout PATH] [--deps PATH] [--fit off]
-                     [--around off]
+    pieces.py -- <models.json> <out folder> <export .dae> [--checkout PATH] [--deps PATH] [--fit off]
+                 [--around off]
 
 Saves no .blend. Prints numbers only: no limits.
 """
@@ -42,7 +42,7 @@ for folder in (HERE, ARGS.deps or os.path.join(ARGS.checkout, "deps"), ARGS.chec
 
 import magic_fit  # noqa: E402
 import metrics  # noqa: E402
-from magic_fit import lineup, secondlife  # noqa: E402
+from magic_fit import lineup, pieces  # noqa: E402
 
 FINGERS = ("Thumb", "Index", "Middle", "Ring", "Pinky")
 
@@ -141,9 +141,9 @@ CAPTURED = {}
 
 
 def capture():
-    """Wrap the Second Life step to keep what it worked on: the Second Life body as loaded, its joints, and each
-    planned piece's place on it and the weights it borrowed."""
-    real_loaded, real_plan = secondlife.loaded_body, lineup.plan
+    """Wrap the pieces' step to keep what it worked on: the pieces' body as loaded, its joints, and each planned
+    piece's place on it and the weights it borrowed."""
+    real_loaded, real_plan = pieces.loaded_body, lineup.plan
 
     @contextlib.contextmanager
     def loaded_body(path):
@@ -154,7 +154,7 @@ def capture():
                 points.append(co)
                 tris.append(lineup.mesh_tris(obj) + first)
                 first += len(co)
-            CAPTURED["sl_body"] = (np.concatenate(points), np.concatenate(tris))
+            CAPTURED["piece_body"] = (np.concatenate(points), np.concatenate(tris))
             rig = picked.armature
             CAPTURED["joints"] = {bone.name: np.array(rig.matrix_world @ bone.head_local) for bone in rig.data.bones}
             yield picked
@@ -174,16 +174,16 @@ def capture():
         CAPTURED["plan"] = result
         return result
 
-    secondlife.loaded_body = loaded_body
+    pieces.loaded_body = loaded_body
     lineup.plan = plan
 
 
-def measure(obj, sl_tree, body_tree, scale):
+def measure(obj, piece_tree, body_tree, scale):
     """The piece's measures (see README.md)."""
     made = CAPTURED["made"][obj.name]
     after = world_points(obj)
     tris = lineup.mesh_tris(obj)
-    before_gap, after_gap = gaps(made, sl_tree), gaps(after, body_tree)
+    before_gap, after_gap = gaps(made, piece_tree), gaps(after, body_tree)
     change = after_gap - before_gap * scale
     materials = tri_materials(obj)
     material = np.full(len(made), -1)
@@ -200,7 +200,8 @@ def measure(obj, sl_tree, body_tree, scale):
     for name, mask in regions.items():
         if not mask.any():
             continue
-        row = {"count": int(mask.sum()), "on_sl_body": sitting(before_gap[mask]), "on_body": sitting(after_gap[mask])}
+        row = {"count": int(mask.sum()), "on_piece_body": sitting(before_gap[mask]),
+               "on_body": sitting(after_gap[mask])}
         known = mask & np.isfinite(change)
         if known.any():
             row["kept_2mm"] = float((np.abs(change[known]) <= 0.002).mean())
@@ -223,16 +224,16 @@ def show(report):
             "{:d} vertices (at most {:.2f})".format(name, piece["vertices"], s["over_2x"], s["ratio_max"],
                                                    s["rings_over_0.25"], piece["finger_vertices"], piece["finger_max"]))
         say("    {:<16} {:>6} | {:>9} {:>8} {:>8} | {:>9} {:>8} {:>8} {:>8} {:>8} | {:>7} {:>7}".format(
-            "region", "count", "SL mm", "inside", "deepest", "body mm", ">20 mm", "inside", ">1mm in", "deepest",
+            "region", "count", "made mm", "inside", "deepest", "body mm", ">20 mm", "inside", ">1mm in", "deepest",
             "kept 2", "kept 5"))
         for region, row in piece["regions"].items():
-            sl, on = row["on_sl_body"] or {}, row["on_body"] or {}
+            made, on = row["on_piece_body"] or {}, row["on_body"] or {}
 
             def cell(values, key, form):
                 return form.format(values[key]) if key in values else "-"
             say("    {:<16} {:>6d} | {:>9} {:>8} {:>8} | {:>9} {:>8} {:>8} {:>8} {:>8} | {:>7} {:>7}".format(
-                region, row["count"], cell(sl, "median_mm", "{:.1f}"), cell(sl, "inside", "{:.1%}"),
-                cell(sl, "deepest_mm", "{:.1f}"), cell(on, "median_mm", "{:.1f}"), cell(on, "over_20mm", "{:.0%}"),
+                region, row["count"], cell(made, "median_mm", "{:.1f}"), cell(made, "inside", "{:.1%}"),
+                cell(made, "deepest_mm", "{:.1f}"), cell(on, "median_mm", "{:.1f}"), cell(on, "over_20mm", "{:.0%}"),
                 cell(on, "inside", "{:.1%}"), cell(on, "inside_1mm", "{:.1%}"), cell(on, "deepest_mm", "{:.1f}"),
                 cell(row, "kept_2mm", "{:.0%}"), cell(row, "kept_5mm", "{:.0%}")))
 
@@ -240,12 +241,13 @@ def show(report):
 def main():
     with open(ARGS.models) as handle:
         data = json.load(handle)
-    setup = data["second_life"]
+    setup = data["pieces"]
     register_collada(setup["collada"])
     magic_fit.register()
     body = load_scene(data, setup)
     meshes = import_export(ARGS.export)
-    secondlife.body_setting = lambda: setup["body"]
+    # As the first file with mPelvis listed in Source Bodies (the add-on's preferences aren't there in the background).
+    pieces.body_file = lambda read=False: setup["body"]
     capture()
     for obj in bpy.context.selected_objects:
         obj.select_set(False)
@@ -269,11 +271,11 @@ def main():
     scale = CAPTURED["plan"].solution.scale
     report["scale"] = scale
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    sl_tree = metrics._tree(*CAPTURED["sl_body"])
+    piece_tree = metrics._tree(*CAPTURED["piece_body"])
     body_tree = metrics._tree(*lineup.body_surface(body, depsgraph))
     for obj in meshes:
         if obj.name in CAPTURED["made"]:
-            report["pieces"][obj.name] = measure(obj, sl_tree, body_tree, scale)
+            report["pieces"][obj.name] = measure(obj, piece_tree, body_tree, scale)
     show(report)
     name = os.path.splitext(os.path.basename(ARGS.export))[0]
     with open(os.path.join(ARGS.out, "".join(c if c.isalnum() else "_" for c in name) + ".json"), "w") as handle:

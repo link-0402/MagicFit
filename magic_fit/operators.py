@@ -17,7 +17,7 @@ from mathutils.bvhtree import BVHTree
 from mathutils.geometry import intersect_line_line, intersect_line_plane
 
 from . import (api, connecting, earring, easing, facedata, facing, fitting, goals, hairing, hairlineup, hairrig, heeling,
-               lineup, mending, moving, painting, refining, relaxing, resizing, restoring, secondlife, sizing, skirting,
+               lineup, mending, moving, painting, pieces, refining, relaxing, resizing, restoring, sizing, skirting,
                sliders, sliding, smoothing, sourcebody, squishing, straighten, tabs)
 from .cplus import rig as cplus_rig
 from .properties import COMING_MODES, SQUISH_MODES, sync_sizes
@@ -758,6 +758,10 @@ def lineup_model(context):
     return meshes, armatures
 
 
+# Unrigged pieces without a listed body to place them on (see `pieces.body_file`): in the panel, and when Line Up runs.
+NO_PIECES_BODY = "Add the body the pieces were made for to Source Bodies in Magic Fit's preferences"
+
+
 def check_lineup_ready(context):
     """Return why Line Up can't be used right now, or None when it can."""
     if context.mode != 'OBJECT':
@@ -776,14 +780,14 @@ def check_lineup_ready(context):
         return "Line up one model at a time ('{:s}' and '{:s}')".format(armatures[0].name, other.name)
     if not meshes:
         return "Select the model to line up, its meshes or armature"
-    state = secondlife.import_state(meshes)
+    state = pieces.import_state(meshes)
     if state == 'MIXED':
-        if all(secondlife.is_piece(mesh) for mesh in meshes):
-            return "Only root prims are selected: select the Second Life export's pieces"
-        return "Line up the Second Life pieces on their own, without other meshes"
-    if state == 'IMPORT' and not secondlife.body_setting():
-        return "Set the Second Life Body in Magic Fit's preferences to line up Second Life pieces"
-    # Placing the pieces on the Second Life body needs SciPy and robust-laplacian, as Weight Transfer does.
+        if all(pieces.is_piece(mesh) for mesh in meshes):
+            return "Only root prims are selected: select the export's other pieces"
+        return "Line up the unrigged pieces on their own, without other meshes"
+    if state == 'IMPORT' and not pieces.body_file():
+        return NO_PIECES_BODY
+    # Placing the pieces on their source body needs SciPy and robust-laplacian, as Weight Transfer does.
     missing = dependencies.problem() if state == 'IMPORT' else None
     if missing is not None:
         return missing
@@ -798,8 +802,8 @@ def lineup_summary(context):
     meshes, armatures = lineup_model(context)
     if not meshes:
         return None
-    if secondlife.import_state(meshes) == 'IMPORT':
-        return "{:d} Second Life pieces".format(len(secondlife.split_import(meshes)[0]))
+    if pieces.import_state(meshes) == 'IMPORT':
+        return "{:d} unrigged pieces".format(len(pieces.split_import(meshes)[0]))
     count = "{:d} meshes".format(len(meshes)) if len(meshes) > 1 else "'{:s}'".format(meshes[0].name)
     if len(armatures) > 2:
         return "{:s} of '{:s}' and {:d} copies".format(count, armatures[0].name, len(armatures) - 1)
@@ -811,8 +815,8 @@ def lineup_summary(context):
 
 
 def source_body_note(context, problem=UNREAD):
-    """The line under Line Up's Use Source Body: the listed body Line Up would fit the model around (for a Second
-    Life import, the Second Life Body), or why none; None when Line Up isn't ready. ``problem`` is what
+    """The line under Line Up's Use Source Body: the listed body Line Up would fit the model around (for unrigged
+    pieces, the source body they are placed on), or why none; None when Line Up isn't ready. ``problem`` is what
     `check_lineup_ready` gave, when the caller has it already."""
     if problem is UNREAD:
         problem = check_lineup_ready(context)
@@ -821,8 +825,8 @@ def source_body_note(context, problem=UNREAD):
     meshes, armatures = lineup_model(context)
     if not context.scene.body_fit_brush.lineup_fit_shape:
         return "Needs Fit Shape"
-    if secondlife.import_state(meshes) == 'IMPORT':
-        return "The Second Life Body"
+    if pieces.import_state(meshes) == 'IMPORT':
+        return "The source body"
     missing = easing.unavailable()
     if missing is not None:
         return missing
@@ -4778,8 +4782,8 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
         meshes, armatures = lineup_model(context)
         armature = armatures[0] if armatures else None
         started = time.perf_counter()
-        if secondlife.import_state(meshes) == 'IMPORT':
-            return self._line_up_second_life(context, body, meshes, started)
+        if pieces.import_state(meshes) == 'IMPORT':
+            return self._line_up_pieces(context, body, meshes, started)
         not_eased = easing.unavailable()
         ease_failed = False
         # Fitted around the body the clothes were made for, when one is listed. Whatever goes wrong on that route,
@@ -4862,24 +4866,31 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
                                      "names), so its rest pose was left as it was".format(armature.name))
         return {'FINISHED'}
 
-    def _line_up_second_life(self, context, body, meshes, started):
-        """Line up a Second Life import (see `secondlife.line_up`)."""
+    def _line_up_pieces(self, context, body, meshes, started):
+        """Line up an import of unrigged pieces (see `pieces.line_up`) on the first listed source body whose rig has
+        mPelvis, every listed file read first."""
+        sourcebody.refresh()
+        path = pieces.body_file(read=True)
+        if not path:
+            self.report({'ERROR'}, NO_PIECES_BODY)
+            return {'CANCELLED'}
         try:
-            done = secondlife.line_up(context, meshes, body, self.stretch, self.fit_shape, around=self.use_source_body)
-        except (secondlife.SecondLifeError, lineup.LineUpError) as error:
+            done = pieces.line_up(context, meshes, body, self.stretch, self.fit_shape, around=self.use_source_body,
+                                  path=path)
+        except (pieces.PiecesError, lineup.LineUpError) as error:
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
         count = len(done.placed) + len(done.failed)
-        around = (done.around, "the Second Life Body") if done.around else None
-        what = "{:d} Second Life pieces".format(count)
+        around = (done.around, "the source body") if done.around else None
+        what = "{:d} unrigged pieces".format(count)
         if done.turn:
-            what += " (turned {:.0f}° to fit the Second Life Body)".format(done.turn)
+            what += " (turned {:.0f}° to fit the source body)".format(done.turn)
         self._report_lined_up(done.plan, what, body, started, around)
         if done.joined:
             self.report({'INFO'}, "Put together where their edges meet: {:s}".format(
                 ", ".join("{:s} and {:s}".format(*pair) for pair in done.joined)))
         if done.not_around:
-            self.report({'WARNING'}, "Not fitted around the Second Life Body: {:s}".format(done.not_around))
+            self.report({'WARNING'}, "Not fitted around the source body: {:s}".format(done.not_around))
         if done.failed:
             self.report({'WARNING'}, "Not placed, put at the torso: {:s}".format(", ".join(done.failed)))
         if done.copies:
@@ -5004,7 +5015,8 @@ class MAGIC_FIT_OT_line_up_hair(bpy.types.Operator):
         details = ["already on it, so left in place" if keep else
                    "{:.0f} % of its size".format(100.0 * result.placement.scale)]
         if abs(result.placement.turn) >= 0.5:
-            details.append("turned {:.0f}° to face the front (a Second Life export)".format(result.placement.turn))
+            details.append("turned {:.0f}° to face the front (an export of pieces facing +X)".format(
+                result.placement.turn))
         push = result.push
         if push is not None:
             if push.count:

@@ -28,10 +28,10 @@ at the repository root (ignored by git). `models.example.json` shows the layout:
   which counts as a miss.
 - `bodies`: the body files the source rows read, as the preferences list them (`file`, and `mesh`: the
   body mesh's name in the file, or empty to have it picked). `rigs`: a folder of outfits for `-Matches`.
-- `second_life` (optional, for `-SecondLife`): `body` the Second Life body file (the Second Life Body of the
-  preferences), `exports` a folder of Firestorm `.dae` exports, `collada` the folder of the Collada Support
-  extension (its wheels and module are loaded from there), `keys` shape keys of the scene's body set to 1
-  (their drivers removed, unmuted).
+- `pieces` (optional, for `-Pieces`): `body` the body file the pieces were made for (as Source Bodies in the
+  preferences would list it), `exports` a folder of `.dae` exports of unrigged pieces, `collada` the folder
+  of the Collada Support extension (its wheels and module are loaded from there), `keys` shape keys of the
+  scene's body set to 1 (their drivers removed, unmuted).
 
 `bench_data/lineup/baseline/after_<model>_<stretch>_<fit>.npy` (optional) holds a kept Line Up result. The
 bench prints how far its own result before the pass is from it: within 0.02 mm means Line Up itself hasn't
@@ -47,7 +47,7 @@ predates the seam closing, so "the field is X mm from the kept array" includes i
 .\tools\lineup_bench\run.ps1 -Only first,second -Stretch
 .\tools\lineup_bench\run.ps1 -Checkout <worktree>
 .\tools\lineup_bench\run.ps1 -Matches
-.\tools\lineup_bench\run.ps1 -SecondLife -Only Brielle
+.\tools\lineup_bench\run.ps1 -Pieces -Only Dress
 ```
 
 Each model runs in its own Blender, with Fit Shape off and then on (Stretch Limbs off), then, with a
@@ -60,11 +60,11 @@ count, the body file of `bodies` its joints match (with the worst joint's distan
 whether Line Up would use it or why not (a top or a bottom, or a rig without joints of its own), then how
 many matched each file.
 
-`-SecondLife` runs `secondlife.py` instead, once per `.dae` under `second_life.exports` (`-Only`: those whose
-file name contains one of the words), each in its own Blender: it imports the export, sets the Second Life
-Body and lines the pieces up through the operator with Fit Shape on (`-NoFit`: off; `-NoAround`: on, without
-carrying the pieces from the Second Life Body). Per planned piece it
-prints, by region (all, each material, below the hips, the chest front), the gap to the Second Life body as
+`-Pieces` runs `pieces.py` instead, once per `.dae` under `pieces.exports` (`-Only`: those whose file name
+contains one of the words), each in its own Blender: it imports the export, takes `pieces.body` as the body
+file and lines the pieces up through the operator with Fit Shape on (`-NoFit`: off; `-NoAround`: on, without
+carrying the pieces from that body). Per planned piece it
+prints, by region (all, each material, below the hips, the chest front), the gap to the pieces' body as
 the piece was made and to the scene's body after (median, share over 20 mm, share inside, inside by over
 1 mm, deepest), how much of it kept its gap within 2 and 5 mm (scaled), the structure numbers and the
 vertices with finger weights. Numbers only, no limits; a piece not planned (left out as a copy, or put at

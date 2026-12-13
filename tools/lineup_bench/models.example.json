@@ -7,9 +7,9 @@
     {"file": "C:/path/to/another base body.blend", "mesh": "Body Mesh"}
   ],
   "rigs": "C:/path/to/a folder of outfits",
-  "second_life": {
-    "body": "C:/path/to/a Second Life body devkit.blend",
-    "exports": "C:/path/to/a folder of Firestorm .dae exports",
+  "pieces": {
+    "body": "C:/path/to/the body devkit the pieces were made for.blend",
+    "exports": "C:/path/to/a folder of .dae exports of unrigged pieces",
     "collada": "C:/Users/you/AppData/Roaming/Blender Foundation/Blender/5.2/extensions/blender_org/collada_support",
     "keys": ["a shape key of the body to set to 1", "another"]
   },

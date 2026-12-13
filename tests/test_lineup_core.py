@@ -92,7 +92,7 @@ def test_classify():
         len(cases), wrong if wrong else "all right"))
 
 
-def test_second_life_names():
+def test_piece_rig_names():
     names = ["mPelvis", "mTorso", "mChest", "mNeck", "mHead", "mCollarLeft", "mShoulderLeft", "mElbowLeft",
              "mWristLeft", "mHipLeft", "mKneeLeft", "mAnkleLeft", "L_UPPER_ARM"]
     parents = {"mPelvis": None, "mTorso": "mPelvis", "mChest": "mTorso", "mNeck": "mChest", "mHead": "mNeck",
@@ -100,14 +100,14 @@ def test_second_life_names():
                "mWristLeft": "mElbowLeft", "mHipLeft": "mPelvis", "mKneeLeft": "mHipLeft",
                "mAnkleLeft": "mKneeLeft", "L_UPPER_ARM": "mShoulderLeft"}
     parts = lineup.bone_parts(names, parents)
-    check(parts["mCollarLeft"] == "clavicle_l", "Second Life: mCollar is the clavicle")
-    check(parts["mShoulderLeft"] == "upperarm_l", "Second Life: mShoulder is the upper arm")
+    check(parts["mCollarLeft"] == "clavicle_l", "mPelvis rig: mCollar is the clavicle")
+    check(parts["mShoulderLeft"] == "upperarm_l", "mPelvis rig: mShoulder is the upper arm")
     check(parts["mElbowLeft"] == "forearm_l" and parts["mHipLeft"] == "thigh_l",
-          "Second Life: mElbow is the forearm, mHip the thigh")
+          "mPelvis rig: mElbow is the forearm, mHip the thigh")
     handles = dict(parents, LEFT_HANDLE="mChest", L_HAND="mWristLeft")
     parts = lineup.bone_parts(list(handles), handles)
     check(parts["LEFT_HANDLE"] == "torso" and parts["L_HAND"] == "hand_l",
-          "Second Life: an attachment handle on the chest is not a hand ({:s})".format(parts["LEFT_HANDLE"]))
+          "mPelvis rig: an attachment handle on the chest is not a hand ({:s})".format(parts["LEFT_HANDLE"]))
     no_collar = {name: parent for name, parent in parents.items() if name != "mCollarLeft"}
     no_collar["mShoulderLeft"] = "mChest"
     parts = lineup.bone_parts(list(no_collar), no_collar)
@@ -1980,14 +1980,14 @@ def test_hair_without_push():
     settings.lineup_distance = 0.002
 
 
-def test_hair_second_life():
-    """A Second Life export's hair faces +X as imported (a prim: the mesh fills the -0.5..0.5 cube, the object
-    carries its size): it's turned to face the front. Turned by hand (the object, not applied), it isn't turned
-    again."""
+def test_hair_export_turn():
+    """Hair from an export of unrigged pieces faces +X as imported (a prim: the mesh fills the -0.5..0.5 cube, the
+    object carries its size): it's turned to face the front. Turned by hand (the object, not applied), it isn't
+    turned again."""
     made = fixture.hair_parts()[0]
     for turned_by_hand in (False, True):
         head_object, hair, _part, _rig = hair_scene()
-        # Facing +X: turned +90 degrees about Z, as Second Life's forward is.
+        # Facing +X: turned +90 degrees about Z, as the export's forward is.
         points = fixture.world_positions(hair) @ hairlineup.turn_about_z(90.0).T
         low, high = points.min(axis=0), points.max(axis=0)
         middle, size = 0.5 * (low + high), high - low
@@ -1996,16 +1996,16 @@ def test_hair_second_life():
         hair.matrix_world = Matrix.Translation(middle) @ Matrix.Diagonal((*size, 1.0))
         if turned_by_hand:
             hair.matrix_world = Matrix.Rotation(math.radians(-90.0), 4, 'Z') @ hair.matrix_world
-        check(abs(hairlineup.second_life_turn([hair]) - (0.0 if turned_by_hand else -90.0)) < 1e-4,
-              "hair: a Second Life prim {:s} turned {:.0f} degrees".format(
-                  "turned by hand is" if turned_by_hand else "is", hairlineup.second_life_turn([hair])))
+        check(abs(hairlineup.export_turn([hair]) - (0.0 if turned_by_hand else -90.0)) < 1e-4,
+              "hair: an exported prim {:s} turned {:.0f} degrees".format(
+                  "turned by hand is" if turned_by_hand else "is", hairlineup.export_turn([hair])))
         result = bpy.ops.magic_fit.line_up_hair(push_out=False)
         off = np.linalg.norm(fixture.world_positions(hair) - made, axis=1)
         check(result == {'FINISHED'} and np.median(off) < 0.003,
-              "hair: a Second Life prim{:s} lands where it was made ({:s} off)".format(
+              "hair: an exported prim{:s} lands where it was made ({:s} off)".format(
                   " turned by hand" if turned_by_hand else "", mm(np.median(off))))
     head_object, hair, _part, _rig = hair_scene()
-    check(hairlineup.second_life_turn([hair]) == 0.0, "hair: hair that isn't a Second Life prim isn't turned")
+    check(hairlineup.export_turn([hair]) == 0.0, "hair: hair that isn't an exported prim isn't turned")
 
 
 def test_hair_readiness():

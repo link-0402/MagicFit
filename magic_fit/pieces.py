@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Line Up for Second Life pieces: Firestorm's .dae exports, without rigging.
+"""Line Up for unrigged pieces: a .dae export whose pieces each fill the -0.5..0.5 cube and sit at one point.
 
-Firestorm exports each prim's mesh filling the -0.5..0.5 cube; the Collada importer gives the object the prim's
+Such an export holds each prim's mesh filling the -0.5..0.5 cube; the Collada importer gives the object the prim's
 scale and a location that every piece of the export shares. So each piece has its true size, but not its place on
-the body, nor always its turn (see TURNS). Line Up loads the Second Life body the clothes were made for (an eBody
-devkit, set in the add-on's preferences), puts the pieces on it by turning them together about Z and moving each
-(pieces that meet at their edges as one, see SEAM_GAP), and then lines that body up with the FFXIV body, the pieces
-along with it (see `line_up`).
+the body, nor always its turn (see TURNS). Line Up loads the body the clothes were made for (the first of the
+preferences' Source Bodies whose rig has mPelvis, see `body_file`), puts the pieces on it by turning them together
+about Z and moving each (pieces that meet at their edges as one, see SEAM_GAP), and then lines that body up with the
+FFXIV body, the pieces along with it (see `line_up`).
 """
 
 import os
@@ -28,7 +28,7 @@ ROOT_SIZE = 0.10
 ROOT_VERTICES = 100
 SAME_SPOT = 0.001
 
-# Placing a piece (`place`), measured on 11 Firestorm exports and an eBody devkit (2026-11-16): the piece's
+# Placing a piece (`place`), measured on 11 exports and a body devkit (2026-11-16): the piece's
 # centre tried on a grid of this step (m) over the body, scored by this many of its points, the best
 # CANDIDATES (each this far from the others) then moved onto the skin by point-to-plane steps with more.
 GRID_STEP = 0.06
@@ -43,39 +43,39 @@ TRIM = 0.6
 CAP = 0.05
 INSIDE_WEIGHT = 2.0
 # A piece is placed when its median gap is at most MAX_GAP and at most MAX_INSIDE of its points are over 5 mm
-# inside the body. From 11 Firestorm exports on the eBody (2026-11-16): loose cardigans and a hood 22-28 mm,
+# inside the body. From 11 exports on that devkit's body (2026-11-16): loose cardigans and a hood 22-28 mm,
 # layered skirts' under layers up to 33 % inside; demo signs 206-507 mm, a hidden cylinder 32 mm, heeled
-# boots on flat feet 38-40 % and hair (the eBody has no head) 36-42 % inside. How much better the best place
+# boots on flat feet 38-40 % and hair (the body has no head) 36-42 % inside. How much better the best place
 # scored than the next did not tell them apart: layers and straps slide along legs and hips (1.0-1.9 times).
 MAX_GAP = 0.030
 MAX_INSIDE = 0.35
 INSIDE = 0.005
-# Nor may it reach farther than this (m) past the body's bounds: the Lumi exports' 2.45 m helper hugs the legs
-# with rings but reaches 1.2-1.4 m past the feet. A hood rises 28-29 cm over the eBody, which has no head.
+# Nor may it reach farther than this (m) past the body's bounds: a 2.45 m helper in some exports hugs the legs
+# with rings but reaches 1.2-1.4 m past the feet. A hood rises 28-29 cm over the body, which has no head.
 MAX_OUTSIDE = 0.35
 
-# The body in the Second Life Body file: a mesh this tall (m) bent by a rig with mPelvis; its feet: meshes
+# The body in the source body file: a mesh this tall (m) bent by a rig with mPelvis; its feet: meshes
 # of that rig smaller than FEET_SIZE whose bounds come within FEET_REACH of its lowest point.
 BODY_HEIGHT = (1.0, 2.5)
-FEET_SIZE = 0.5  # the eBody's flat feet: 0.27 m; its unplaced nails and raised feet: 0.7-1.0 m
+FEET_SIZE = 0.5  # the devkit's flat feet: 0.27 m; its unplaced nails and raised feet: 0.7-1.0 m
 FEET_REACH = 0.05
 
 
-class SecondLifeError(Exception):
+class PiecesError(Exception):
     pass
 
 
 def is_piece(obj):
-    """Whether ``obj`` can be a piece of a Second Life import: a mesh without vertex groups, Armature modifier
-    or armature parent. A prim as Firestorm exports it, or prims joined into one (Ctrl+J), which Line Up then
-    moves as one piece."""
+    """Whether ``obj`` can be a piece of an import of unrigged pieces: a mesh without vertex groups, Armature
+    modifier or armature parent. A prim as the export holds it, or prims joined into one (Ctrl+J), which Line Up
+    then moves as one piece."""
     return (obj.type == 'MESH' and not obj.vertex_groups and
             not any(m.type == 'ARMATURE' for m in obj.modifiers) and
             not (obj.parent is not None and obj.parent.type == 'ARMATURE'))
 
 
 def is_prim(obj):
-    """Whether ``obj`` is a piece of a Firestorm export as imported: a mesh without vertex groups or Armature
+    """Whether ``obj`` is a piece of such an export as imported: a mesh without vertex groups or Armature
     modifier, filling the -0.5..0.5 cube."""
     if obj.type != 'MESH' or obj.vertex_groups or any(m.type == 'ARMATURE' for m in obj.modifiers):
         return False
@@ -83,7 +83,7 @@ def is_prim(obj):
 
 
 def _fills_unit_cube(obj):
-    """Whether the mesh of ``obj`` fills the -0.5..0.5 cube, as Second Life stores every piece."""
+    """Whether the mesh of ``obj`` fills the -0.5..0.5 cube, as the export holds every piece."""
     if not len(obj.data.vertices):
         return False
     corners = np.array([tuple(corner) for corner in obj.bound_box])
@@ -140,10 +140,10 @@ def _is_root(obj, prims, spots):
 
 def import_state(meshes):
     """'IMPORT' when every mesh is a piece (`is_piece`) and some aren't root prims, as long as one is a prim or
-    the Second Life Body is set (pieces joined into one aren't prims, nor is any mesh without weights); else
-    'MIXED' when some mesh is a prim, else 'NONE'."""
+    a body for them is listed (`body_file`; pieces joined into one aren't prims, nor is any mesh without weights);
+    else 'MIXED' when some mesh is a prim, else 'NONE'."""
     pieces = bool(meshes) and all(is_piece(obj) for obj in meshes)
-    if not any(is_prim(obj) for obj in meshes) and not (pieces and body_setting()):
+    if not any(is_prim(obj) for obj in meshes) and not (pieces and body_file()):
         return 'NONE'
     # A piece that isn't small is no root: asked first, no piece's spot is read (`_spot` reads the vertices of pieces
     # with modifiers: 15 of 20,000 vertices took 19 ms).
@@ -161,11 +161,11 @@ def split_import(meshes):
 
 
 # A piece with as many vertices and faces as another piece of the import that is at least COPY_SIZE times as large on
-# every axis is a smaller copy of it, not part of the garment. The Brielle Dress's export (2026-12-06) holds the dress, a
-# copy of it at 0.29 times its size, and a band 0.6 m wide with two copies at 0.36: Line Up put the small dress on the
-# back of the hips and the small bands on a thigh, and Fit Shape moved the dress by up to 21.6 mm to fit them. Pieces of
-# one garment that share a mesh do so at about one size: in 34 exports, mirrored boots and layered copies at 1.0x,
-# storm skirt layers at 1.27x, hair in two sizes at 1.38x.
+# every axis is a smaller copy of it, not part of the garment. A dress's export (2026-12-06) holds the dress, a copy of
+# it at 0.29 times its size, and a band 0.6 m wide with two copies at 0.36: Line Up put the small dress on the back of
+# the hips and the small bands on a thigh, and Fit Shape moved the dress by up to 21.6 mm to fit them. Pieces of one
+# garment that share a mesh do so at about one size: in 34 exports, mirrored boots and layered copies at 1.0x, a
+# layered skirt's layers at 1.27x, hair in two sizes at 1.38x.
 COPY_SIZE = 2.0
 
 
@@ -192,18 +192,25 @@ def bake(obj):
 
 
 # -----------------------------------------------------------------------------
-# The Second Life body
+# The body the pieces were made for
 
-def body_setting():
-    """The Second Life Body file set in the add-on's preferences ('' when none, or when the add-on isn't enabled
-    as such: in the tests)."""
-    addon = bpy.context.preferences.addons.get(__package__)
-    path = getattr(getattr(addon, "preferences", None), "second_life_body", "") if addon is not None else ""
-    return bpy.path.abspath(path) if path else ""
+def body_file(read=False):
+    """The body file Line Up places unrigged pieces on: the absolute path of the first entry of the preferences'
+    Source Bodies (`sourcebody.listed`, in the list's order) whose body, as last read, is bent by a rig with mPelvis;
+    '' when none. An entry not read at its file's current version counts too, unless ``read`` (the panel can't load
+    files; Line Up reads them when it runs, `sourcebody.refresh`). Never loads a file: the panel asks on every
+    redraw."""
+    for item in sourcebody.listed():
+        if item.found is None:
+            if not read:
+                return item.path
+        elif not item.found.error and "mPelvis" in item.found.joints:
+            return item.path
+    return ""
 
 
 @dataclass
-class SecondLifeBody:
+class PiecesBody:
     body: object
     feet: list = field(default_factory=list)
     armature: object = None
@@ -228,9 +235,9 @@ def _rig_of(obj):
 
 
 def pick_body(objects, name="the file"):
-    """The Second Life body among ``objects``: of the meshes bent by a rig with mPelvis, as tall as a person and
-    not filling the unit cube, the one with the most vertices on the rig that bends the most meshes; and its
-    feet (see FEET_SIZE). Raises SecondLifeError without one."""
+    """The body for unrigged pieces among ``objects``: of the meshes bent by a rig with mPelvis, as tall as a person
+    and not filling the unit cube, the one with the most vertices on the rig that bends the most meshes; and its
+    feet (see FEET_SIZE). Raises PiecesError without one."""
     meshes = [obj for obj in objects if obj is not None and obj.type == 'MESH' and len(obj.data.vertices) and
               not _fills_unit_cube(obj)]
     candidates = []
@@ -242,8 +249,8 @@ def pick_body(objects, name="the file"):
         if BODY_HEIGHT[0] <= high[2] - low[2] <= BODY_HEIGHT[1]:
             candidates.append(obj)
     if not candidates:
-        raise SecondLifeError("No Second Life body in '{:s}': it needs a mesh bent by an armature with "
-                              "mPelvis".format(name))
+        raise PiecesError("No body for unrigged pieces in '{:s}': it needs a mesh bent by an armature with "
+                          "mPelvis".format(name))
     # A devkit's main rig bends the most meshes (body, feet, nails...); a stand-in for cloth simulation has a
     # rig of its own.
     bent = {}
@@ -261,24 +268,24 @@ def pick_body(objects, name="the file"):
         low, high = _world_box(obj)
         if (high - low).max() < FEET_SIZE and np.linalg.norm(lowest - np.clip(lowest, low, high)) <= FEET_REACH:
             feet.append(obj)
-    return SecondLifeBody(body, feet, rig)
+    return PiecesBody(body, feet, rig)
 
 
 @contextmanager
 def loaded_body(path):
-    """The Second Life body of the .blend ``path`` (a SecondLifeBody), appended for the time of the ``with``
+    """The body for unrigged pieces of the .blend ``path`` (a PiecesBody), appended for the time of the ``with``
     block at its rest pose, hidden, and removed again after, with everything else the file brought."""
     if not path or not os.path.isfile(path):
-        raise SecondLifeError("The Second Life Body file '{:s}' doesn't exist".format(path))
+        raise PiecesError("The source body file '{:s}' doesn't exist".format(path))
     before = {item.as_pointer() for item in bpy.data.all_ids}
     try:
-        collection = bpy.data.collections.new("Second Life Body")
+        collection = bpy.data.collections.new("Source Body")
         bpy.context.scene.collection.children.link(collection)
         try:
             with bpy.data.libraries.load(path, link=False) as (source, loaded):
                 loaded.objects = list(source.objects)
         except OSError:
-            raise SecondLifeError("The Second Life Body file '{:s}' isn't a .blend file".format(path)) from None
+            raise PiecesError("The source body file '{:s}' isn't a .blend file".format(path)) from None
         objects = [obj for obj in loaded.objects if obj is not None]
         for obj in objects:
             collection.objects.link(obj)
@@ -286,8 +293,6 @@ def loaded_body(path):
             obj.hide_set(True)
         bpy.context.view_layer.update()  # their matrices, under their parents
         picked = pick_body(objects, os.path.basename(path))
-        feet = ", ".join("'{:s}'".format(obj.name) for obj in picked.feet) or "none"
-        _described[(path, os.path.getmtime(path))] = "Body '{:s}', feet {:s}".format(picked.body.name, feet)
         picked.armature.data.pose_position = 'REST'
         bpy.context.view_layer.update()
         yield picked
@@ -296,31 +301,6 @@ def loaded_body(path):
         added = [item for item in bpy.data.all_ids if item.as_pointer() not in before]
         if added:
             bpy.data.batch_remove(added)
-
-
-_described = {}
-
-
-def described(path):
-    """What `describe` found in the file at its current version, or None before it looked (UI drawing can't
-    load data)."""
-    if not path or not os.path.isfile(path):
-        return describe(path)
-    return _described.get((path, os.path.getmtime(path)))
-
-
-def describe(path):
-    """What the Second Life Body file holds, in a few words (once per file version)."""
-    if not path or not os.path.isfile(path):
-        return "The Second Life Body file '{:s}' doesn't exist".format(path)
-    key = (path, os.path.getmtime(path))
-    if key not in _described:
-        try:
-            with loaded_body(path):
-                pass  # it notes what it found
-        except SecondLifeError as error:
-            _described[key] = str(error)
-    return _described[key]
 
 
 # -----------------------------------------------------------------------------
@@ -357,7 +337,7 @@ class Placement:
 # Pieces of one import are one garment (`choose_together`): its centre is where most of it lands (the median of
 # the placed pieces' best spots, weighted by their vertices). A placed piece moves to another of its spots that
 # passes the limits and costs under CLEAR times its best only when that spot is over FAR closer to that centre.
-# The storm skirt's layers fit the hips and the chest 30 cm above nearly alike (9 of 15 land on the hips);
+# A layered skirt's layers fit the hips and the chest 30 cm above nearly alike (9 of 15 land on the hips);
 # a strap fitting either leg keeps its best side, both being about as far from the centre.
 CLEAR = 2.0
 FAR = 0.15
@@ -484,15 +464,15 @@ def place(points, body_points, body_normals, seed=0):
     return best
 
 
-# Firestorm writes each prim's node with its scale only, not how the prim was turned where it was worn, so a piece
-# comes in as its maker uploaded it. Most face Second Life's forward (+X), as the eBody does, but the Roxy Skirt's and
-# Sweater's pieces (2026-12-08) came in a quarter turn off: placed by moving only, the skirt hung 27 mm off the eBody
+# The export writes each prim's node with its scale only, not how the prim was turned where it was worn, so a piece
+# comes in as its maker uploaded it. Most face the export's forward (+X), as the devkit's body does, but a skirt's and a
+# sweater's pieces (2026-12-08) came in a quarter turn off: placed by moving only, the skirt hung 27 mm off the body
 # (4.6 mm turned), and Line Up carried it to the FFXIV body a quarter turn off. So an import is placed at each of TURNS
 # (degrees about Z) and keeps the turn its pieces fit best at (their costs weighted by vertices), 0 unless another costs
-# under 1 / TURN_CLEAR as much. Of 83 Firestorm exports on the eBody, 7 cost 8-51 times less at 90 (Roxy Skirt and
-# Sweater, Liasu Jeans and Top, kelsi capris and panties, Cheeky Distress Shorts); the others at most 2.3 times less at
-# any turn (a snake around the chest; every garment under 1.8). A quarter turn either way can tie (the Liasu Top: 90 and
-# -90 within 1 %), so the front of a turned top may face back. Trying four turns placed the storm skirt's 15 pieces 9 s
+# under 1 / TURN_CLEAR as much. Of 83 exports on that body, 7 cost 8-51 times less at 90 (that skirt and sweater, a pair
+# of jeans and its top, capris and panties of one maker, a pair of shorts); the others at most 2.3 times less at any
+# turn (a snake around the chest; every garment under 1.8). A quarter turn either way can tie (that top: 90 and -90
+# within 1 %), so the front of a turned top may face back. Trying four turns placed a layered skirt's 15 pieces 9 s
 # slower (its Line Up with Stretch Limbs and Fit Shape: 59 to 68 s).
 TURNS = (0.0, 90.0, -90.0, 180.0)
 TURN_CLEAR = 4.0
@@ -536,7 +516,7 @@ def torso_centre(joints):
 
 
 def twin_name(name):
-    """The other side's name of a Second Life bone (mHipLeft, L_UPPER_LEG, LEFT_PEC...), or None."""
+    """The other side's name of a bone of the pieces' body (mHipLeft, L_UPPER_LEG, LEFT_PEC...), or None."""
     for left, right in (("Left", "Right"), ("LEFT", "RIGHT"), ("left", "right")):
         if left in name:
             return name.replace(left, right)
@@ -557,13 +537,13 @@ def twin_name(name):
 
 # Where a piece spans both legs (a dress's front and back between the thighs), the nearest body point switches
 # from one leg to the other between two rows of its vertices, and Line Up pulled that row apart by the difference
-# of the legs' moves: on a dress (2026-11-22) up to 9.4 times as long, 87 mm at the hem, the eBody's legs
+# of the legs' moves: on a dress (2026-11-22) up to 9.4 times as long, 87 mm at the hem, the devkit body's legs
 # converging about 5 degrees and the FFXIV body's hanging straight. So the share each left group has of it and its
 # right twin is smoothed over the piece's surface (coincident vertices welded) over about SIDE_BLEND (m), keeping
 # their sum: the hem's opening spreads over the panel. A piece only on one side (a boot, a glove, each trouser
-# leg away from the crotch) keeps its weights. On 7 eBody exports, 12 cm beat 8 cm with Fit Shape on (two storm
-# skirt layers got worse at 8 cm and not at 12) and on the dress; boot pieces crossing the middle went from up
-# to 185 times as long to under 4 at either width.
+# leg away from the crotch) keeps its weights. On 7 exports for that body, 12 cm beat 8 cm with Fit Shape on (two
+# layers of a layered skirt got worse at 8 cm and not at 12) and on the dress; boot pieces crossing the middle went
+# from up to 185 times as long to under 4 at either width.
 SIDE_BLEND = 0.12
 WELD = 1e-5
 
@@ -662,16 +642,16 @@ def borrow_groups(piece, body_points, body_groups):
 # -----------------------------------------------------------------------------
 # Pieces that meet at their edges
 
-# Firestorm's exports lose where each piece was worn (every piece comes in centred on one spot), and Line Up placed each
-# piece on its own, so pieces of one garment parted at their seams: the Isla Jump's strap stood off the top (2026-12-11).
-# But where two pieces meet, the file still tells how: after one move, one piece's open border lies on the other's. Such
-# pieces are put together first and placed as one (`seams`, `seam_groups`). Measured on 96 Firestorm exports (2026-12-11,
-# borders welded at WELD; a piece's "share": its border points within SEAM_GAP of the other's border; "whole": the lesser
-# of the two pieces' vertices within SEAM_GAP of the other's): seams of a garment 178 to 1,160 border points, shares
-# 58-100 % (the Isla Jump's top and strap 58/59 %), whole 0-20 %, moves up to 439 mm (the Africka Boots' soles); hair
-# layers and duplicate variants whole 48-100 % (Moon hair 52-94 %, the Magika Admire 58 % with shares of 52 %, DOUX
-# 66-100 %, the Magika Liv 51 %, a bodysuit's layer 48 %); pieces that only touch here and there shares under 50 %
-# (Distress Shorts 15/7 %, Moon hair layers 47/48 % with whole 41 %, Magika Ashley 35 %).
+# These exports lose where each piece was worn (every piece comes in centred on one spot), and Line Up placed each piece
+# on its own, so pieces of one garment parted at their seams: a jumpsuit's strap stood off its top (2026-12-11). But
+# where two pieces meet, the file still tells how: after one move, one piece's open border lies on the other's. Such
+# pieces are put together first and placed as one (`seams`, `seam_groups`). Measured on 96 exports (2026-12-11, borders
+# welded at WELD; a piece's "share": its border points within SEAM_GAP of the other's border; "whole": the lesser of the
+# two pieces' vertices within SEAM_GAP of the other's): seams of a garment 178 to 1,160 border points, shares 58-100 %
+# (that jumpsuit's top and strap 58/59 %), whole 0-20 %, moves up to 439 mm (a pair of boots' soles); hair layers and
+# duplicate variants whole 48-100 % (one hair 52-94 %, a hair of 10 pieces 58 % with shares of 52 %, another 66-100 %,
+# another 51 %, a bodysuit's layer 48 %); pieces that only touch here and there shares under 50 % (a pair of shorts
+# 15/7 %, the first hair's layers 47/48 % with whole 41 %, another hair 35 %).
 SEAM_GAP = 0.0005
 SEAM_POINTS = 8
 SEAM_SHARE = 0.5
@@ -684,10 +664,10 @@ MIRROR_MARGIN = 0.2
 # The move is voted for (`_voted`): SEAM_VOTERS border points of the piece with the shorter border, each difference to
 # the other's border binned SEAM_BIN (m) wide, the SEAM_PEAKS fullest bins tried on SEAM_SAMPLE of its border points,
 # and on all of them only when a share reaches SEAM_SHARE * SEAM_LIKELY there; whole is counted on SEAM_CHECK points.
-# Over the 96 exports this took at most 2.3 s (the DOUX Yeji hair's 11 pieces), 1.1 s for the Magika Admire hair's 10
-# of up to 54,542 vertices. Sliding the border onto the other's from a few starts instead (translation-only ICP) found
-# other seams with each sample size, and 10 s for the Admire: it stopped 7 mm short of the Isla Jump's two halves, 4 %
-# of their borders on each other where 90 % meet. Within a group, a pair whose move disagrees with the others' by over
+# Over the 96 exports this took at most 2.3 s (a hair's 11 pieces), 1.1 s for the hair of 10 pieces of up to 54,542
+# vertices. Sliding the border onto the other's from a few starts instead (translation-only ICP) found other seams with
+# each sample size, and 10 s for that hair: it stopped 7 mm short of the jumpsuit's two halves, 4 % of their borders on
+# each other where 90 % meet. Within a group, a pair whose move disagrees with the others' by over
 # SEAM_AGREE (m) is left out.
 SEAM_VOTERS = 16
 SEAM_BIN = 0.004
@@ -700,7 +680,7 @@ SEAM_AGREE = 0.001
 
 def _border(points, tris):
     """(the open border's points, every point) of the triangles ``tris`` of ``points``, points on one spot (within
-    WELD: Second Life splits its meshes along UV seams) taken once."""
+    WELD: the exports split their meshes along UV seams) taken once."""
     key = np.round(np.asarray(points, dtype=np.float64) / WELD).astype(np.int64)
     _keys, first, weld = np.unique(key, axis=0, return_index=True, return_inverse=True)
     weld = weld.ravel()
@@ -792,7 +772,7 @@ def _seams(points, tris):
         return flipped
 
     # A piece that is another one again (as many points and border points, all on the other's) is searched as that
-    # one: hair exports hold several (four pairs among the Magika Admire's ten pieces).
+    # one: hair exports hold several (four pairs among the ten pieces of the hair above).
     same = list(range(len(borders)))
     for k, border in enumerate(borders):
         same[k] = next((other for other in range(k) if same[other] == other and border is not None and
@@ -809,7 +789,7 @@ def _seams(points, tris):
                 a, b = (q, p) if len(borders[q][0]) < len(borders[p][0]) else (p, q)
                 move, count = _seam(borders[a], borders[b])
                 # Copies and layers lie on each other: much of each piece on the other. Of pieces that meet, the
-                # smaller can lie much on the larger (the Yoonon Top's: 48 %, the larger's 13 % on it), so the lesser
+                # smaller can lie much on the larger (a top's: 48 %, the larger's 13 % on it), so the lesser
                 # share counts.
                 if move is not None and min(whole(a, b, move), whole(b, a, -move)) >= COPY_SHARE:
                     move = None
@@ -921,26 +901,27 @@ def seam_groups(sizes, pairs, matched=None):
     return groups, _agree(moves, pairs)
 
 
-# Pieces put together stay together while they are placed (every pair of vertices that met within 0.5 mm on the Second
-# Life body), but Line Up then moves each piece on its own (`lineup.plan`, `even_sides`, `lineup.ease` per mesh, the
-# carry), and they part again in places. Measured on 12 Firestorm exports (2026-12-11): medians about 0, p90 up to 4 mm,
-# the worst pairs 1.5-6.6 mm apart (the Isla Jump's halves 5.3 mm, the Africka Boots' soles 6.6, Artic Boots 5.9, Future
-# shorts 5.9, Valeria 4.9); with Fit Shape off `lineup.plan` alone opened them 1.6-6.1 mm, with it on mostly the ease
-# (Estreal: 0.008 mm after the carry, 4.85 after the ease), the Africka soles the carry (`sourcebody.carry`); each
-# piece's sides evened out and eased on its own, likely. So after Line Up the vertices that met are put back together
-# at their middle (`close_seams`), and each piece's vertices around move along smoothly (`spread_seam`), none from
-# SEAM_SPREAD (m) along the surface on. On those exports, with Fit Shape on and off, the vertices that met end
-# 0.0000 mm apart and the edges around keep 0.78-1.32 times their length, but where the closing moves of seam vertices
-# a few mm apart differ by 1-3 mm (the Estreal jumpsuit 0.86-1.38, the kelsi panties 0.73-1.94); reaching out 10 or
-# 20 times the largest move instead changed none of it, nor did cotangent weights (2026-12-11).
+# Pieces put together stay together while they are placed (every pair of vertices that met within 0.5 mm on the body
+# the pieces were made for), but Line Up then moves each piece on its own (`lineup.plan`, `even_sides`, `lineup.ease`
+# per mesh, the carry), and they part again in places. Measured on 12 exports (2026-12-11): medians about 0, p90 up to
+# 4 mm, the worst pairs 1.5-6.6 mm apart (a jumpsuit's halves 5.3 mm, a pair of boots' soles 6.6, other boots 5.9, a
+# pair of shorts 5.9, a dress 4.9); with Fit Shape off `lineup.plan` alone opened them 1.6-6.1 mm, with it on mostly
+# the ease (another jumpsuit: 0.008 mm after the carry, 4.85 after the ease), those soles the carry
+# (`sourcebody.carry`); each piece's sides evened out and eased on its own, likely. So after Line Up the vertices that
+# met are put back together at their middle (`close_seams`), and each piece's vertices around move along smoothly
+# (`spread_seam`), none from SEAM_SPREAD (m) along the surface on. On those exports, with Fit Shape on and off, the
+# vertices that met end 0.0000 mm apart and the edges around keep 0.78-1.32 times their length, but where the closing
+# moves of seam vertices a few mm apart differ by 1-3 mm (the second jumpsuit 0.86-1.38, a pair of panties
+# 0.73-1.94); reaching out 10 or 20 times the largest move instead changed none of it, nor did cotangent weights
+# (2026-12-11).
 SEAM_SPREAD = 0.02
 
 
 def seam_vertices(points, pairs):
     """For each pair (i, j, move) of pieces put together (``points``: each one's world points, put together): (i,
     vertices of i, j, vertices of j), two vertices that are each other's nearest in the other piece and lie within
-    SEAM_GAP. (Each vertex with every one within SEAM_GAP, a seam where one piece lies on the other, as the Blues
-    Panty's two layers, chains its vertices into one, and closing it pulls them all to one point.)"""
+    SEAM_GAP. (Each vertex with every one within SEAM_GAP, a seam where one piece lies on the other, as a pair of
+    panties' two layers, chains its vertices into one, and closing it pulls them all to one point.)"""
     from .robust_transfer import dependencies
     dependencies.add_dll_directories()
     from scipy.spatial import cKDTree
@@ -977,7 +958,7 @@ def spread_seam(points, tris, seam, moves, reach):
     (a row each): harmonic over its surface (coincident vertices welded, each edge weighted 1 / length^2), so the
     vertices around follow smoothly, none from ``reach`` (m, along the surface) away from the seam on, nor those of
     parts the seam isn't on. (Taking the move of the nearest seam vertex instead, neighbours took different ones:
-    edges up to 4.5 times as long on 13 Firestorm exports.)"""
+    edges up to 4.5 times as long on 13 exports.)"""
     from .robust_transfer import dependencies
     dependencies.add_dll_directories()
     import scipy.sparse as sparse
@@ -1066,13 +1047,13 @@ def joined_names(pieces, pairs, same):
 
 
 @dataclass
-class SecondLifeResult:
-    """What `line_up` did: the names of the pieces it ``placed`` on the Second Life body, those that ``failed``
-    (put at its torso), the root prims it ``skipped``, and Line Up's ``plan``. ``around``: the Second Life body's
-    name when the pieces were carried from it to the body by shape; else ``not_around`` says why not ("" when it
-    wasn't asked for). ``copies``: (name, name of the larger piece) of the pieces left as they were because they are
-    smaller copies of another (see COPY_SIZE). ``turn``: degrees about Z the pieces were turned to fit the Second Life
-    body (see TURNS). ``joined``: (name, name) of the pieces put together where their edges meet (see SEAM_GAP)."""
+class PiecesResult:
+    """What `line_up` did: the names of the pieces it ``placed`` on the source body, those that ``failed`` (put at
+    its torso), the root prims it ``skipped``, and Line Up's ``plan``. ``around``: the source body's name when the
+    pieces were carried from it to the body by shape; else ``not_around`` says why not ("" when it wasn't asked
+    for). ``copies``: (name, name of the larger piece) of the pieces left as they were because they are smaller
+    copies of another (see COPY_SIZE). ``turn``: degrees about Z the pieces were turned to fit the source body (see
+    TURNS). ``joined``: (name, name) of the pieces put together where their edges meet (see SEAM_GAP)."""
     placed: list
     failed: list
     skipped: list
@@ -1107,8 +1088,8 @@ def _surface(objects):
 
 
 def _plan(pieces, loaded, body, depsgraph, stretch, fit, around):
-    """Line Up's Plan for the placed ``pieces`` on the Second Life body ``loaded``, and the Second Life body's name
-    when they were carried from it by shape (`plan_around`), else "" and why not ("" when not asked for)."""
+    """Line Up's Plan for the placed ``pieces`` on the source body ``loaded``, and the source body's name when they
+    were carried from it by shape (`plan_around`), else "" and why not ("" when not asked for)."""
     if fit and around:
         try:
             return plan_around(pieces, loaded, body, depsgraph, stretch), loaded.body.name, ""
@@ -1121,22 +1102,22 @@ def _plan(pieces, loaded, body, depsgraph, stretch, fit, around):
     return lineup.plan(pieces, loaded.armature, body, depsgraph, stretch=stretch, fit=fit), "", why
 
 
-# Carried by shape, cloth keeps its gap to the Second Life body, also where it lay inside it: the Brielle Dress's
-# bodice lay up to 10 mm inside the eBody's bust (22 % of it inside, 2026-12-06), and carried, 15 % of it ended inside
-# the FFXIV body. So cloth inside the body, or closer to it than OUT, is pushed out along the skin's normal to OUT.
+# Carried by shape, cloth keeps its gap to the source body, also where it lay inside it: a dress's bodice lay up to
+# 10 mm inside the devkit body's bust (22 % of it inside, 2026-12-06), and carried, 15 % of it ended inside the FFXIV
+# body. So cloth inside the body, or closer to it than OUT, is pushed out along the skin's normal to OUT.
 # The push of a point is given whole to the cloth within LAYERS of it (the layers over it: a lining 2 mm under the outer
 # panel stays under it) and fades out from there to SPREAD, so the cloth around comes along smoothly. It goes the way
 # of the pushes around (their normals, weighted by push and fade), not along each point's own nearest normal: those
 # turn 25-75° between neighbours where the nearest skin changes sides, and edges 1-5 mm long stretched up to 30x on
-# the Arctic boots (2026-12-06). Where the pushes around disagree, the point moves less. No push is over DEEPEST,
+# a pair of boots (2026-12-06). Where the pushes around disagree, the point moves less. No push is over DEEPEST,
 # the width of the fade, so the cloth around a push tilts by 45° at most.
 OUT = 0.001
 LAYERS = 0.005
 SPREAD = 0.02
 DEEPEST = SPREAD - LAYERS
 # Pushed points spread to the cloth around in batches: one sparse matrix of a 300,000-vertex hair ran out of memory.
-# The batches run in THREADS threads. Hair is dense: the Magika Admire hair (436,336 vertices, on the eBody's hips
-# since it has no head) had 114,582 points to push with 2.8 billion pairs within SPREAD, and took 363 s with
+# The batches run in THREADS threads. Hair is dense: a hair of 436,336 vertices (on the devkit body's hips,
+# since that body has no head) had 114,582 points to push with 2.8 billion pairs within SPREAD, and took 363 s with
 # np.add.at; with each spot once (half its vertices share one), sparse products and 8 threads, 11 s (1 thread: 65 s).
 # The process's peak working set: 0.94 GB before; with batches of 1,024 in 8 threads 5.8 GB, of 32 0.89 GB.
 BATCH = 32
@@ -1202,12 +1183,12 @@ def push_out(points, body_points, body_tris):
 
 
 def plan_around(pieces, loaded, body, depsgraph, stretch):
-    """Line Up's Plan for the placed ``pieces``, fitted around the Second Life body as the route with a source body
-    does (`sourcebody.fit`): planned together with that body, then carried from it to ``body`` by Resize's by-shape
-    field, pushed out of the body (`push_out`) and eased, so they keep the room they had on it. Fit Shape alone aims
-    every piece at the skin: a dress that sat 4 mm off the eBody's thighs ended 32 mm off the FFXIV body's, and 8 % of
-    it inside (2026-12-06). Raises when the route can't be taken (sourcebody.Refused: the bodies can't be matched by
-    shape)."""
+    """Line Up's Plan for the placed ``pieces``, fitted around the source body ``loaded`` as the route with a source
+    body does for rigged clothes (`sourcebody.fit`): planned together with that body, then carried from it to ``body``
+    by Resize's by-shape field, pushed out of the body (`push_out`) and eased, so they keep the room they had on it.
+    Fit Shape alone aims every piece at the skin: a dress that sat 4 mm off the devkit body's thighs ended 32 mm off
+    the FFXIV body's, and 8 % of it inside (2026-12-06). Raises when the route can't be taken (sourcebody.Refused:
+    the bodies can't be matched by shape)."""
     result = lineup.plan(pieces, loaded.armature, body, depsgraph, stretch=stretch, fit=True, reference=loaded.body)
     carried = sourcebody.carry(result, body, depsgraph, loaded.body.name)
     carried = push_out(carried, *lineup.body_surface(body, depsgraph))
@@ -1216,19 +1197,22 @@ def plan_around(pieces, loaded, body, depsgraph, stretch):
     return result
 
 
-def line_up(context, meshes, body, stretch, fit, around=True):
-    """Line up the Second Life import ``meshes`` with ``body``: the pieces put on the Second Life body, those that
-    meet at their edges put together first (`seams`), all turned together (`place_import`) and each piece, or pieces
-    put together, moved; then that body lined up with ``body`` and the pieces along with it (`lineup.plan`); with
-    ``fit`` and ``around``, the pieces carried from that body to ``body`` by shape (`plan_around`; when that can't be
-    done, lined up as without it), and the edges put together closed again (`close_seams`). Root prims and smaller
-    copies of other pieces (`smaller_copies`) stay as they are; pieces put together that can't be placed as one are
-    placed each on its own, and pieces that can't be placed go to the torso and move with it. Returns a
-    SecondLifeResult; raises SecondLifeError or lineup.LineUpError, leaving the pieces as they were."""
+def line_up(context, meshes, body, stretch, fit, around=True, path=None):
+    """Line up the import of unrigged pieces ``meshes`` with ``body``: the pieces put on the source body of the file
+    ``path`` (by default `body_file`'s, read), those that meet at their edges put together first (`seams`), all turned
+    together (`place_import`) and each piece, or pieces put together, moved; then that body lined up with ``body`` and
+    the pieces along with it (`lineup.plan`); with ``fit`` and ``around``, the pieces carried from that body to
+    ``body`` by shape (`plan_around`; when that can't be done, lined up as without it), and the edges put together
+    closed again (`close_seams`). Root prims and smaller copies of other pieces (`smaller_copies`) stay as they are;
+    pieces put together that can't be placed as one are placed each on its own, and pieces that can't be placed go
+    to the torso and move with it. Returns a PiecesResult; raises PiecesError or lineup.LineUpError, leaving the
+    pieces as they were."""
     from .robust_transfer import dependencies
     problem = dependencies.problem()  # placing pieces needs SciPy, evening sides robust-laplacian too
     if problem is not None:
-        raise SecondLifeError(problem)
+        raise PiecesError(problem)
+    if path is None:
+        path = body_file(read=True)
     pieces, roots = split_import(meshes)
     copies = smaller_copies(pieces)
     pieces = [obj for obj in pieces if obj not in copies]
@@ -1242,7 +1226,7 @@ def line_up(context, meshes, body, stretch, fit, around=True):
             # what was added since).
             obj.data = obj.data.copy()
     try:
-        with loaded_body(body_setting()) as loaded:
+        with loaded_body(path) as loaded:
             for obj in pieces:
                 bake(obj)
             # Pieces that meet at their edges are put together, and placed as one.
@@ -1328,8 +1312,8 @@ def line_up(context, meshes, body, stretch, fit, around=True):
     finally:
         for obj in pieces:
             obj.vertex_groups.clear()
-    result.armature = None  # the Second Life rig is gone; its rest pose never moves
-    return SecondLifeResult([obj.name for obj in placed], [obj.name for obj in failed],
+    result.armature = None  # the source body's rig is gone; its rest pose never moves
+    return PiecesResult([obj.name for obj in placed], [obj.name for obj in failed],
                             [obj.name for obj in roots], result, around_name, not_around,
                             [(obj.name, larger.name) for obj, larger in copies.items()], turn,
                             joined_names(pieces, joined, same))

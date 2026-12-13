@@ -401,7 +401,7 @@ def test_plan_reference_unweighted():
 
 
 def test_plan_reference_changes_the_fit():
-    # That a plan without a reference is today's plan is held by the Line Up and Second Life tests, which this
+    # That a plan without a reference is today's plan is held by the Line Up and unrigged pieces tests, which this
     # task runs unchanged. Here: the plan has no trace of a reference without one, and differs with one.
     path, _made, _faces = body_file()
     _model, _armature, _markers, _weights, plain, _none = planned(path, reference=False)

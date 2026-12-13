@@ -82,7 +82,7 @@ CP_BONES = {
     "hip": "{Side}UpLeg", "knee": "{Side}Leg", "ankle": "{Side}Foot", "toe": "{Side}ToeBase",
     "clavicle": "{Side}Shoulder", "shoulder": "{Side}Arm", "elbow": "{Side}ForeArm", "wrist": "{Side}Hand",
 }
-SL_BONES = {
+PIECE_BONES = {
     "hips": "mPelvis", "spine_b": "mTorso", "spine_c": "mChest", "neck": "mNeck", "head": "mHead",
     "hip": "mHip{Side}", "knee": "mKnee{Side}", "ankle": "mAnkle{Side}", "toe": "mFoot{Side}",
     "clavicle": "mCollar{Side}", "shoulder": "mShoulder{Side}", "elbow": "mElbow{Side}", "wrist": "mWrist{Side}",
@@ -422,9 +422,9 @@ def build_body(fingers=False):
 VRC_JOINTS = dict(scale=0.85, leg_scale=1.12, arm_angle=0.0)
 BIPED_JOINTS = dict(scale=1.1, leg_scale=0.95, arm_angle=70.0, turn=90.0)
 ANON_JOINTS = dict(scale=1.2, leg_scale=1.0, arm_angle=30.0, feet=False)
-SL_JOINTS = dict(scale=1.1, leg_scale=1.05, arm_angle=45.0, turn=90.0)  # faces +X, like the eBody
-# Garment pieces cut from the Second Life body: the vertex groups each covers.
-SL_REGIONS = {
+PIECE_JOINTS = dict(scale=1.1, leg_scale=1.05, arm_angle=45.0, turn=90.0)  # faces +X, like a real devkit's body
+# Garment pieces cut from the pieces' body: the vertex groups each covers.
+PIECE_REGIONS = {
     "top": ("mTorso", "mChest", "mCollarLeft", "mCollarRight", "mShoulderLeft", "mShoulderRight"),
     "skirt": ("mPelvis", "mHipLeft", "mHipRight"),
     "boot_l": ("mKneeLeft", "mAnkleLeft", "mFootLeft"),
@@ -432,10 +432,11 @@ SL_REGIONS = {
 }
 
 
-def build_second_life_body(legs_in=0.0):
-    """A Second Life body like the eBody: "SL Body", bent by "SL Rig" with Second Life's bone names; with
-    ``legs_in`` (degrees), its legs turned that much towards the middle about the hips, as the eBody's are."""
-    joints = model_joints(**SL_JOINTS)
+def build_piece_body(legs_in=0.0):
+    """A body that unrigged pieces are made for, like a real devkit's: "Piece Body", bent by "Piece Rig" with bone
+    names like mPelvis and mHipLeft; with ``legs_in`` (degrees), its legs turned that much towards the middle about
+    the hips, as that devkit body's are."""
+    joints = model_joints(**PIECE_JOINTS)
     if legs_in:
         for side in ("l", "r"):
             hip = np.asarray(joints["hip_" + side], dtype=np.float64)
@@ -446,27 +447,28 @@ def build_second_life_body(legs_in=0.0):
             for name in ("knee", "ankle", "toe"):
                 key = name + "_" + side
                 joints[key] = hip + _turn(np.asarray(joints[key]) - hip, np.array((1.0, 0.0, 0.0)), sign * legs_in)
-    vertices, faces, weights, _markers = build_humanoid(joints, SL_BONES)
+    vertices, faces, weights, _markers = build_humanoid(joints, PIECE_BONES)
     # Tube legs are mirror images of one another, so a boot would fit either: bulge each shin out at the
     # outer ankle, as real ankles do.
     vertices = np.array(vertices, dtype=np.float64)
     for side, sign in (("l", 1.0), ("r", -1.0)):
         axis = joints["ankle_" + side]
         for index, weight in enumerate(weights):
-            if weight.get(sided(SL_BONES["knee"], side), 0.0) <= 0.5:
+            if weight.get(sided(PIECE_BONES["knee"], side), 0.0) <= 0.5:
                 continue
             out = (vertices[index, 1] - axis[1]) * sign
             if out > 0.0:
                 height = np.exp(-((vertices[index, 2] - axis[2] - 0.1) / 0.06) ** 2)
                 vertices[index, 1] += sign * out * 0.4 * height
-    body = mesh_object("SL Body", vertices, faces, weights)
-    rig = armature_object("SL Rig", joints, SL_BONES, bone_list(joints, SL_BONES))
+    body = mesh_object("Piece Body", vertices, faces, weights)
+    rig = armature_object("Piece Rig", joints, PIECE_BONES, bone_list(joints, PIECE_BONES))
     body.modifiers.new("Armature", 'ARMATURE').object = rig
     return body, rig, joints
 
 
 def _prim(name, points, faces, at):
-    """A prim as Firestorm exports it: the mesh fills the -0.5..0.5 cube, the object scales it to its size."""
+    """A prim as a .dae export of unrigged pieces holds it: the mesh fills the -0.5..0.5 cube, the object scales it
+    to its size."""
     low, high = points.min(axis=0), points.max(axis=0)
     obj = mesh_object(name, (points - (low + high) / 2.0) / (high - low), faces, [])
     obj.scale = tuple(high - low)
@@ -512,7 +514,7 @@ def halves_from(body, name, groups, shared, out=0.003, axis=1, turn=0.0):
     the plane across ``axis`` through their middle (the body faces +X: by default y, a left and a right half, "<name>
     Left" and "<name> Right"; axis 0: "<name> Front" and "<name> Back"). Each half keeps every vertex of its faces, so
     the two share those along the cut, ``out`` (m) out along their normals, turned ``turn`` degrees about Z (as a
-    maker may upload a piece), and is a prim at the point ``shared``, as Firestorm centres every piece on one spot.
+    maker may upload a piece), and is a prim at the point ``shared``, as the export centres every piece on one spot.
     Returns (prim, the half's true centre, its vertices' indices in ``body``) each."""
     mesh = body.data
     co = np.empty(len(mesh.vertices) * 3)
@@ -598,7 +600,7 @@ def box_prim(name, size, shared):
 
 
 def dress_prim(joints, shared, out=0.004, step=0.01):
-    """A tube dress around both legs of a Second Life body with ``joints`` (facing +X), from just under the hips to
+    """A tube dress around both legs of a pieces' body with ``joints`` (facing +X), from just under the hips to
     a little under the knees, ``out`` (m) off the thighs and shins, with flat panels across the gap between the
     legs in front and behind, rings and points about ``step`` apart, as a prim at ``shared``. Returns (prim, its
     true centre)."""
@@ -638,12 +640,12 @@ def dress_prim(joints, shared, out=0.004, step=0.01):
     return _prim("Dress", points, faces, shared)
 
 
-def write_second_life_blend(path, legs_in=0.0):
-    """Save a stand-in for the eBody devkit to ``path``: "SL Body" bent by "SL Rig" (legs ``legs_in`` degrees in,
-    see `build_second_life_body`), feet "SL Feet" under it, a 40 m decoy bent by the rig and two stray prims; then
-    remove them from the open file."""
-    body, rig, joints = build_second_life_body(legs_in)
-    feet = box_prim("SL Feet", (0.3, 0.3, 0.06), (0.05, 0.0, 0.03))
+def write_piece_body_blend(path, legs_in=0.0):
+    """Save a stand-in for a real body devkit of unrigged pieces to ``path``: "Piece Body" bent by "Piece Rig" (legs
+    ``legs_in`` degrees in, see `build_piece_body`), feet "Piece Feet" under it, a 40 m decoy bent by the rig and two
+    stray prims; then remove them from the open file."""
+    body, rig, joints = build_piece_body(legs_in)
+    feet = box_prim("Piece Feet", (0.3, 0.3, 0.06), (0.05, 0.0, 0.03))
     feet.data.transform(feet.matrix_world)
     feet.matrix_world = feet.matrix_world.Identity(4)
     decoy = box_prim("Decoy", (40.0, 1.0, 40.0), (0.0, 0.0, 0.0))
@@ -666,7 +668,7 @@ def write_second_life_blend(path, legs_in=0.0):
     rigged.vertex_groups.new(name="mPelvis").add(list(range(len(co))), 1.0, 'REPLACE')
     rigged.modifiers.new("Armature", 'ARMATURE').object = rig
     # Like the devkit's Marvelous Designer stand-in: a body with more vertices on a rig of its own.
-    other_rig = armature_object("Other Rig", joints, SL_BONES, bone_list(joints, SL_BONES))
+    other_rig = armature_object("Other Rig", joints, PIECE_BONES, bone_list(joints, PIECE_BONES))
     stand_in = mesh_object("Stand-in", co, [], [{"mPelvis": 1.0}] * len(co))
     stand_in.modifiers.new("Armature", 'ARMATURE').object = other_rig
     objects = [body, rig, feet, decoy, nails, rigged, other_rig, stand_in] + strays
@@ -775,8 +777,8 @@ def build_on_base(lift=0.0, offset=(0.0, 0.0, 0.0), turn=0.0, thickness=JACKET_T
 
 
 def root_prim(at=(0.0, 0.0, 0.0)):
-    """The root prim of a Firestorm export: a 2 cm cube at the origin."""
-    return box_prim("SL Root", (0.02, 0.02, 0.02), at)
+    """The root prim of an export of unrigged pieces: a 2 cm cube at the origin."""
+    return box_prim("Piece Root", (0.02, 0.02, 0.02), at)
 
 
 def build_vrc(fingers=None):

@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import hair  # noqa: E402
 import magic_fit  # noqa: E402
-from magic_fit import earring, facing, hairing, hairrig, operators, secondlife  # noqa: E402
+from magic_fit import earring, facing, hairing, hairrig, operators, pieces  # noqa: E402
 from magic_fit.robust_transfer import dependencies  # noqa: E402
 
 FAILURES = []
@@ -250,10 +250,10 @@ def test_face_pose_missing_animation():
 
 
 # -----------------------------------------------------------------------------
-# Line Up of a Second Life import
+# Line Up of an import of unrigged pieces
 
-def test_second_life_needs_scipy():
-    # Without SciPy and robust-laplacian, Line Up says so for a Second Life import instead of failing on import.
+def test_pieces_need_scipy():
+    # Without SciPy and robust-laplacian, Line Up says so for unrigged pieces instead of failing on import.
     hair.clear_scene()
     body = bpy.data.objects.new("Body", bpy.data.meshes.new("Body"))
     bpy.context.scene.collection.objects.link(body)
@@ -263,17 +263,17 @@ def test_second_life_needs_scipy():
     bpy.context.scene.collection.objects.link(piece)
     message = "Needs SciPy and robust-laplacian, included for Blender 5.2 on Windows"
     with Patched((operators, "lineup_model", lambda _context: ([piece], [])),
-                 (secondlife, "import_state", lambda _meshes: 'IMPORT'),
-                 (secondlife, "body_setting", lambda: "body.blend")):
+                 (pieces, "import_state", lambda _meshes: 'IMPORT'),
+                 (pieces, "body_file", lambda read=False: "body.blend")):
         with Patched((dependencies, "problem", lambda: message)):
             missing = operators.check_lineup_ready(bpy.context)
         with Patched((dependencies, "problem", lambda: None)):
             ready = operators.check_lineup_ready(bpy.context)
     with Patched((dependencies, "problem", lambda: message)):
         other = operators.check_lineup_ready(bpy.context)
-    check(missing == message, "second life: Line Up says what's missing ({!r})".format(missing))
-    check(ready is None, "second life: ready with them ({!r})".format(ready))
-    check(other != message, "second life: other models don't need them ({!r})".format(other))
+    check(missing == message, "pieces: Line Up says what's missing ({!r})".format(missing))
+    check(ready is None, "pieces: ready with them ({!r})".format(ready))
+    check(other != message, "pieces: other models don't need them ({!r})".format(other))
     bpy.context.scene.magic_fit.target = None
 
 
@@ -404,7 +404,7 @@ def main():
         # The reload last: the modules imported above are the old ones after it.
         for test in (test_try_another_reports, test_try_another_error, test_add_chain_keeps_rig_race,
                      test_earring_failure_changes_nothing, test_face_pose_missing_animation,
-                     test_second_life_needs_scipy, test_posed_armature, test_reload_order):
+                     test_pieces_need_scipy, test_posed_armature, test_reload_order):
             print("==", test.__name__)
             try:
                 test()
