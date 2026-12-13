@@ -4936,8 +4936,8 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
         count = len(done.placed) + len(done.failed)
         around = (done.around, "the source body") if done.around else None
         what = "{:d} unrigged pieces".format(count)
-        if done.turn:
-            what += " (turned {:.0f}° to fit the source body)".format(done.turn)
+        if done.extra_turn:
+            what += " (turned {:.0f}° to fit the source body)".format(done.extra_turn)
         self._report_lined_up(done.plan, what, body, started, around)
         if done.joined:
             self.report({'INFO'}, "Put together where their edges meet: {:s}".format(

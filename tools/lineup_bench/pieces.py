@@ -143,7 +143,7 @@ CAPTURED = {}
 def capture():
     """Wrap the pieces' step to keep what it worked on: the pieces' body as loaded, its joints, and each planned
     piece's place on it and the weights it borrowed."""
-    real_loaded, real_plan = pieces.loaded_body, lineup.plan
+    real_loaded, real_plan, real_line_up = pieces.loaded_body, lineup.plan, pieces.line_up
 
     @contextlib.contextmanager
     def loaded_body(path):
@@ -157,6 +157,7 @@ def capture():
             CAPTURED["piece_body"] = (np.concatenate(points), np.concatenate(tris))
             rig = picked.armature
             CAPTURED["joints"] = {bone.name: np.array(rig.matrix_world @ bone.head_local) for bone in rig.data.bones}
+            CAPTURED["forward"] = pieces.body_forward(lineup.armature_rig(rig)[2])
             yield picked
 
     def plan(meshes, *args, **kwargs):
@@ -174,8 +175,14 @@ def capture():
         CAPTURED["plan"] = result
         return result
 
+    def line_up(*args, **kwargs):
+        result = real_line_up(*args, **kwargs)
+        CAPTURED["turns"] = (result.turn, result.extra_turn)
+        return result
+
     pieces.loaded_body = loaded_body
     lineup.plan = plan
+    pieces.line_up = line_up
 
 
 def measure(obj, piece_tree, body_tree, scale):
@@ -195,7 +202,8 @@ def measure(obj, piece_tree, body_tree, scale):
     if "mHipLeft" in joints and "mNeck" in joints:
         hip, neck = joints["mHipLeft"][2], joints["mNeck"][2]
         regions["below the hips"] = made[:, 2] < hip + 0.03
-        regions["chest front"] = (made[:, 2] > (hip + neck) / 2.0) & (made[:, 0] > joints.get("mChest", made.mean(0))[0])
+        chest = joints.get("mChest", made.mean(0))
+        regions["chest front"] = (made[:, 2] > (hip + neck) / 2.0) & ((made - chest) @ CAPTURED["forward"] > 0.0)
     out = {"vertices": len(made), "regions": {}}
     for name, mask in regions.items():
         if not mask.any():
@@ -217,7 +225,8 @@ def measure(obj, piece_tree, body_tree, scale):
 
 def show(report):
     say("")
-    say("{:s}: {:.1f} s, scale {:.3f}".format(os.path.basename(ARGS.export), report["seconds"], report["scale"]))
+    say("{:s}: {:.1f} s, scale {:.3f}, turned {:.0f}° ({:.0f}° past facing the body's way)".format(
+        os.path.basename(ARGS.export), report["seconds"], report["scale"], report["turn"], report["extra_turn"]))
     for name, piece in report["pieces"].items():
         s = piece["structure"]
         say("  {:s} ({:d} vertices): edges over 2x {:d}, worst edge {:.2f}, uneven patches {:d}; finger weights on "
@@ -270,6 +279,7 @@ def main():
         return 1
     scale = CAPTURED["plan"].solution.scale
     report["scale"] = scale
+    report["turn"], report["extra_turn"] = CAPTURED["turns"]
     depsgraph = bpy.context.evaluated_depsgraph_get()
     piece_tree = metrics._tree(*CAPTURED["piece_body"])
     body_tree = metrics._tree(*lineup.body_surface(body, depsgraph))

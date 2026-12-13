@@ -63,7 +63,8 @@ many matched each file.
 `-Pieces` runs `pieces.py` instead, once per `.dae` under `pieces.exports` (`-Only`: those whose file name
 contains one of the words), each in its own Blender: it imports the export, takes `pieces.body` as the body
 file and lines the pieces up through the operator with Fit Shape on (`-NoFit`: off; `-NoAround`: on, without
-carrying the pieces from that body). Per planned piece it
+carrying the pieces from that body). It prints the turn the pieces took and how far past facing that body's
+way (`turn`, `extra_turn` in the JSON), and per planned piece it
 prints, by region (all, each material, below the hips, the chest front), the gap to the pieces' body as
 the piece was made and to the scene's body after (median, share over 20 mm, share inside, inside by over
 1 mm, deepest), how much of it kept its gap within 2 and 5 mm (scaled), the structure numbers and the

@@ -640,14 +640,19 @@ def dress_prim(joints, shared, out=0.004, step=0.01):
     return _prim("Dress", points, faces, shared)
 
 
-def write_piece_body_blend(path, legs_in=0.0):
+def write_piece_body_blend(path, legs_in=0.0, turn=0.0):
     """Save a stand-in for a real body devkit of unrigged pieces to ``path``: "Piece Body" bent by "Piece Rig" (legs
     ``legs_in`` degrees in, see `build_piece_body`), feet "Piece Feet" under it, a 40 m decoy bent by the rig and two
-    stray prims; then remove them from the open file."""
+    stray prims; then remove them from the open file. With ``turn``, the body, its rig and feet are turned that many
+    degrees about Z (as objects), as a devkit whose body faces -Y instead of +X."""
     body, rig, joints = build_piece_body(legs_in)
     feet = box_prim("Piece Feet", (0.3, 0.3, 0.06), (0.05, 0.0, 0.03))
     feet.data.transform(feet.matrix_world)
     feet.matrix_world = feet.matrix_world.Identity(4)
+    if turn:
+        for obj in (body, rig, feet):
+            obj.matrix_world = obj.matrix_world.Rotation(math.radians(turn), 4, 'Z') @ obj.matrix_world
+        bpy.context.view_layer.update()
     decoy = box_prim("Decoy", (40.0, 1.0, 40.0), (0.0, 0.0, 0.0))
     decoy.data.transform(decoy.matrix_world)
     decoy.matrix_world = decoy.matrix_world.Identity(4)

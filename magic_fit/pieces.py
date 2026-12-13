@@ -10,6 +10,7 @@ about Z and moving each (pieces that meet at their edges as one, see SEAM_GAP), 
 FFXIV body, the pieces along with it (see `line_up`).
 """
 
+import itertools
 import os
 import traceback
 from contextlib import contextmanager
@@ -154,19 +155,32 @@ def import_state(meshes):
 
 
 def split_import(meshes):
-    """(pieces, root prims) of an import's prims."""
+    """(pieces, root prims and meshes without vertices) of an import's prims. A mesh without vertices has nowhere to
+    be placed, and is left as it is like a root prim."""
     spots = {}
+    empty = [obj for obj in meshes if not len(obj.data.vertices)]
+    meshes = [obj for obj in meshes if obj not in empty]
     roots = [obj for obj in meshes if _is_root(obj, meshes, spots)]
-    return [obj for obj in meshes if obj not in roots], roots
+    return [obj for obj in meshes if obj not in roots], roots + empty
 
 
 # A piece with as many vertices and faces as another piece of the import that is at least COPY_SIZE times as large on
-# every axis is a smaller copy of it, not part of the garment. A dress's export (2026-12-06) holds the dress, a copy of
-# it at 0.29 times its size, and a band 0.6 m wide with two copies at 0.36: Line Up put the small dress on the back of
-# the hips and the small bands on a thigh, and Fit Shape moved the dress by up to 21.6 mm to fit them. Pieces of one
-# garment that share a mesh do so at about one size: in 34 exports, mirrored boots and layered copies at 1.0x, a
-# layered skirt's layers at 1.27x, hair in two sizes at 1.38x.
+# each side of its bounds (shortest to shortest, longest to longest) is a smaller copy of it, not part of the garment.
+# A dress's export (2026-12-06) holds the dress, a copy of it at 0.29 times its size, and a band 0.6 m wide with two
+# copies at 0.36: Line Up put the small dress on the back of the hips and the small bands on a thigh, and Fit Shape
+# moved the dress by up to 21.6 mm to fit them. Pieces of one garment that share a mesh do so at about one size: in 34
+# exports, mirrored boots and layered copies at 1.0x, a layered skirt's layers at 1.27x, hair in two sizes at 1.38x.
+# But every box prim has the same 24 vertices and 6 faces, so by counts alone a buckle would pass for a copy of a
+# demo's board, and two meshes collapsed to a point for copies of each other (0 >= 2 * 0). So a copy also has no
+# collapsed side (none under COPY_FLAT m), is scaled evenly (its sides' ratios to the other's within COPY_ALIKE of each
+# other: the copies in that export were at 0.29 and 0.36 on every side; the tests' pull of 13 x 57 x 114 mm against
+# their board of 0.47 x 0.7 x 1.0 m is at 8.8 to 36), and has the other's shape: its vertices, each in its bounds from
+# 0 to 1, within COPY_SHAPE of the other's in the same order, with its axes swapped and mirrored any way (a copy may be
+# turned or mirrored).
 COPY_SIZE = 2.0
+COPY_FLAT = 1e-6
+COPY_ALIKE = 1.25
+COPY_SHAPE = 1e-2
 
 
 def smaller_copies(pieces):
@@ -174,20 +188,44 @@ def smaller_copies(pieces):
     shapes = []
     for obj in pieces:
         low, high = _world_box(obj) if len(obj.data.vertices) else (np.zeros(3), np.zeros(3))
-        shapes.append((len(obj.data.vertices), len(obj.data.polygons), np.sort(high - low)))
+        shapes.append((len(obj.data.vertices), len(obj.data.polygons), high - low))
+    boxed = {}
+
+    def in_box(k):
+        """Piece k's world points, each in its bounds from 0 to 1."""
+        if k not in boxed:
+            points = _world_points(pieces[k])
+            low = points.min(axis=0)
+            boxed[k] = (points - low) / (points.max(axis=0) - low)
+        return boxed[k]
+
+    def copy_of(k, other):
+        (count, faces, size), (other_count, other_faces, other_size) = shapes[k], shapes[other]
+        if not count or (other_count, other_faces) != (count, faces) or min(size.min(), other_size.min()) < COPY_FLAT:
+            return False
+        ratios = np.sort(other_size) / np.sort(size)
+        if ratios.min() < COPY_SIZE or ratios.max() > COPY_ALIKE * ratios.min():
+            return False
+        ours, theirs = in_box(k), in_box(other)
+        for order in itertools.permutations(range(3)):
+            for flips in itertools.product((False, True), repeat=3):
+                swapped = ours[:, order]
+                swapped = np.where(flips, 1.0 - swapped, swapped)
+                if np.abs(swapped - theirs).max() <= COPY_SHAPE:
+                    return True
+        return False
+
     copies = {}
-    for obj, (count, faces, size) in zip(pieces, shapes):
-        larger = [other for other, (other_count, other_faces, other_size) in zip(pieces, shapes)
-                  if other is not obj and count and (other_count, other_faces) == (count, faces) and
-                  np.all(other_size >= COPY_SIZE * size)]
+    for k, obj in enumerate(pieces):
+        larger = [other for other in range(len(pieces)) if other != k and copy_of(k, other)]
         if larger:
-            copies[obj] = max(larger, key=lambda other: np.prod(shapes[pieces.index(other)][2]))
+            copies[obj] = pieces[max(larger, key=lambda other: np.prod(shapes[other][2]))]
     return copies
 
 
 def bake(obj):
-    """Move the object's matrix into its mesh, leaving the object at the identity."""
-    obj.data.transform(obj.matrix_world)
+    """Move the object's matrix into its mesh and shape keys, leaving the object at the identity."""
+    obj.data.transform(obj.matrix_world, shape_keys=True)
     obj.matrix_world = Matrix.Identity(4)
 
 
@@ -334,11 +372,22 @@ class Placement:
         return self.gap <= MAX_GAP and self.inside <= MAX_INSIDE and self.outside <= MAX_OUTSIDE
 
 
-# Pieces of one import are one garment (`choose_together`): its centre is where most of it lands (the median of
-# the placed pieces' best spots, weighted by their vertices). A placed piece moves to another of its spots that
-# passes the limits and costs under CLEAR times its best only when that spot is over FAR closer to that centre.
-# A layered skirt's layers fit the hips and the chest 30 cm above nearly alike (9 of 15 land on the hips);
-# a strap fitting either leg keeps its best side, both being about as far from the centre.
+# Pieces of one import are one garment (`choose_together`). A placed piece moves to another of its spots that passes
+# the limits and costs under CLEAR times its best only when that spot is over FAR closer to the garment: the closest
+# such spot, of spots as close the cheapest. A layered skirt's layers fit the hips and the chest 30 cm above nearly
+# alike (9 of 15 land on the hips); a strap fitting either leg keeps its best side.
+# The garment's centre is the median of the placed pieces' best spots (weighted by their vertices) on each axis. A
+# garment may have no middle piece: taken as they are, the spots of a pair of boots with straps (1000, 100, 1001 and 100
+# vertices, at y +-0.10) put that centre on one leg, and every piece that fit there moved to it (real mirrored boots
+# were kept apart only by CLEAR: the other leg cost 1.2e-6 against 2e-10). So, given the body's midline, spots are
+# taken mirrored: how far each lies to the side of it, either side alike. A spot on one leg and its mirror on the other
+# are then one place, and neither is closer. Telling by height alone instead (2026-12-13) let a top's piece of 7,102
+# vertices leave its best spot at the hips for an arm at the chest's height, half a metre to the side.
+# Only a garment worn on both sides is taken mirrored: at least BOTH_SIDES of the placed pieces' vertices on each side,
+# not counting spots within MIDDLE of the midline. A single boot or glove is taken as it is, so its strap or cuff that
+# fits the other leg or arm about as well joins it.
+BOTH_SIDES = 0.2
+MIDDLE = 0.02
 CLEAR = 2.0
 FAR = 0.15
 
@@ -349,26 +398,44 @@ def _weighted_median(values, weights):
     return values[order][np.searchsorted(total, total[-1] / 2.0)]
 
 
-def choose_together(middles, placements, weights):
+def choose_together(middles, placements, weights, midline=None, lateral=None):
     """The spot of each piece (unplaced bounds centre ``middles``, `place` results ``placements``, vertex counts
     ``weights``): its best, or a near-best spot that passes the limits and lies over FAR closer to the garment's
-    centre. A piece whose best spot fails stays as it is."""
+    centre; with the body's ``midline`` (a point on it) and ``lateral`` (its unit left-right axis), spots of a garment
+    worn on both sides (see BOTH_SIDES) are taken mirrored about it. A piece whose best spot fails stays as it is."""
     placed = [k for k, placement in enumerate(placements) if placement.ok]
     if not placed:
         return list(placements)
-    spots = np.array([middles[k] + placements[k].offset for k in placed])
-    mass = [weights[k] for k in placed]
+    mass = np.array([weights[k] for k in placed], dtype=np.float64)
+    if midline is not None:
+        side = np.array([np.dot(middles[k] + placements[k].offset - midline, lateral) for k in placed])
+        if min(mass[side > MIDDLE].sum(), mass[side < -MIDDLE].sum()) < BOTH_SIDES * mass.sum():
+            midline = None
+    if midline is None:
+        def taken(spot):
+            return np.asarray(spot, dtype=np.float64)
+    else:
+        lateral = np.asarray(lateral, dtype=np.float64)
+        forward = np.cross(lateral, (0.0, 0.0, 1.0))
+
+        def taken(spot):
+            """``spot`` as (how far to the side of the midline, either side alike; forward; up)."""
+            away = np.asarray(spot, dtype=np.float64) - midline
+            return np.array((abs(np.dot(away, lateral)), np.dot(away, forward), away[2]))
+    spots = np.array([taken(middles[k] + placements[k].offset) for k in placed])
     centre = np.array([_weighted_median(spots[:, axis], mass) for axis in range(3)])
+
+    def apart(spot):
+        return np.linalg.norm(taken(spot) - centre)
     chosen = []
     for middle, placement in zip(middles, placements):
         if not placement.ok:
             chosen.append(placement)
             continue
-        here = np.linalg.norm(middle + placement.offset - centre)
+        here = apart(middle + placement.offset)
         near = [choice for choice in placement.choices
-                if choice.ok and choice.cost < CLEAR * placement.cost and
-                np.linalg.norm(middle + choice.offset - centre) < here - FAR]
-        chosen.append(min(near, key=lambda choice: np.linalg.norm(middle + choice.offset - centre))
+                if choice.ok and choice.cost < CLEAR * placement.cost and apart(middle + choice.offset) < here - FAR]
+        chosen.append(min(near, key=lambda choice: (apart(middle + choice.offset), choice.cost))
                       if near else placement)
     return chosen
 
@@ -465,17 +532,27 @@ def place(points, body_points, body_normals, seed=0):
 
 
 # The export writes each prim's node with its scale only, not how the prim was turned where it was worn, so a piece
-# comes in as its maker uploaded it. Most face the export's forward (+X), as the devkit's body does, but a skirt's and a
-# sweater's pieces (2026-12-08) came in a quarter turn off: placed by moving only, the skirt hung 27 mm off the body
-# (4.6 mm turned), and Line Up carried it to the FFXIV body a quarter turn off. So an import is placed at each of TURNS
-# (degrees about Z) and keeps the turn its pieces fit best at (their costs weighted by vertices), 0 unless another costs
-# under 1 / TURN_CLEAR as much. Of 83 exports on that body, 7 cost 8-51 times less at 90 (that skirt and sweater, a pair
-# of jeans and its top, capris and panties of one maker, a pair of shorts); the others at most 2.3 times less at any
-# turn (a snake around the chest; every garment under 1.8). A quarter turn either way can tie (that top: 90 and -90
-# within 1 %), so the front of a turned top may face back. Trying four turns placed a layered skirt's 15 pieces 9 s
-# slower (its Line Up with Stretch Limbs and Fit Shape: 59 to 68 s).
+# comes in as its maker uploaded it. Most face the export's forward (+X), but a skirt's and a sweater's pieces
+# (2026-12-08) came in a quarter turn off: placed by moving only, the skirt hung 27 mm off the body (4.6 mm turned), and
+# Line Up carried it to the FFXIV body a quarter turn off. So an import is placed at each of TURNS (degrees about Z) and
+# keeps the turn its pieces fit best at (see `pick_turn`). The source body's forward decides the default: the turn
+# that takes +X onto it (``first``), and a second guess, the one that takes -Y onto it (``second``), as every export
+# measured that isn't +X-forward faces -Y (a pair of jeans and a top of one maker, capris and panties of another, a pair
+# of shorts, that skirt and sweater).
+# On a body facing +X (2026-12-08, 83 exports), 7 cost 8-51 times less at 90 (that skirt and sweater, the jeans and top,
+# the capris and panties, the shorts); the others at most 2.3 times less at any turn (a snake around the chest; every
+# garment under 1.8). A quarter turn either way can tie (that top: 90 and -90 within 1 %, 110 against 109 e-6), so the
+# front of a turned top faced back half the time: of two turns past the gate, ``second`` wins a tie within TURN_TIE.
+# On a body facing -Y (2026-12-13, 90 exports), -90 is the cheapest turn for 71, but keeping 0 unless another turn cost
+# under 1 / TURN_CLEAR as much left 37 at 0, many a quarter turn off (a skirt sideways on one hip): with the gate
+# applied to the wrong default there was no gap at it (3.98 kept, 4.17 turned). Trying four turns placed a layered
+# skirt's 15 pieces 9 s slower (its Line Up with Stretch Limbs and Fit Shape: 59 to 68 s).
+# TURN_TIE: the ties measured need 1.01 (that top) and 0.97 (panties placing more at ``second``, see `pick_turn`); a
+# pair of jeans that must stay at ``first`` is 2.33 off. Kept tight so a garment that barely fails at ``first`` doesn't
+# flip.
 TURNS = (0.0, 90.0, -90.0, 180.0)
 TURN_CLEAR = 4.0
+TURN_TIE = 1.25
 
 
 def turn_about_z(degrees, centre):
@@ -487,9 +564,64 @@ def turn_about_z(degrees, centre):
     return matrix
 
 
-def place_import(spread, body_points, body_normals):
-    """Where the pieces of an import (``spread``: each one's points, world) sit on the body, all turned about Z by
-    the one of TURNS they fit best at (see TURN_CLEAR). Returns (degrees, the turn as a 4x4 matrix, the turned
+def body_forward(joints):
+    """The way a body with ``joints`` (part -> world point) faces, in the XY plane, as Line Up finds a body's facing
+    (`lineup.solve`): across its left and right hips and shoulders. +X when it has neither."""
+    lateral = np.zeros(3)
+    for left, right in (("thigh_l", "thigh_r"), ("upperarm_l", "upperarm_r")):
+        if left in joints and right in joints:
+            across = np.asarray(joints[left], dtype=np.float64) - np.asarray(joints[right], dtype=np.float64)
+            lateral = lateral + across / max(np.linalg.norm(across), 1e-12)
+    forward = np.cross(lateral, (0.0, 0.0, 1.0))
+    length = np.linalg.norm(forward)
+    return forward / length if length > 1e-9 else np.array((1.0, 0.0, 0.0))
+
+
+def _nearest_turn(degrees):
+    """The one of TURNS closest to ``degrees`` about Z."""
+    return min(TURNS, key=lambda turn: abs((turn - degrees + 180.0) % 360.0 - 180.0))
+
+
+def _front_turn(forward):
+    """The one of TURNS that takes the export's forward (+X) onto a body's ``forward``."""
+    return _nearest_turn(np.degrees(np.arctan2(forward[1], forward[0])))
+
+
+def pick_turn(costs, ok, weights, forward=(1.0, 0.0, 0.0)):
+    """The one of TURNS an import keeps, from each turn's (rows in TURNS order) Placement costs ``costs`` and
+    whether each piece placed ``ok`` (columns: the pieces, of ``weights`` vertices), on a body facing ``forward``.
+
+    ``first``, the turn that takes the export's forward (+X) onto the body's, unless another turn costs under
+    1 / TURN_CLEAR as much: then the cheapest, or ``second`` (that takes -Y onto it) when it is past the gate too and
+    within TURN_TIE of the cheapest. Else ``second`` when ``first`` places under half the vertices ``second`` does
+    and ``second`` costs at most TURN_TIE times as much as ``first``."""
+    costs, ok = np.asarray(costs, dtype=np.float64), np.asarray(ok, dtype=bool)
+    weights = np.asarray(weights, dtype=np.float64)
+    first = _front_turn(forward)
+    second = _nearest_turn(first + 90.0)
+    # Pieces that fail at every turn (a demo's board) cost about the same at each and only flatten the ratios: a
+    # failing board measured 9.0e-4 at every turn, a garment 2e-5 to 5e-4 (2026-12-13).
+    active = ok.any(axis=0)
+    if not active.any():
+        active = np.ones(len(weights), dtype=bool)
+    cost = dict(zip(TURNS, costs[:, active] @ weights[active] / weights[active].sum()))
+    placed = dict(zip(TURNS, ok @ weights))
+    clear = [turn for turn in TURNS if TURN_CLEAR * cost[turn] < cost[first]]
+    if clear:
+        cheapest = min(TURNS, key=lambda turn: cost[turn])
+        # The two quarter turns of a top tie within 1 % (110 against 109 e-6): its front faced back half the time.
+        return second if second in clear and cost[second] <= TURN_TIE * cost[cheapest] else cheapest
+    # Panties of one maker place 34 % of their vertices at ``first`` and 100 % at ``second``, at 34 against 33 e-6
+    # (their capris clearly at ``second``); a pair of jeans made for another body places 0 % and 100 % but costs 2.3
+    # times as much at ``second``: it stays, and fails placement facing the right way (2026-12-13).
+    if placed[first] < 0.5 * placed[second] and cost[second] <= TURN_TIE * cost[first]:
+        return second
+    return first
+
+
+def place_import(spread, body_points, body_normals, forward=(1.0, 0.0, 0.0)):
+    """Where the pieces of an import (``spread``: each one's points, world) sit on the body facing ``forward``, all
+    turned about Z by the one of TURNS `pick_turn` takes. Returns (degrees, the turn as a 4x4 matrix, the turned
     points, a Placement each)."""
     weights = np.array([len(where) for where in spread], dtype=np.float64)
     every = np.concatenate(spread)
@@ -499,12 +631,10 @@ def place_import(spread, body_points, body_normals):
         matrix = turn_about_z(degrees, centre)
         turned = [lineup.apply_matrix(matrix, where) for where in spread]
         placements = [place(where, body_points, body_normals) for where in turned]
-        cost = float(np.dot([placement.cost for placement in placements], weights) / weights.sum())
-        tried.append((cost, degrees, matrix, turned, placements))
-    best = min(tried, key=lambda attempt: attempt[0])
-    if TURN_CLEAR * best[0] >= tried[0][0]:
-        best = tried[0]
-    return best[1:]
+        tried.append((degrees, matrix, turned, placements))
+    turn = pick_turn([[placement.cost for placement in attempt[3]] for attempt in tried],
+                     [[placement.ok for placement in attempt[3]] for attempt in tried], weights, forward)
+    return tried[TURNS.index(turn)]
 
 
 # -----------------------------------------------------------------------------
@@ -656,10 +786,10 @@ SEAM_GAP = 0.0005
 SEAM_POINTS = 8
 SEAM_SHARE = 0.5
 COPY_SHARE = 0.4
-# A piece lying on the other mirrored in Y (a left and a right boot) is no seam: at least COPY_SHARE of it does so, and
-# over MIRROR_MARGIN more than unmirrored. A piece that is its own mirror image lies on the other as much either way (both
-# counted on SEAM_CHECK points sampled alike, the one set the other's mirror image); the mirrored boot shafts of the tests
-# 100 % against 34 %, a band around the waist that is its own mirror image 50 % either way.
+# A piece lying on the other mirrored in X or Y (a left and a right boot) is no seam: at least COPY_SHARE of it does so,
+# and over MIRROR_MARGIN more than unmirrored. A piece that is its own mirror image lies on the other as much either way
+# (both counted on SEAM_CHECK points sampled alike, the one set the other's mirror image); the mirrored boot shafts of
+# the tests 100 % against 34 %, a band around the waist that is its own mirror image 50 % either way.
 MIRROR_MARGIN = 0.2
 # The move is voted for (`_voted`): SEAM_VOTERS border points of the piece with the shorter border, each difference to
 # the other's border binned SEAM_BIN (m) wide, the SEAM_PEAKS fullest bins tried on SEAM_SAMPLE of its border points,
@@ -765,10 +895,10 @@ def _seams(points, tris):
     def whole(k, others, move=0.0):
         return lies_on(spots[k], others, move)
 
-    def mirrored(k):
-        """Piece k's welded points mirrored in Y about the middle of its bounds."""
+    def mirrored(k, axis):
+        """Piece k's welded points mirrored along ``axis`` (0: X, 1: Y) about the middle of its bounds."""
         flipped = spots[k].copy()
-        flipped[:, 1] = flipped[:, 1].min() + flipped[:, 1].max() - flipped[:, 1]
+        flipped[:, axis] = flipped[:, axis].min() + flipped[:, axis].max() - flipped[:, axis]
         return flipped
 
     # A piece that is another one again (as many points and border points, all on the other's) is searched as that
@@ -794,11 +924,15 @@ def _seams(points, tris):
                 if move is not None and min(whole(a, b, move), whole(b, a, -move)) >= COPY_SHARE:
                     move = None
                 # A left and a right boot at one spot: round tops meet, the shafts lie on each other mirrored. A piece
-                # that is its own mirror image (a band around the waist) lies on the other as much either way.
+                # that is its own mirror image (a band around the waist) lies on the other as much either way. Seams
+                # are found before the import is turned, so on one a quarter turn off left and right lie along X.
                 if move is not None:
-                    mirror = lies_on(mirrored(a), b, move)
-                    if mirror >= COPY_SHARE and mirror > whole(a, b, move) + MIRROR_MARGIN:
-                        move = None
+                    straight = whole(a, b, move)
+                    for axis in (0, 1):
+                        mirror = lies_on(mirrored(a, axis), b, move)
+                        if mirror >= COPY_SHARE and mirror > straight + MIRROR_MARGIN:
+                            move = None
+                            break
                 known[p, q] = (move if move is None or a == p else -move), count
             move, count = known[p, q]
             if move is not None:
@@ -1049,11 +1183,13 @@ def joined_names(pieces, pairs, same):
 @dataclass
 class PiecesResult:
     """What `line_up` did: the names of the pieces it ``placed`` on the source body, those that ``failed`` (put at
-    its torso), the root prims it ``skipped``, and Line Up's ``plan``. ``around``: the source body's name when the
-    pieces were carried from it to the body by shape; else ``not_around`` says why not ("" when it wasn't asked
-    for). ``copies``: (name, name of the larger piece) of the pieces left as they were because they are smaller
-    copies of another (see COPY_SIZE). ``turn``: degrees about Z the pieces were turned to fit the source body (see
-    TURNS). ``joined``: (name, name) of the pieces put together where their edges meet (see SEAM_GAP)."""
+    its torso), the root prims and meshes without vertices it ``skipped``, and Line Up's ``plan``. ``around``: the
+    source body's name when the pieces were carried from it to the body by shape; else ``not_around`` says why not
+    ("" when it wasn't asked for). ``copies``: (name, name of the larger piece) of the pieces left as they were
+    because they are smaller copies of another (see COPY_SIZE). ``turn``: degrees about Z the pieces were turned to
+    fit the source body (see TURNS), and ``extra_turn`` how far past the turn that takes their forward (+X) onto the
+    body's, one of TURNS (0 for an export that faced the body's way). ``joined``: (name, name) of the pieces put
+    together where their edges meet (see SEAM_GAP)."""
     placed: list
     failed: list
     skipped: list
@@ -1063,6 +1199,7 @@ class PiecesResult:
     copies: list = field(default_factory=list)
     turn: float = 0.0
     joined: list = field(default_factory=list)
+    extra_turn: float = 0.0
 
 
 def _surface(objects):
@@ -1203,10 +1340,10 @@ def line_up(context, meshes, body, stretch, fit, around=True, path=None):
     together (`place_import`) and each piece, or pieces put together, moved; then that body lined up with ``body`` and
     the pieces along with it (`lineup.plan`); with ``fit`` and ``around``, the pieces carried from that body to
     ``body`` by shape (`plan_around`; when that can't be done, lined up as without it), and the edges put together
-    closed again (`close_seams`). Root prims and smaller copies of other pieces (`smaller_copies`) stay as they are;
-    pieces put together that can't be placed as one are placed each on its own, and pieces that can't be placed go
-    to the torso and move with it. Returns a PiecesResult; raises PiecesError or lineup.LineUpError, leaving the
-    pieces as they were."""
+    closed again (`close_seams`). Root prims, meshes without vertices and smaller copies of other pieces
+    (`smaller_copies`) stay as they are; pieces put together that can't be placed as one are placed each on its own,
+    and pieces that can't be placed go to the torso and move with it. Returns a PiecesResult; raises PiecesError or
+    lineup.LineUpError, leaving the pieces (and their shape keys) as they were."""
     from .robust_transfer import dependencies
     problem = dependencies.problem()  # placing pieces needs SciPy, evening sides robust-laplacian too
     if problem is not None:
@@ -1216,11 +1353,19 @@ def line_up(context, meshes, body, stretch, fit, around=True, path=None):
     pieces, roots = split_import(meshes)
     copies = smaller_copies(pieces)
     pieces = [obj for obj in pieces if obj not in copies]
+    if not pieces:
+        raise PiecesError("No unrigged pieces to line up: the selected meshes are root prims or meshes without "
+                          "vertices")
     saved = []
     for obj in pieces:
         co = np.empty(len(obj.data.vertices) * 3)
         obj.data.vertices.foreach_get("co", co)
-        saved.append((obj, obj.matrix_world.copy(), co, obj.data))
+        # Every shape key moves with the vertices (`lineup.write_meshes` reads them), and goes back with them.
+        keys = {}
+        for block in obj.data.shape_keys.key_blocks if obj.data.shape_keys is not None else ():
+            keys[block.name] = np.empty(len(obj.data.vertices) * 3)
+            block.data.foreach_get("co", keys[block.name])
+        saved.append((obj, obj.matrix_world.copy(), co, keys, obj.data))
         if obj.data.users > 1:
             # Its own mesh, so baking doesn't move the others using it (before loading the body, which removes
             # what was added since).
@@ -1236,7 +1381,7 @@ def line_up(context, meshes, body, stretch, fit, around=True, path=None):
             for members, moves in together:
                 for k, move in zip(members, moves):
                     if np.any(move):
-                        pieces[k].data.transform(Matrix.Translation(Vector(move)))
+                        pieces[k].data.transform(Matrix.Translation(Vector(move)), shape_keys=True)
                         each[k] = each[k] + move
             met = seam_vertices(each, joined)
             # A pair kept in a loop agrees with the others within SEAM_AGREE, but its vertices may not meet within
@@ -1248,13 +1393,15 @@ def line_up(context, meshes, body, stretch, fit, around=True, path=None):
             rig = lineup.rig_parts(loaded.armature)
             deforming = rig[1]
             groups = hands_only({name: column for name, column in groups.items() if name in deforming}, rig)
-            torso = torso_centre(lineup.armature_rig(loaded.armature, rig=rig)[2])
+            joints = lineup.armature_rig(loaded.armature, rig=rig)[2]
+            torso = torso_centre(joints)
             placed, failed = [], []
+            forward = body_forward(joints)
             turn, matrix, spread, placements = place_import(
-                [np.concatenate([each[k] for k in members]) for members, _moves in together], points, normals)
+                [np.concatenate([each[k] for k in members]) for members, _moves in together], points, normals, forward)
             if turn:
                 for obj in pieces:
-                    obj.data.transform(Matrix(matrix.tolist()))
+                    obj.data.transform(Matrix(matrix.tolist()), shape_keys=True)
             # Pieces put together that can't be placed as one (a wrong pair, or pieces too far apart for one place on
             # the body) go back where they were and are placed each on its own, as without seams, and no longer count
             # as put together.
@@ -1266,15 +1413,17 @@ def line_up(context, meshes, body, stretch, fit, around=True, path=None):
                 apart.update(members)
                 for k, move in zip(members, moves):
                     if np.any(move):
-                        pieces[k].data.transform(Matrix.Translation(Vector(-(matrix[:3, :3] @ move))))
+                        pieces[k].data.transform(Matrix.Translation(Vector(-(matrix[:3, :3] @ move))), shape_keys=True)
                         each[k] = each[k] - move
                     alone = lineup.apply_matrix(matrix, each[k])
                     units.append(([k], alone, place(alone, points, normals)))
             joined = [pair for pair in joined if pair[0] not in apart]
             met = [pair for pair in met if pair[0] not in apart]
             middles = [(where.min(axis=0) + where.max(axis=0)) / 2.0 for _members, where, _placement in units]
+            # Mirrored about the midline through the torso (see `choose_together`).
             placements = choose_together(middles, [placement for _members, _where, placement in units],
-                                         [len(where) for _members, where, _placement in units])
+                                         [len(where) for _members, where, _placement in units], torso,
+                                         np.cross((0.0, 0.0, 1.0), forward))
             # Each group's move (to the torso when it can't be placed) goes to all its pieces.
             offsets = {}
             for (members, where, _placement), placement in zip(units, placements):
@@ -1283,7 +1432,7 @@ def line_up(context, meshes, body, stretch, fit, around=True, path=None):
             for k, obj in enumerate(pieces):
                 offset, ok = offsets[k]
                 (placed if ok else failed).append(obj)
-                obj.data.transform(Matrix.Translation(Vector(offset)))
+                obj.data.transform(Matrix.Translation(Vector(offset)), shape_keys=True)
             for obj in placed:
                 borrow_groups(obj, points, groups)
             depsgraph = context.evaluated_depsgraph_get()
@@ -1297,15 +1446,18 @@ def line_up(context, meshes, body, stretch, fit, around=True, path=None):
             if placed:
                 torso = Matrix(result.solution.transforms[lineup.TORSO].tolist())
                 for obj in failed:
-                    obj.data.transform(torso)
+                    obj.data.transform(torso, shape_keys=True)
     except Exception:
-        for obj, matrix, co, mesh in saved:
+        for obj, matrix, co, keys, mesh in saved:
             if obj.data != mesh:
                 copy = obj.data
                 obj.data = mesh
                 bpy.data.meshes.remove(copy)
             obj.vertex_groups.clear()
             obj.data.vertices.foreach_set("co", co)
+            for block in obj.data.shape_keys.key_blocks if obj.data.shape_keys is not None else ():
+                if block.name in keys:
+                    block.data.foreach_set("co", keys[block.name])
             obj.data.update()
             obj.matrix_world = matrix
         raise
@@ -1316,4 +1468,4 @@ def line_up(context, meshes, body, stretch, fit, around=True, path=None):
     return PiecesResult([obj.name for obj in placed], [obj.name for obj in failed],
                             [obj.name for obj in roots], result, around_name, not_around,
                             [(obj.name, larger.name) for obj, larger in copies.items()], turn,
-                            joined_names(pieces, joined, same))
+                            joined_names(pieces, joined, same), _nearest_turn(turn - _front_turn(forward)))

@@ -339,6 +339,88 @@ def test_choose_together():
              with_choices(spot(1.0e-5, left), spot(1.1e-5, right))]
     chosen = pieces.choose_together(middles, boots, weights)
     check(np.allclose(chosen[2].offset, left), "together: a strap that fits either leg keeps its best side")
+    # Mirrored about the body's midline (here through the origin, left along +Y). No middle piece: taken as they are,
+    # the spots' median lay on one leg, and the other leg's pieces moved there.
+    midline, lateral = np.zeros(3), np.array((0.0, 1.0, 0.0))
+    left, right = (0.0, 0.10, 0.45), (0.0, -0.10, 0.45)
+    pair = [with_choices(spot(1e-6, left)), with_choices(spot(1.0e-5, left), spot(1.1e-5, right)),
+            with_choices(spot(1e-6, right)), with_choices(spot(1.0e-5, right), spot(1.1e-5, left))]
+    chosen = pieces.choose_together([np.zeros(3)] * 4, pair, [1000, 100, 1001, 100], midline, lateral)
+    check(all(np.allclose(found.offset, side) for found, side in zip(chosen, (left, left, right, right))),
+          "together: boots with straps keep their legs (y {!s})".format([float(found.offset[1]) for found in chosen]))
+    arm_l, arm_r = (0.0, 0.25, 1.2), (0.0, -0.25, 1.2)
+    sleeves = [with_choices(spot(1.0e-5, arm_l), spot(1.2e-5, arm_r)),
+               with_choices(spot(1.0e-5, arm_r), spot(1.2e-5, arm_l))]
+    chosen = pieces.choose_together([np.zeros(3)] * 2, sleeves, [600, 400], midline, lateral)
+    check(np.allclose(chosen[0].offset, arm_l) and np.allclose(chosen[1].offset, arm_r),
+          "together: of a pair of sleeves of 60 and 40 % neither moves to the other arm")
+    # A single boot and its strap, a glove and its cuff: worn on one side, taken as they are, so the strap or cuff that
+    # fits the other leg or arm about as well joins it.
+    boot = [with_choices(spot(1e-6, left)), with_choices(spot(1.0e-5, right), spot(1.1e-5, left))]
+    chosen = pieces.choose_together([np.zeros(3)] * 2, boot, [1000, 100], midline, lateral)
+    check(np.allclose(chosen[1].offset, left), "together: a single boot's strap joins it on its leg (y {:.2f})".format(
+        chosen[1].offset[1]))
+    hand_l, hand_r = (0.0, 0.35, 1.0), (0.0, -0.35, 1.0)
+    glove = [with_choices(spot(1e-6, hand_l)), with_choices(spot(1.0e-5, hand_r), spot(1.2e-5, hand_l))]
+    chosen = pieces.choose_together([np.zeros(3)] * 2, glove, [1000, 200], midline, lateral)
+    check(np.allclose(chosen[1].offset, hand_l), "together: a glove's cuff joins it on its arm (y {:.2f})".format(
+        chosen[1].offset[1]))
+    # Most of a skirt at the hips, all on one side or the middle: stray layers that fit the chest or a forearm at hip
+    # height join it.
+    layers = [with_choices(spot(1e-6, (0.02 * k, 0.01 * k, 1.0 - 0.01 * k))) for k in range(6)]
+    chest_layer = with_choices(spot(1.0e-5, chest), spot(1.5e-5, hips))
+    arm_layer = with_choices(spot(1.0e-5, (0.0, 0.3, 1.0)), spot(1.5e-5, hips))
+    chosen = pieces.choose_together([np.zeros(3)] * 8, layers + [chest_layer, arm_layer], [1000] * 6 + [250, 250],
+                                    midline, lateral)
+    check(np.allclose(chosen[6].offset, hips) and np.allclose(chosen[7].offset, hips),
+          "together: a skirt's layers at the chest and on a forearm at hip height join it at the hips")
+    # A top's piece whose best spot is at the back of the hips doesn't jump to an arm at the height of the top's chest
+    # (all three in the middle, so taken as they are).
+    top = [with_choices(spot(1e-6, (0.0, 0.0, 1.4))), with_choices(spot(1e-6, (0.0, 0.0, 1.35)))]
+    piece = with_choices(spot(1.0e-5, (0.15, 0.0, 0.95)), spot(1.5e-5, (0.0, 0.5, 1.2)))
+    chosen = pieces.choose_together([np.zeros(3)] * 3, top + [piece], [1000, 1000, 700], midline, lateral)
+    check(np.allclose(chosen[2].offset, (0.15, 0.0, 0.95)), "together: a piece doesn't jump sideways to an arm")
+
+
+def test_pick_turn():
+    # Rows in TURNS order (0, 90, -90, 180), a column per piece. On a body facing -Y, ``first`` is -90 and ``second`` 0.
+    facing = (0.0, -1.0, 0.0)
+    hips = {"thigh_l": (0.127, -0.034, 1.026), "thigh_r": (-0.127, -0.034, 1.026),
+            "upperarm_l": (0.164, 0.036, 1.521), "upperarm_r": (-0.164, 0.036, 1.521)}
+    check(np.allclose(pieces.body_forward(hips), facing) and np.allclose(pieces.body_forward({}), (1.0, 0.0, 0.0)),
+          "pick turn: a body with its left at +X faces -Y, one without hips or shoulders +X")
+    every = [[True, True]] * 4
+    check(pieces.pick_turn([[1e-4], [1e-4], [3e-5], [1e-4]], [[True]] * 4, [1], facing) == -90.0 and
+          pieces.pick_turn([[1e-4], [1e-4], [1e-5], [1e-4]], [[True]] * 4, [1]) == -90.0 and
+          pieces.pick_turn([[3e-5], [1e-4], [1e-5], [1e-4]], [[True]] * 4, [1]) == 0.0,
+          "pick turn: the body's forward is the default, left for a turn costing under 1 / TURN_CLEAR as much")
+    # A board fails at every turn at about the same cost; counted, it hides that the garment fits 5 times better at 180.
+    board = [[3e-4, 9e-4], [5e-4, 9e-4], [1e-4, 9e-4], [2e-5, 9e-4]]
+    failing = [[True, False]] * 4
+    check(pieces.pick_turn(board, failing, [1000, 1000], facing) == 180.0,
+          "pick turn: a piece that fails at every turn doesn't count")
+    tie = [[1.1e-4, 1.1e-4], [7e-4, 7e-4], [6e-4, 6e-4], [1.09e-4, 1.09e-4]]
+    check(pieces.pick_turn(tie, every, [1000, 1000], facing) == 0.0,
+          "pick turn: of two turns past the gate within TURN_TIE, the second guess")
+    tie[0] = [1.4e-4, 1.4e-4]
+    check(pieces.pick_turn(tie, every, [1000, 1000], facing) == 180.0,
+          "pick turn: the cheapest when the second guess is past the gate but over TURN_TIE off")
+    tie[0] = [2e-4, 2e-4]
+    check(pieces.pick_turn(tie, every, [1000, 1000], facing) == 180.0,
+          "pick turn: the cheapest when the second guess isn't past the gate")
+    # Panties placing 34 % at ``first`` and 100 % at ``second`` at nearly the same cost; jeans placing 0 % and 100 %
+    # at 2.3 times the cost.
+    half = [[True, True], [True, True], [True, False], [True, True]]
+    costs = [[3.3e-5, 3.3e-5], [1e-3, 1e-3], [3.4e-5, 3.4e-5], [1e-3, 1e-3]]
+    check(pieces.pick_turn(costs, half, [34, 66], facing) == 0.0,
+          "pick turn: the second guess when the first places under half as much at about the same cost")
+    costs[0] = [4.5e-5, 4.5e-5]
+    check(pieces.pick_turn(costs, half, [34, 66], facing) == -90.0,
+          "pick turn: the first guess when the second places more but costs over TURN_TIE times as much (1.3)")
+    none = [[True, True], [True, True], [False, False], [True, True]]
+    costs = [[1.93e-4, 1.93e-4], [1e-3, 1e-3], [0.83e-4, 0.83e-4], [1e-3, 1e-3]]
+    check(pieces.pick_turn(costs, none, [34, 66], facing) == -90.0,
+          "pick turn: the first guess when the second places more but costs over TURN_TIE times as much")
 
 
 def test_place_speed():
@@ -362,10 +444,10 @@ def snapshot():
     return {name: sorted(item.name for item in getattr(bpy.data, name)) for name in DATA}
 
 
-def body_blend(name="piece_body.blend", legs_in=0.0):
+def body_blend(name="piece_body.blend", legs_in=0.0, turn=0.0):
     path = os.path.join(tempfile.gettempdir(), name)
     fixture.clear()
-    fixture.write_piece_body_blend(path, legs_in)
+    fixture.write_piece_body_blend(path, legs_in, turn)
     return path
 
 
@@ -504,11 +586,11 @@ def test_missing_body():
 # -----------------------------------------------------------------------------
 # Line Up runs imports of unrigged pieces
 
-def import_scene(names=("top", "skirt"), turn=0.0):
-    """A body file for the pieces, the FFXIV body as Line Up's target, and an import at one point: pieces cut from
-    the pieces' body (then removed, the pieces turned ``turn`` degrees about Z), a board and the root prim.
-    Returns (path, body, pieces, board, root)."""
-    path = body_blend()
+def import_scene(names=("top", "skirt"), turn=0.0, body_turn=0.0):
+    """A body file for the pieces (its body turned ``body_turn`` degrees about Z), the FFXIV body as Line Up's
+    target, and an import at one point: pieces cut from the pieces' body facing +X (then removed, the pieces turned
+    ``turn`` degrees about Z), a board and the root prim. Returns (path, body, pieces, board, root)."""
+    path = body_blend(turn=body_turn)
     body, _skeleton, _joints = fixture.build_body()
     bpy.context.scene.magic_fit.target = body
     piece_body, rig, _piece_joints = fixture.build_piece_body()
@@ -627,6 +709,53 @@ def test_line_up_turned():
     with_setting(path)
     try:
         check(bpy.ops.magic_fit.line_up() == {'FINISHED'}, "turned: the operator lines up a turned import")
+        path, body, made, board, root = import_scene(turn=90.0)
+        run = _LineUpRun()
+        operators.MAGIC_FIT_OT_line_up._line_up_pieces(run, bpy.context, body, made + [board, root],
+                                                       time.perf_counter())
+        check(any("(turned -90° to fit the source body)" in text for _kinds, text in run.reports),
+              "turned: the operator says how the pieces were turned ({!s})".format(run.reports))
+    finally:
+        with_setting(None)
+
+
+def test_line_up_body_turned():
+    # A source body facing -Y (2026-12-13), pieces cut facing +X as most exports are: they are turned -90° to face it,
+    # then lined up as usual. The body's forward comes from its rig, in world space.
+    real_place_import = pieces.place_import
+    for body_turn, facing in ((0.0, (1.0, 0.0, 0.0)), (-90.0, (0.0, -1.0, 0.0))):
+        path, body, made, board, root = import_scene(("top", "skirt", "boot_l"), body_turn=body_turn)
+        forwards = []
+
+        def place_import(spread, body_points, body_normals, forward=(1.0, 0.0, 0.0)):
+            forwards.append(np.asarray(forward, dtype=np.float64))
+            return real_place_import(spread, body_points, body_normals, forward)
+
+        with_setting(path)
+        pieces.place_import = place_import
+        try:
+            result = pieces.line_up(bpy.context, made + [board, root], body, False, True)
+        finally:
+            pieces.place_import = real_place_import
+            with_setting(None)
+        label = "body facing {:s}".format("-Y" if body_turn else "+X")
+        check(len(forwards) == 1 and np.allclose(forwards[0], facing, atol=1e-6) and result.turn == body_turn and
+              result.extra_turn == 0.0 and sorted(result.placed) == sorted(obj.name for obj in made),
+              "{:s}: forward {!s}, turned {:.0f}° ({:.0f}° past its way), placed {!s}".format(
+                  label, np.round(forwards, 3).tolist(), result.turn, result.extra_turn, result.placed))
+        for obj in made:
+            gap = gap_to(body, obj)
+            check(gap < 0.015, "{:s}: '{:s}' lies on the FFXIV body ({:.1f} mm median)".format(
+                label, obj.name, 1000.0 * gap))
+    # Turned only to face the body's way: the operator doesn't tell it.
+    path, body, made, board, root = import_scene(("top", "skirt", "boot_l"), body_turn=-90.0)
+    with_setting(path)
+    try:
+        run = _LineUpRun()
+        outcome = operators.MAGIC_FIT_OT_line_up._line_up_pieces(run, bpy.context, body, made + [board, root],
+                                                                 time.perf_counter())
+        check(outcome == {'FINISHED'} and not any("to fit the source body" in text for _kinds, text in run.reports),
+              "body facing -Y: the operator doesn't tell the turn ({!s})".format(run.reports))
     finally:
         with_setting(None)
 
@@ -836,6 +965,101 @@ def test_line_up_failure_cleans_up():
         with_setting(None)
 
 
+def key_points(obj):
+    """Each shape key's local points of mesh ``obj``, by name."""
+    found = {}
+    for block in obj.data.shape_keys.key_blocks:
+        co = np.empty(len(obj.data.vertices) * 3)
+        block.data.foreach_get("co", co)
+        found[block.name] = co.reshape(-1, 3)
+    return found
+
+
+def test_line_up_shape_keys():
+    # A top with a Basis and another key lands where it lands without keys, both keys moved alike (moving the vertices
+    # alone, a top finished 171.7 mm off); after an error, its vertices and keys are as they were.
+    ends = []
+    for keyed in (False, True):
+        path, body, made, board, root = import_scene()
+        top = made[0]
+        if keyed:
+            top.shape_key_add(name="Basis", from_mix=False)
+            top.shape_key_add(name="Other", from_mix=False)
+        with_setting(path)
+        try:
+            pieces.line_up(bpy.context, made + [board, root], body, False, True)
+        finally:
+            with_setting(None)
+        ends.append(world_points(top))
+    keys = key_points(top)
+    off = np.abs(ends[1] - ends[0]).max()
+    apart = np.abs(keys["Other"] - keys["Basis"]).max()
+    check(off < 1e-4 and apart < 1e-6, "shape keys: a piece with keys lands as without ({:.4f} mm off), its keys "
+          "moved alike ({:.6f} mm apart)".format(1000.0 * off, 1000.0 * apart))
+    path, body, made, board, root = import_scene()
+    top = made[0]
+    top.shape_key_add(name="Basis", from_mix=False)
+    top.shape_key_add(name="Other", from_mix=False)
+    before = key_points(top)
+    co = np.empty(len(top.data.vertices) * 3)
+    top.data.vertices.foreach_get("co", co)
+    real_close = pieces.close_seams
+
+    def failing(*_args, **_kwargs):
+        raise lineup.LineUpError("test")
+
+    pieces.close_seams = failing  # after `lineup.write_meshes`
+    with_setting(path)
+    try:
+        pieces.line_up(bpy.context, made + [board, root], body, False, True)
+        raised = False
+    except lineup.LineUpError:
+        raised = True
+    finally:
+        pieces.close_seams = real_close
+        with_setting(None)
+    after = key_points(top)
+    now = np.empty(len(top.data.vertices) * 3)
+    top.data.vertices.foreach_get("co", now)
+    check(raised and np.array_equal(now, co) and all(np.array_equal(after[name], before[name]) for name in before),
+          "shape keys: after an error the vertices and every key are as they were")
+
+
+def test_line_up_empty_mesh():
+    # A mesh without vertices in an import has nowhere to go: left as it is and told as skipped, like a root prim.
+    path, body, made, board, root = import_scene()
+    empty = bpy.data.objects.new("Empty Piece", bpy.data.meshes.new("Empty Piece"))
+    bpy.context.scene.collection.objects.link(empty)
+    empty.location = SHARED
+    bpy.context.view_layer.update()
+    with_setting(path)
+    try:
+        result = pieces.line_up(bpy.context, made + [board, root, empty], body, False, True)
+        check(sorted(result.placed) == sorted(obj.name for obj in made) and
+              sorted(result.skipped) == ["Empty Piece", "Piece Root"],
+              "empty mesh: skipped {!s}, placed {!s}".format(result.skipped, result.placed))
+        path, body, made, board, root = import_scene()
+        empty = bpy.data.objects.new("Empty Piece", bpy.data.meshes.new("Empty Piece"))
+        bpy.context.scene.collection.objects.link(empty)
+        empty.location = SHARED
+        fixture.select(made + [board, root, empty])
+        with_setting(path)
+        check(bpy.ops.magic_fit.line_up() == {'FINISHED'}, "empty mesh: the operator lines up the rest")
+        # Nothing left to place: the root prim and a mesh without vertices alone.
+        path, body, made, board, root = import_scene()
+        empty = bpy.data.objects.new("Empty Piece", bpy.data.meshes.new("Empty Piece"))
+        bpy.context.scene.collection.objects.link(empty)
+        with_setting(path)
+        try:
+            pieces.line_up(bpy.context, [root, empty], body, False, True)
+            check(False, "empty mesh: nothing left to place is refused")
+        except pieces.PiecesError as error:
+            check(str(error).startswith("No unrigged pieces to line up"),
+                  "empty mesh: nothing left to place is refused ({!s})".format(error))
+    finally:
+        with_setting(None)
+
+
 def test_hands_only():
     # Cloth past the wrist borrows from the hand only: every finger group's weight goes to its hand's main group.
     thumb_l, index_r = lineup.digit_name("thumb", 1, "l"), lineup.digit_name("index", 2, "r")
@@ -864,6 +1088,29 @@ def test_smaller_copies():
     copies = pieces.smaller_copies([dress, small, near, other])
     check(copies == {small: dress}, "copies: only the piece at under half the size of another with its mesh ({!s})"
           .format({a.name: b.name for a, b in copies.items()}))
+    # A copy turned or mirrored is still a copy: its sides are compared longest to longest, its shape with its axes
+    # swapped and mirrored.
+    for label, turn, flip in (("turned 90° about Z", 90.0, (1, 1, 1)), ("mirrored in X", 0.0, (-1, 1, 1)),
+                              ("mirrored in Y", 0.0, (1, -1, 1))):
+        moved = fixture.box_prim("Moved Dress", (0.12, 0.33, 0.22), SHARED)
+        moved.rotation_euler = (0.0, 0.0, np.radians(turn))
+        moved.scale = tuple(np.array(moved.scale) * flip)
+        bpy.context.view_layer.update()
+        copies = pieces.smaller_copies([dress, moved])
+        check(copies == {moved: dress}, "copies: a copy {:s} is caught ({!s})".format(
+            label, {a.name: b.name for a, b in copies.items()}))
+        bpy.data.objects.remove(moved)
+    # Every box prim has the same 24 vertices and 6 faces: a buckle and a zipper pull aren't copies of a demo's board,
+    # nor of each other; nor are two meshes collapsed to a point.
+    board = fixture.box_prim("Board", (0.47, 1.0, 0.7), SHARED)
+    pull = fixture.box_prim("Pull", (0.013, 0.057, 0.114), SHARED)
+    buckle = fixture.box_prim("Buckle", (0.03, 0.02, 0.005), SHARED)
+    collapsed = [fixture.box_prim("Collapsed", (0.1, 0.1, 0.1), SHARED) for _k in range(2)]
+    collapsed[1].scale = collapsed[0].scale = (0.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    copies = pieces.smaller_copies([board, pull, buckle] + collapsed)
+    check(copies == {}, "copies: boxes of other proportions or collapsed aren't copies ({!s})".format(
+        {a.name: b.name for a, b in copies.items()}))
 
 
 def test_push_out():
@@ -1110,6 +1357,12 @@ def test_seams_mirrored():
           mirrored > whole + pieces.MIRROR_MARGIN,
           "seams: mirrored boot shafts aren't put together ({:d} pairs; ends {:.0f} % on each other, the rest "
           "{:.0f} %, mirrored {:.0f} %)".format(len(found), 100.0 * ends, 100.0 * whole, 100.0 * mirrored))
+    # Seams are found before the import is turned: of an export a quarter turn off, left and right lie along X.
+    for turn in (90.0, -90.0):
+        turned = [np.array(SHARED) + (where - np.array(SHARED)) @ fixture._turn_z(turn).T for where in points]
+        found = pieces.seams(turned, tris)
+        check(found == [], "seams: mirrored boot shafts a quarter turn off ({:.0f}°) aren't put together ({:d} "
+              "pairs)".format(turn, len(found)))
     # A band around the waist (its own mirror image in Y) whose bottom ring is its seam with the bodice under it: half
     # of it lies on the bodice, mirrored or not, as a smaller piece may (see COPY_SHARE). Put together.
     bodice, bodice_tris = fixture.ring_tube(0.05, 0.12, 0.0, 0.3, 76)
@@ -1181,6 +1434,30 @@ def test_spread_seam():
           np.abs(shift[:len(grid)][far]).max() == 0.0 and np.abs(shift[len(grid):]).max() == 0.0,
           "spread: the seam row moves 5 mm, edges change {:.0f} % at most, nothing past {:.0f} mm or loose "
           "moves".format(100.0 * np.abs(ratio - 1.0).max(), 1000.0 * reach))
+
+
+def test_close_seams():
+    # The halves of a band put together and their meeting vertices recorded, then one half moved 2 mm: closing puts
+    # each pair back on one spot, and the edges around stretch no more than `spread_seam` allows.
+    fixture.clear()
+    piece_body, _rig, _joints = fixture.build_piece_body()
+    (left, _left_centre, _left_index), (right, _right_centre, _right_index) = fixture.halves_from(
+        piece_body, "Band", ("mTorso",), SHARED)
+    halves = [left, right]
+    for obj in halves:
+        pieces.bake(obj)
+    i, j, move = pieces.seams([world_points(obj) for obj in halves], [lineup.mesh_tris(obj) for obj in halves])[0]
+    halves[i].data.transform(Matrix.Translation(Vector(move)))
+    met = pieces.seam_vertices([world_points(obj) for obj in halves], [(i, j, move)])
+    right.data.transform(Matrix.Translation(Vector((0.002, 0.0, 0.0))))
+    before = met_apart(halves, met)
+    lengths = [edge_lengths(obj) for obj in halves]
+    pieces.close_seams(halves, met)
+    after = met_apart(halves, met)
+    stretch = max(np.abs(edge_lengths(obj) / length - 1.0).max() for obj, length in zip(halves, lengths))
+    check(before > 0.0019 and after < 1e-7 and stretch < 0.3,
+          "close seams: {:d} vertices 2 mm apart closed to {:.5f} mm, edges changed {:.0f} % at most".format(
+              sum(len(pair[1]) for pair in met), 1000.0 * after, 100.0 * stretch))
 
 
 def test_joined_names():
@@ -1261,7 +1538,8 @@ def test_line_up_seams_close():
     # cut parts by 5.6 mm; `close_seams` puts it back together. With Fit Shape on, first without the source body's
     # route (``around``): carried from that body by shape, these halves' vertices on one spot stay on one spot (0.000 mm
     # apart; on real exports the ease parts them, see SEAM_SPREAD). On that route the front and back halves, the legs 6°
-    # in and Stretch Limbs on, part by 1.1 mm.
+    # in and Stretch Limbs on, parted by 1.1 mm, or not at all with the skirt placed 0.02 mm aside (2026-12-13): there
+    # the seam is only checked closed after Line Up (`test_close_seams` closes a parting made by hand).
     real_close = pieces.close_seams
     knees = SKIRT + ("mKneeLeft", "mKneeRight")
     for fit, around, stretch, axis, legs_in in ((False, False, False, 1, 10.0), (True, False, False, 1, 10.0),
@@ -1286,8 +1564,8 @@ def test_line_up_seams_close():
         closed, met, before = seen[0] if len(seen) == 1 else (None, [], 0.0)
         after = met_apart(closed, met) if met else np.inf
         apart, shared = seam_apart(halves)
-        check(result.joined == [(left.name, right.name)] and bool(result.around) == around and before > 0.0005 and
-              after < 1e-7 and apart < 1e-7,
+        check(result.joined == [(left.name, right.name)] and bool(result.around) == around and
+              (around or before > 0.0005) and after < 1e-7 and apart < 1e-7,
               "{:s}: put together {!s}, the {:d} vertices that met {:.3f} mm apart after Line Up, {:.5f} mm after "
               "closing ({:d} shared, {:.5f} mm)".format(what, result.joined, sum(len(pair[1]) for pair in met),
                                                         1000.0 * before, 1000.0 * after, shared, 1000.0 * apart))
