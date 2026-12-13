@@ -148,11 +148,16 @@ SKIN_MATERIAL = re.compile(r"mt_c\d{4}b\d{4}_(bibo|eve|b|a)\b", re.IGNORECASE)
 # farther off the body isn't its surface, and following the body's surface from there isn't undone going back).
 SKIN_NEAR = 0.003
 SKIN_FAR = 0.006
-# Keep Close keeps clothing lying on the mesh's own skin (closer to it than to the body) as far out from that skin as
-# it was, but for rounding (the skin's slack, in either direction): skin and clothing are drawn together, and any
-# clothing sinking into it, or lifting off it, shows.
+# Keep Close keeps clothing lying on the mesh's own skin (closer to it than to the body, or within KEEP_CLOSE_DISTANCE
+# of it as close, see SKIN_TIE) as far out from that skin as it was, but for rounding (the skin's slack, in either
+# direction): skin and clothing are drawn together, and any clothing sinking into it, or lifting off it, shows.
 SKIN_PUSH_SLACK = 0.0001
 SKIN_PULL_SLACK = 0.0001
+# Clothing within KEEP_CLOSE_DISTANCE of the skin lies on it even up to this much farther from it than from the body:
+# a skin that's an exact copy of the body ties with the body, exactly or within rounding, and comparing strictly gave
+# such clothing to the body, or to either, point by point. Farther out the comparison stays strict, as before, so
+# clothing tied with the body keeps Keep Close's guard against ending up inside it (see KEEP_SUNK_DISTANCE).
+SKIN_TIE = 0.0001
 # Clothing this close to the mesh's own skin takes the skin's correction (how far following the body's surface moves
 # it beyond the smooth move) in full, fading out by this distance, averaged over this many skin points around it
 # within this distance more than the nearest: clothing made over the skin keeps lying over it, at the gap it was
@@ -173,8 +178,8 @@ BRIDGE_TOLERANCE = 0.0015
 BRIDGE_SMOOTHING = 0.014
 # ...in at most this many passes.
 BRIDGE_PASSES = 100
-# Clothing closer than this to the source shape lies on the skin and follows it (a skin-tight suit keeps
-# following a crease that deepens); from this much farther out it moves with the crease-free shapes, in
+# Clothing closer than this to the source shape (or inside it) lies on the skin and follows it (a skin-tight suit
+# keeps following a crease that deepens); from this much farther out it moves with the crease-free shapes, in
 # between with a blend of both...
 BRIDGE_HUG = 0.003
 BRIDGE_BLEND = 0.003
@@ -188,7 +193,7 @@ BRIDGE_BLEND_WIDTH = 0.015
 # other.
 BRIDGE_DEPTH = 0.5
 
-# Hanging clothing: a stretch of clothing farther off the source shape than this (and not rigid or skin)...
+# Hanging clothing: a stretch of clothing farther out of the source shape than this (and not rigid or skin)...
 HANG_NEAR = 0.005
 # ...that reaches this far off it (see HANG_LOW), and is held at two or more separate places by the clothing around it
 # closer to the body, hangs between them: it moves as they do, filled in smoothly along its edges, instead of with the
@@ -962,17 +967,20 @@ class _Clothing:
         # Points at the same spot (split seams, touching parts) go the same way: work each out once.
         self.points, copies = np.unique(start, axis=0, return_inverse=True)
         self.copies = copies.reshape(-1)
-        self.distance = self.free = None
+        self.distance = self.free = self._signed = None
         if change.bridge > 0.0:
             self.distance = _distances(self.points, change.source, change._tree_tris)
-            self.free = _blend_shares(self.points, _smoothstep(BRIDGE_HUG, BRIDGE_HUG + BRIDGE_BLEND, self.distance))
+            # How far out of the body: clothing inside it lies on the skin as much as clothing on it does (by its
+            # distance alone, cloth 3 mm or more inside began moving with the crease-free shapes, as if off the skin).
+            above = np.maximum(self.signed(change), 0.0)
+            self.free = _blend_shares(self.points, _smoothstep(BRIDGE_HUG, BRIDGE_HUG + BRIDGE_BLEND, above))
             # Clothing down in a crease, nearer the skin than the crease-free surface over it, follows the skin.
             spanning = np.flatnonzero(self.free > 0.0)
             if len(spanning):
                 surface = change._from.bridged_surface(change.source, change.tris)
                 under = np.maximum(-surface.nearest(self.points[spanning]).distance, 0.0)
                 height = np.ones(len(self.points))
-                height[spanning] = self.distance[spanning] / np.maximum(self.distance[spanning] + under, 1e-12)
+                height[spanning] = above[spanning] / np.maximum(above[spanning] + under, 1e-12)
                 self.free = self.free * _smoothstep(BRIDGE_DEPTH, 1.0, _blend_shares(self.points, height))
         self._first = {}
         self._kept = {}
@@ -1023,12 +1031,21 @@ class _Clothing:
             self.distance = _distances(self.points, change.source, change._tree_tris)
         return self.distance
 
+    def signed(self, change):
+        """How far each point is from the source shape of ``change``, negative inside it (where the body has an inside
+        there; elsewhere the distance as `near` gives it)."""
+        if self._signed is None:
+            near = change._from.surface(change.source, change.tris).nearest(self.points)
+            self._signed = np.where(near.found & ~near.beyond, near.distance, self.near(change))
+        return self._signed
+
     def hanging(self, change, pairs, held):
         """The stretches of these points (joined by ``pairs``) hanging between places they're held at, with
         the points in ``held`` holding them, as `_hang` takes them (see `_hanging`), or None without any."""
         key = _digest(pairs, held)
         if key not in self._hung:
-            self._hung[key] = _hanging(self.points, pairs, self.near(change), held)
+            # Clothing inside the body hangs from nothing, however deep.
+            self._hung[key] = _hanging(self.points, pairs, self.signed(change), held)
         return self._hung[key]
 
     def first_step(self, change, crease_free):
@@ -1144,8 +1161,8 @@ class _KeepClose:
         self.height = near.distance
         self.close = near.found & ~near.beyond & (np.abs(self.height) < KEEP_CLOSE_DISTANCE)
         self.corners, self.source_weld, self.source_count = near.corners, source_surface._weld, len(source_surface.co)
-        # Points closer to the mesh's own skin (its points on the source shape and its triangles) than to the body
-        # keep their distance from the skin.
+        # Points closer to the mesh's own skin (its points on the source shape and its triangles) than to the body (or,
+        # within KEEP_CLOSE_DISTANCE of it, as close: see SKIN_TIE) keep their distance from the skin.
         self.on_skin = np.zeros(count, dtype=bool)
         self.skin_surface = self.skin_turns = None
         if skin is not None:
@@ -1154,7 +1171,9 @@ class _KeepClose:
             self.skin_turns = _turned_like(skin_surface, source_surface)
             on = skin_surface.nearest(start[self.first])
             body_gap = np.where(near.found & ~near.beyond, np.abs(self.height), np.inf)
-            self.on_skin = on.found & ~on.beyond & (np.abs(on.distance) < body_gap)
+            gap = np.abs(on.distance)
+            self.on_skin = on.found & ~on.beyond & (
+                (gap < body_gap) | ((gap <= body_gap + SKIN_TIE) & (gap < KEEP_CLOSE_DISTANCE)))
             self.height = np.where(self.on_skin, on.distance, self.height)
             self.close = (self.close & ~self.on_skin) | (self.on_skin & (np.abs(self.height) < KEEP_CLOSE_DISTANCE))
         # Points farther out, kept out of the body only (see KEEP_SUNK_DISTANCE).
@@ -1192,8 +1211,9 @@ def keep_close(start, moved, edges, source, target, tris, anchors=None, progress
     follow the leg, Keep Close would press a boot onto the To body's flat foot).
 
     With ``skin`` (the mesh's own skin: its points on the source shape, where they went, and its triangles), points
-    closer to the skin than to the body keep their distance from the skin instead, and never come closer to it
-    than they were (SKIN_PUSH_SLACK): a garment's skin is drawn with it, and clothing sinking into it shows.
+    closer to the skin than to the body (or, within KEEP_CLOSE_DISTANCE of it, as close: see SKIN_TIE) keep their
+    distance from the skin instead, and never come closer to it than they were (SKIN_PUSH_SLACK): a garment's skin is
+    drawn with it, and clothing sinking into it shows.
 
     ``measured`` is a _KeepClose of the same ``start``, ``edges``, ``source``, ``tris``, ``anchors`` and ``skin``,
     made before for another target.
@@ -1530,9 +1550,9 @@ def _joins(points, pairs):
 
 def _stretches(points, pairs, lengths, distance, held):
     """The stretches of clothing hanging between places it's held at (see HANG_FAR): of ``points`` (joined by
-    ``pairs`` of ``lengths``, see `_joins`, at ``distance`` from the body), those farther than HANG_NEAR off it and
-    not ``held`` (a mask), connected, reaching past HANG_LOW off it, with their neighbours closer to the body (or held) in
-    two or more places apart, and straps between them (see HANG_WIDTH).
+    ``pairs`` of ``lengths``, see `_joins`, at ``distance`` from the body, negative inside it), those farther than
+    HANG_NEAR out of it and not ``held`` (a mask), connected, reaching past HANG_LOW off it, with their neighbours
+    closer to the body (or held) in two or more places apart, and straps between them (see HANG_WIDTH).
 
     Returns a list of (the stretch's points, its neighbours holding it, how far off the body it reaches), the points
     as indices."""

@@ -903,6 +903,52 @@ def test_bridge_creases():
               1000 * error.max(), 1000 * np.median(error)))
 
 
+def test_clothing_inside_body():
+    # A sheet over the left breast's inner side 1 mm out, but for a patch 2.4 cm across in its middle 5 mm into the
+    # breast (or 5 mm out of it), where the crease-free shape lifts the cleavage's edge.
+    large, small, quads = resize.body_shapes()
+    tris = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+    grown = resizing.ShapeChange(large, small, tris, bridge=resizing.BRIDGE_RADIUS)
+    co, _sheet_quads = resize.grid(np.linspace(-0.075, 0.005, 21), np.linspace(-0.04, 0.04, 21), resize.body_front)
+    patch = (np.abs(co[:, 0] + 0.035) < 0.012) & (np.abs(co[:, 2]) < 0.012)
+    middle = (np.abs(co[:, 0] + 0.035) < 0.005) & (np.abs(co[:, 2]) < 0.005)
+    under = np.argmin(np.hypot(large[:, 0] + 0.035, large[:, 2]))
+    lift = float(np.linalg.norm(resizing.bridged(large, tris, resizing.BRIDGE_RADIUS)[under] - large[under]))
+    check(lift > 0.002, "inside the body: the crease-free shape lifts the skin under the patch ({:.1f} mm)".format(
+        lift * 1000))
+    normals = resize.front_normals(co[:, 0], co[:, 2])
+    free = {}
+    for side in (-1.0, 1.0):
+        sheet = co + np.where(patch, side * 0.005, 0.001)[:, None] * normals
+        depth = signed_distance(sheet[patch], large, quads)
+        check(np.allclose(depth, side * 0.005, atol=0.0005),
+              "inside the body: the patch {:s} the breast ({:.1f} to {:.1f} mm)".format(
+                  "in" if side < 0.0 else "out of", depth.min() * 1000, depth.max() * 1000))
+        clothing = resizing._Clothing(grown, sheet)
+        free[side] = clothing.free[clothing.copies]
+    check(free[1.0][middle].min() > 0.0,
+          "inside the body: 5 mm out, the patch moves partly with the crease-free shapes ({:.2f} at least)".format(
+              free[1.0][middle].min()))
+    check(free[-1.0].max() == 0.0,
+          "inside the body: 5 mm in, it lies on the skin and follows it ({:.2f} at most)".format(free[-1.0].max()))
+
+    # A bar 3 mm behind the chest's front from beside the breast to the cleavage, through the breast.
+    xs = np.linspace(-0.15, 0.0, 31)
+    bar, bar_quads = resize.grid(xs, np.array([-0.002, 0.002]),
+                                 lambda x, z: np.full(np.shape(x), resize.TORSO_FRONT + 0.003))
+    bar_edges = np.concatenate([bar_quads[:, [0, 1]], bar_quads[:, [1, 2]], bar_quads[:, [2, 3]], bar_quads[:, [3, 0]]])
+    still = resizing.ShapeChange(large, small, tris)
+    clothing = resizing._Clothing(still, bar)
+    pairs = clothing.copies[bar_edges]
+    loose = np.zeros(len(clothing.points), dtype=bool)
+    deepest = float(-signed_distance(bar, large, quads).min())
+    by_distance = resizing._hanging(clothing.points, pairs, clothing.near(still), loose)
+    check(deepest > resizing.HANG_FAR and by_distance is not None,
+          "inside the body: a bar through the breast, by its distance alone, would hang ({:.0f} mm deep)".format(
+              deepest * 1000))
+    check(clothing.hanging(still, pairs, loose) is None, "inside the body: ...but doesn't hang")
+
+
 def test_shared():
     """Changes from one source shape to several targets, sharing what they can (resizing.Shared), move clothing as
     each does alone; with more first-step pairs than kept, too."""
@@ -1048,6 +1094,26 @@ def test_keep_close_suit():
     seam_a = np.concatenate([layer * half_a + (len(resize.STRAP_XS[0]) - 1) * rows + np.arange(rows) for layer in (0, 1)])
     seam_b = count_a + np.concatenate([layer * half_b + np.arange(rows) for layer in (0, 1)])
     check(np.array_equal(moved[seam_a], moved[seam_b]), "keep close: the strap's seam between its objects stays closed")
+
+
+def test_keep_close_exact_skin():
+    # The mesh's own skin an exact copy of the body (its vertices and triangles), and a sheet over the left breast 2 mm
+    # out (lying on the skin), and 7 mm out (farther than Keep Close holds).
+    large, _small, quads = resize.body_shapes()
+    tris = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+    xs, zs = np.linspace(-0.11, -0.03, 21), np.linspace(-0.04, 0.04, 21)
+    near, sheet_quads = resize.offset_sheet(xs, zs, 0.002)
+    out = resize.offset_sheet(xs, zs, 0.007)[0]
+    sheet_edges = np.concatenate([sheet_quads[:, [0, 1]], sheet_quads[:, [1, 2]], sheet_quads[:, [2, 3]],
+                                  sheet_quads[:, [3, 0]]])
+    close = resizing._KeepClose(near, sheet_edges, large, tris, skin=(large, tris))
+    check(close.on_skin.all() and close.close.all(),
+          "keep close, skin a copy of the body: clothing on it lies on the skin ({:.0f}% of it)".format(
+              100.0 * close.on_skin.mean()))
+    farther = resizing._KeepClose(out, sheet_edges, large, tris, skin=(large, tris))
+    check(not farther.on_skin.any() and farther.sunk.all(),
+          "keep close, skin a copy of the body: clothing 7 mm out isn't on the skin, and is kept out of the body "
+          "({:.0f}% on the skin, {:.0f}% kept out)".format(100.0 * farther.on_skin.mean(), 100.0 * farther.sunk.mean()))
 
 
 def test_keep_covered():
