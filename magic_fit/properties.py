@@ -141,6 +141,8 @@ class SizeSetting(bpy.types.PropertyGroup):
     path: StringProperty()
     # Barely reshapes the body: listed under More.
     more: BoolProperty()
+    # The part of the body it reshapes (sizing.GROUPS), listed under: empty where that isn't known.
+    group: StringProperty()
     options: CollectionProperty(type=SizeOption)
     picked: IntProperty(min=0)
 
@@ -160,6 +162,7 @@ def sync_sizes(brush, keep=True):
     for setting in settings:
         item = brush.resize_sizes.add()
         item.name, item.label, item.kind, item.more = setting.name, setting.label, setting.kind, setting.more
+        item.group = setting.group
         item.path = setting.source[1] if setting.source is not None and setting.kind != 'KEY' else ""
         for option in setting.options[:MAX_OPTIONS]:
             entry = item.options.add()

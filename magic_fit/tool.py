@@ -1448,56 +1448,112 @@ def _draw_wrapped(context, layout, text, icon='NONE'):
         col.label(text=line, icon=icon if index == 0 else 'BLANK1')
 
 
-def _draw_shared(context, layout, settings, body, shared, sliders, picked):
-    """What every size shares: the chest sliders of each chest size picked, edited on ``body`` itself (``sliders``,
-    see sizing.chest_sliders), which the body parts take too, and the settings ``shared`` ({name: label}, see
-    sizing.shared_settings) with their picks."""
-    if sliders:
-        chest = settings.resize_sizes.get("chest_size")
-        if chest is not None:
-            values = sorted(picked("chest_size")) or [option.value for option in chest.options]
-            labels = [option.label for option in chest.options]
-            # Both bodies picked: a column is a YAB chest size and Lavabod's of the same keys.
-            names = [sizing.option_labels("chest_size", labels, lambda name, lava=lava: {lava} if name == "lavabod"
-                                          else picked(name)) for lava in (0.0, 1.0)]
-            # A row of column heads per body picked (Large, then Omoi).
-            heads = [{option.value: names[int(lava)][index] for index, option in enumerate(chest.options)}
-                     for lava in sorted(picked("lavabod") or {0.0})]
-            if len(heads) > 1 and heads[0] == heads[1]:
-                heads = heads[:1]
-        else:
-            values = sorted({value for blocks in sliders.values() for value in blocks})
-            heads = [{value: "{:g}".format(value) for value in values}]
-        values = [value for value in values if any(value in blocks for blocks in sliders.values())]
-        if values:
-            col = layout.column(align=True)
-            for words in heads:
-                split = col.split(factor=SIZE_LABEL_SHARE)
-                split.label(text="")
-                row = split.row(align=True)
-                for value in values:
-                    row.label(text=words.get(value, "{:g}".format(value)))
-            col = layout.column(align=True)
-            for name, blocks in sliders.items():
-                split = col.split(factor=SIZE_LABEL_SHARE)
-                split.alignment = 'RIGHT'
-                split.label(text=name)
-                row = split.row(align=True)
-                for value in values:
-                    block = blocks.get(value)
-                    if block is None:
-                        row.label(text="")
-                    else:
-                        row.prop(block, "value", text="", slider=True)
+def _slider_columns(settings, sliders, picked):
+    """The columns of the chest sliders ``sliders`` (see sizing.chest_sliders) to show: (the chest sizes picked that
+    have some, a row of column heads per body picked, {chest size: head})."""
+    chest = settings.resize_sizes.get("chest_size")
+    if chest is not None:
+        values = sorted(picked("chest_size")) or [option.value for option in chest.options]
+        labels = [option.label for option in chest.options]
+        # Both bodies picked: a column is a YAB chest size and Lavabod's of the same keys.
+        names = [sizing.option_labels("chest_size", labels, lambda name, lava=lava: {lava} if name == "lavabod"
+                                      else picked(name)) for lava in (0.0, 1.0)]
+        # A row of column heads per body picked (Large, then Omoi).
+        heads = [{option.value: names[int(lava)][index] for index, option in enumerate(chest.options)}
+                 for lava in sorted(picked("lavabod") or {0.0})]
+        if len(heads) > 1 and heads[0] == heads[1]:
+            heads = heads[:1]
+    else:
+        values = sorted({value for blocks in sliders.values() for value in blocks})
+        heads = [{value: "{:g}".format(value) for value in values}]
+    return [value for value in values if any(value in blocks for blocks in sliders.values())], heads
+
+
+def _draw_chest_sliders(layout, sliders, values, heads):
+    """The chest sliders ``sliders`` (see sizing.chest_sliders) of the chest sizes ``values``, under the column heads
+    ``heads`` (see _slider_columns)."""
+    col = layout.column(align=True)
+    for words in heads:
+        split = col.split(factor=SIZE_LABEL_SHARE)
+        split.label(text="")
+        row = split.row(align=True)
+        for value in values:
+            row.label(text=words.get(value, "{:g}".format(value)))
+    col = layout.column(align=True)
+    for name, blocks in sliders.items():
+        split = col.split(factor=SIZE_LABEL_SHARE)
+        split.alignment = 'RIGHT'
+        split.label(text=name)
+        row = split.row(align=True)
+        for value in values:
+            block = blocks.get(value)
+            if block is None:
+                row.label(text="")
+            else:
+                row.prop(block, "value", text="", slider=True)
+
+
+def _draw_shared_settings(context, layout, settings, shared, picked):
+    """The settings ``shared`` ({name: label}, see sizing.shared_settings) with their picks."""
     col = layout.column(align=True)
     for name, label in shared.items():
         item = settings.resize_sizes.get(name)
         _draw_size_setting(context, col, item, sizing.option_labels(
             name, [option.label for option in item.options], picked), label=label)
+
+
+def _draw_shared_note(context, layout, body, sliders):
+    """What the shared sliders and settings are: ``body``'s own keys (with ``sliders``), which body parts take too."""
     text = "Exported body parts take these too"
     if sliders:
         text = "The sliders are {:s}'s own keys. {:s}".format(body.name, text)
     _draw_wrapped(context, layout.column(), text, icon='INFO')
+
+
+def _draw_shared(context, layout, settings, body, shared, sliders, picked):
+    """What every size shares: the chest sliders of each chest size picked, edited on ``body`` itself (``sliders``,
+    see sizing.chest_sliders), which the body parts take too, and the settings ``shared`` ({name: label}, see
+    sizing.shared_settings) with their picks."""
+    if sliders:
+        values, heads = _slider_columns(settings, sliders, picked)
+        if values:
+            _draw_chest_sliders(layout, sliders, values, heads)
+    _draw_shared_settings(context, layout, settings, shared, picked)
+    _draw_shared_note(context, layout, body, sliders)
+
+
+# The Sizes section's groups (sizing.GROUPS) as it labels them.
+SIZE_GROUP_LABELS = {"BODY": "Body", "TOP": "Top", "BOTTOMS": "Bottoms", "HANDS": "Hands", "FEET": "Feet"}
+
+
+def _draw_size_groups(context, layout, settings, body, shared, sliders, picked, draw):
+    """The Sizes section's settings by the part of the body they reshape (sizing.GROUPS; under Body those it isn't
+    known for), a sub-panel per group, open. A group's settings every size shares (``shared``, see _draw_shared)
+    come after its picks (``draw(layout, item)``), marked, the chest sliders (``sliders``) the top's."""
+    for group in sizing.GROUPS:
+        items = [item for item in settings.resize_sizes if (item.group or "BODY") == group]
+        own = [item for item in items if item.name not in shared]
+        names = {item.name for item in items}
+        common = {name: label for name, label in shared.items() if name in names}
+        values, heads = _slider_columns(settings, sliders, picked) if sliders and group == "TOP" else ([], [])
+        if not (own or common or values):
+            continue
+        header, sub = layout.panel("magic_fit_resize_sizes_" + group.lower(), default_closed=False)
+        header.label(text=SIZE_GROUP_LABELS[group])
+        if sub is None:
+            continue
+        if own:
+            col = sub.column(align=True)
+            for item in own:
+                draw(col, item)
+        if common or values:
+            sub.label(text="Every size takes these", icon='LINKED')
+            if values:
+                _draw_chest_sliders(sub, sliders, values, heads)
+            if common:
+                _draw_shared_settings(context, sub, settings, common, picked)
+    if shared or sliders:
+        _draw_shared_note(context, layout, body, sliders)
 
 
 def _draw_resize_sizes(context, layout, settings, picks):
@@ -1530,26 +1586,30 @@ def _draw_resize_sizes(context, layout, settings, picks):
         labels = sizing.option_labels(item.name, [option.label for option in item.options], picked)
         _draw_size_setting(context, layout, item, labels)
 
-    # The settings and chest sliders every size shares are listed apart.
+    # The settings and chest sliders every size shares are listed apart: in their groups where the settings have
+    # them, else in one list (from head to toe) after them.
     shared = sizing.shared_settings({item.name: item.path for item in items})
     sliders = sizing.chest_sliders(body)
-    col = panel.column(align=True)
-    for item in items:
-        if not item.more and item.name not in shared:
-            draw(col, item)
-    more = [item for item in items if item.more and item.name not in shared]
-    if more:
-        header, sub = panel.panel("magic_fit_resize_sizes_more", default_closed=True)
-        header.label(text="More ({:d})".format(len(more)))
-        if sub is not None:
-            col = sub.column(align=True)
-            for item in more:
+    if any(item.group for item in items):
+        _draw_size_groups(context, panel, settings, body, shared, sliders, picked, draw)
+    else:
+        col = panel.column(align=True)
+        for item in items:
+            if not item.more and item.name not in shared:
                 draw(col, item)
-    if shared or sliders:
-        header, sub = panel.panel("magic_fit_resize_sizes_shared", default_closed=False)
-        header.label(text="Shared by All Sizes")
-        if sub is not None:
-            _draw_shared(context, sub, settings, body, shared, sliders, picked)
+        more = [item for item in items if item.more and item.name not in shared]
+        if more:
+            header, sub = panel.panel("magic_fit_resize_sizes_more", default_closed=True)
+            header.label(text="More ({:d})".format(len(more)))
+            if sub is not None:
+                col = sub.column(align=True)
+                for item in more:
+                    draw(col, item)
+        if shared or sliders:
+            header, sub = panel.panel("magic_fit_resize_sizes_shared", default_closed=False)
+            header.label(text="Shared by All Sizes")
+            if sub is not None:
+                _draw_shared(context, sub, settings, body, shared, sliders, picked)
     if picks is None:
         return
     col = panel.column()

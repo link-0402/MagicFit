@@ -146,7 +146,7 @@ def picked(brush):
         options = [sizing.Option(option.value, option.label, option.word) for option in item.options]
         setting = sizing.Setting(item.name, item.label, item.kind, options, None,
                                  (None, item.path) if item.path else None)
-        setting.more = item.more
+        setting.more, setting.group = item.more, item.group
         settings.append(setting)
     now = sizing.now_values(body, [setting.name for setting in settings])
     for setting in settings:

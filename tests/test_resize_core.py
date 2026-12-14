@@ -1889,6 +1889,79 @@ def test_shared_sliders():
                 kind))
 
 
+def part_groups(obj, ends=True):
+    """Give the chest of mesh ``obj`` (see resize) vertex groups naming body parts: thighs below z = -0.095, 2 to
+    10 cm off the middle, with ``ends`` a left hand past x = -0.152 and a right foot below z = -0.12 in the middle,
+    and the spine (the torso) the rest. Returns {group name: mask}."""
+    co = resize.positions(obj)
+    x, z = co[:, 0], co[:, 2]
+    legs = (z < -0.095) & (np.abs(x) > 0.02) & (np.abs(x) < 0.1)
+    masks = {"LeftThigh": legs & (x < 0.0), "RightThigh": legs & (x > 0.0)}
+    if ends:
+        masks.update({"LeftHand": x < -0.152, "RightFoot": (z < -0.12) & (np.abs(x) <= 0.02)})
+    masks["Spine"] = ~np.any(list(masks.values()), axis=0)
+    for name, mask in masks.items():
+        add_group(obj, name, mask)
+    return masks
+
+
+def test_size_groups():
+    """Settings are grouped by the part of the body they reshape, where its weights tell its parts."""
+    body, _garments = resize.devkit_body()
+    settings, _problems = listed(body)
+    check(all(setting.group == "" for setting in settings.values()), "groups: none without parts")
+
+    # Keys nothing drives, each moving a part: the waist is a quarter of the way from the legs' top (-0.1) to the
+    # torso's (0.12), at -0.045.
+    body, _garments = resize.build()
+    masks = part_groups(body)
+    co = resize.positions(body)
+    z = co[:, 2]
+    front = np.array((0.0, -1.0, 0.0))
+    moves = {"Hand": masks["LeftHand"][:, None] * (0.01, 0.0, 0.0),
+             "Foot": masks["RightFoot"][:, None] * (0.0, 0.0, -0.01),
+             "Hips": 0.005 * (masks["Spine"] & (z < -0.06) & (z > -0.09))[:, None] * front,
+             "Chest": 0.005 * (z > 0.03)[:, None] * front,
+             "Whole": 0.002 * np.ones((len(z), 1)) * front}
+    for name, move in moves.items():
+        block = body.shape_key_add(name=name, from_mix=False)
+        block.data.foreach_set("co", (co + move).astype(np.float32).ravel())
+        block.value = 0.0
+    groups = {setting.name: setting.group for setting in sizing.body_settings(body)[0]}
+    expected = {"key:Hand": "HANDS", "key:Foot": "FEET", "key:Hips": "BOTTOMS", "key:Chest": "TOP",
+                "key:Small": "TOP", "key:Whole": "BODY"}
+    check(groups == expected, "groups: by the part a key moves, the torso below the waist the bottoms, several parts "
+                              "the body ({!s})".format(groups))
+
+    # The devkit's settings, and one that moves nothing.
+    body, _garments = resize.devkit_body()
+    part_groups(body, ends=False)
+    driver = bpy.data.objects.new("Driver", None)
+    bpy.context.scene.collection.objects.link(driver)
+    driver["Still"] = False
+    still = body.shape_key_add(name="Still", from_mix=False)
+    resize.drive_by_object(body.data.shape_keys, "Still", driver, '["Still"]')
+    settings, _problems = listed(body)
+    groups = {name: setting.group for name, setting in settings.items()}
+    check(groups["chest_size"] == groups["lavabod"] == "TOP" and groups["buff"] == "BODY" and groups["Still"] == ""
+          and all(group in sizing.GROUPS for name, group in groups.items() if name != "Still"),
+          "groups: the devkit's settings, none for one that moves nothing ({!s})".format(groups))
+    brush = reset_settings()
+    brush.resize_from_object = body
+    brush.resize_use_sizes = True
+    picks = api.picked(brush)
+    check({item.name: item.group for item in brush.resize_sizes} == groups
+          and {setting.name: setting.group for setting in picks.settings} == groups,
+          "groups: kept in the panel's list, and in what it picks")
+    order = [setting.name for setting in sizing.body_settings(body)[0]]
+    body.vertex_groups.clear()
+    check([setting.name for setting in sizing.body_settings(body)[0]] == order,
+          "groups: the settings' order doesn't change with them")
+    body.shape_key_remove(still)
+    bpy.data.objects.remove(driver)
+    reset_settings()
+
+
 def test_follows_through_part():
     body, _garments = resize.devkit_body()
     part = resize.devkit_part(body, "0.1 Torso")

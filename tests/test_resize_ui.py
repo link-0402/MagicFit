@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import resize  # noqa: E402
 import magic_fit  # noqa: E402
-from magic_fit import operators, resizing, sizing  # noqa: E402
+from magic_fit import operators, resizing, sizing, tool  # noqa: E402
 
 SHOTS = os.environ.get("MF_SCREENSHOTS")
 FAILURES = []
@@ -30,6 +30,20 @@ def check(condition, message):
     print(("ok:   " if condition else "FAIL: ") + message)
     if not condition:
         FAILURES.append(message)
+
+
+class Recorder:
+    """Stands in for a UILayout: keeps what is drawn on it, as (call, text, args). ``panel`` returns a header and a
+    body, as UILayout.panel does."""
+
+    def __init__(self, drawn):
+        object.__setattr__(self, "drawn", drawn)
+
+    def __getattr__(self, name):
+        def call(*args, **kwargs):
+            self.drawn.append((name, kwargs.get("text"), args))
+            return (Recorder(self.drawn), Recorder(self.drawn)) if name == "panel" else Recorder(self.drawn)
+        return call
 
 
 class Env:
@@ -348,6 +362,53 @@ def steps():
         yield 0.5
     check(shown() == after and bpy.context.mode == 'OBJECT' and corner() == edited,
           "detect: redo switches them again ({}, {})".format(shown(), bpy.context.mode))
+
+    # --- The Sizes section: in one list for a body whose weights tell no parts, grouped by them for one whose do.
+    def sizes_drawn():
+        drawn = []
+        settings = bpy.context.scene.body_fit_brush
+        with bpy.context.temp_override(window=env.window, area=env.area, region=sidebar):
+            tool._draw_resize_sizes(bpy.context, Recorder(drawn), settings, operators.resize_sizes(settings))
+        return ([args[0] for call, _text, args in drawn if call == 'panel'],
+                [text for call, text, _args in drawn if call == 'label' and text])
+
+    body, _garments = resize.devkit_body()
+    settings = bpy.context.scene.body_fit_brush
+    settings.resize_from_object = body
+    settings.resize_use_sizes = True
+    panels, labels = sizes_drawn()
+    check("magic_fit_resize_sizes_shared" in panels and "Shared by All Sizes" in labels
+          and not any(panel.startswith("magic_fit_resize_sizes_top") for panel in panels),
+          "sizes: without parts, one list and Shared by All Sizes ({!s})".format(panels))
+    co = resize.positions(body)
+    legs = (co[:, 2] < -0.095) & (np.abs(co[:, 0]) > 0.02) & (np.abs(co[:, 0]) < 0.1)
+    for name, members in (("LeftThigh", legs & (co[:, 0] < 0.0)), ("RightThigh", legs & (co[:, 0] > 0.0)),
+                          ("Spine", ~legs)):
+        body.vertex_groups.new(name=name).add(np.flatnonzero(members).tolist(), 1.0, 'REPLACE')
+    with env.override(sidebar):
+        bpy.ops.magic_fit.resize_sizes_read()
+    for area in env.window.screen.areas:
+        area.tag_redraw()
+    yield 0.3
+    env.screenshot("resize_07_size_groups.png")
+    panels, labels = sizes_drawn()
+    groups = {item.name: item.group for item in bpy.context.scene.body_fit_brush.resize_sizes}
+    check("magic_fit_resize_sizes_top" in panels and "Top" in labels and "Every size takes these" in labels
+          and "Shared by All Sizes" not in labels and not any(text.startswith("More (") for text in labels)
+          and "The sliders are Body's own keys" in " ".join(labels),
+          "sizes: grouped, the chest sliders under Top, marked, the note kept ({!s}, {!s}, {!s})".format(
+              panels, labels, groups))
+    # A setting every size shares (as the devkit's Genitalia) comes after its group's picks, marked.
+    shared_settings = sizing.shared_settings
+    sizing.shared_settings = lambda paths: {"alt_hips": "Alt Hips"}
+    try:
+        _panels, labels = sizes_drawn()
+    finally:
+        sizing.shared_settings = shared_settings
+    bottoms = labels[labels.index("Bottoms"):] if "Bottoms" in labels else []
+    check(labels.count("Alt Hips") == 1 and "Alt Hips" in bottoms and "Every size takes these" in bottoms
+          and bottoms.index("Every size takes these") < bottoms.index("Alt Hips"),
+          "sizes: a shared setting under its group's marker ({!s})".format(labels))
 
 
 def run():

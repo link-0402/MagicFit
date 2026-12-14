@@ -36,7 +36,8 @@ import re
 import bpy
 import numpy as np
 
-from .resizing import ResizeError, _driven, _group_weights, _key_positions, _transform, _tris, _vertex_areas
+from .resizing import (ResizeError, _driven, _group_weights, _key_positions, _transform, _tris, _vertex_areas,
+                       part_labels)
 
 # A setting that is a shape key nothing drives is named after the key with this in front.
 KEY_PREFIX = "key:"
@@ -49,6 +50,14 @@ MAX_RANGE = 12
 MAIN_REACH = 0.0003
 # ...unless there are this many settings or fewer.
 FEW_SETTINGS = 6
+# The groups the Sizes section lists settings in, by where they reshape the body: several parts of it, the top
+# (chest, arms, neck, head), the bottoms (hips, legs), the hands, the feet.
+GROUPS = ("BODY", "TOP", "BOTTOMS", "HANDS", "FEET")
+# A setting goes in the group of the part that takes this share of its moves (over the body's area, its options
+# together), else in BODY.
+GROUP_SHARE = 0.75
+# The torso is the bottoms up to this far from the top of the legs to the top of the torso, the top above.
+WAIST = 0.25
 # Picks make at most this many sizes.
 MAX_SIZES = 64
 # A key counts as on from this value.
@@ -87,15 +96,17 @@ class Setting:
     for people. ``kind`` is 'ENUM', 'BOOL', 'NUMBER' or 'KEY'. ``options`` are the values it can take (Option),
     ``current`` the value it has now (None where it can't be read). ``reach`` is how much it reshapes the body (its
     mean move over the body's area, in meters, for the option that moves it most) and ``height`` where (up the
-    body, in world space). ``more`` marks those that barely do, listed after the others.
+    body, in world space). ``more`` marks those that barely do, listed after the others. ``group`` (one of GROUPS)
+    is the part of the body it reshapes, "" where that isn't known.
     """
 
-    __slots__ = ("name", "label", "kind", "options", "current", "reach", "height", "more", "source")
+    __slots__ = ("name", "label", "kind", "options", "current", "reach", "height", "more", "group", "source")
 
     def __init__(self, name, label, kind, options, current, source=None):
         self.name, self.label, self.kind, self.options, self.current = name, label, kind, options, current
         self.reach = self.height = 0.0
         self.more = False
+        self.group = ""
         # (owner, path) the current value is read from.
         self.source = source
 
@@ -857,8 +868,9 @@ class _Moves:
             self._deltas[name] = delta @ self.matrix[:3, :3].T
         return self._deltas[name]
 
-    def measure(self, before, after):
-        """(mean move over the body's area, its height) from key values ``before`` to ``after``."""
+    def lengths(self, before, after):
+        """How far each vertex moves from key values ``before`` to ``after``, times its area; None when no key
+        changes."""
         move = None
         for name, value in after.items():
             change = value - before.get(name, 0.0)
@@ -866,12 +878,46 @@ class _Moves:
                 step = change * self.delta(name)
                 move = step if move is None else move + step
         if move is None:
+            return None
+        return np.linalg.norm(move, axis=1) * self.area
+
+    def measure(self, length):
+        """(mean move over the body's area, its height) of the moves ``length`` (see lengths)."""
+        if length is None:
             return 0.0, 0.0
-        length = np.linalg.norm(move, axis=1) * self.area
         total = float(length.sum())
         if total <= 0.0:
             return 0.0, 0.0
         return total / max(float(self.area.sum()), 1e-30), float((length * self.height).sum() / total)
+
+    def regions(self):
+        """The group (index into GROUPS) of each vertex, by the body part it's on (see resizing.part_labels), -1 for
+        none; None when its weights don't tell its parts. The torso is the bottoms below the waist (see WAIST), the
+        top above (all of it on a body without legs)."""
+        from . import lineup
+        labels = part_labels(self.obj)
+        if labels is None:
+            return None
+
+        def group(part):
+            kind = part.rsplit("_", 1)[0]
+            if kind == "hand" or part in lineup.DIGIT_PARTS:
+                return "HANDS"
+            if kind == "foot":
+                return "FEET"
+            return "BOTTOMS" if kind in ("thigh", "shin") else "TOP"
+
+        # A label of -1 takes the last entry: none.
+        table = np.array([GROUPS.index(group(part)) for part in lineup.PARTS] + [-1])
+        regions = table[labels]
+        torso = labels == lineup.PART_INDEX[lineup.TORSO]
+        legs = np.isin(labels, [lineup.PART_INDEX[lineup.part_name(kind, side)]
+                                for kind in ("thigh", "shin") for side in lineup.SIDES])
+        if torso.any() and legs.any():
+            top = float(self.height[legs].max())
+            waist = top + WAIST * (float(self.height[torso].max()) - top)
+            regions[torso & (self.height < waist)] = GROUPS.index("BOTTOMS")
+        return regions
 
 
 def body_settings(obj):
@@ -937,12 +983,17 @@ def body_settings(obj):
 
 
 def _measure(obj, settings, keys):
-    """Measure how much each of ``settings`` reshapes ``obj`` (reach, height), and label the numbers of number
-    settings that tell nothing about them with the keys they turn on."""
+    """Measure how much each of ``settings`` reshapes ``obj`` (reach, height) and where (group, where its weights
+    tell its parts), and label the numbers of number settings that tell nothing about them with the keys they turn
+    on."""
     moves = _Moves(obj)
+    regions = moves.regions()
+    labelled = None if regions is None else regions >= 0
     now = _effective(keys, {})
     for setting in settings:
         turned_on = {}
+        # Its moves, the options other than its value now together: in all, and on each group's part.
+        moved, shares = 0.0, np.zeros(len(GROUPS))
         for option in setting.options:
             if setting.current is not None and option.value == setting.current:
                 after = now
@@ -951,10 +1002,17 @@ def _measure(obj, settings, keys):
                     after = _effective(keys, _work_out(keys, {setting.name: option.value}))
                 except ResizeError:
                     continue
-                reach, height = moves.measure(now, after)
+                length = moves.lengths(now, after)
+                reach, height = moves.measure(length)
                 if reach > setting.reach:
                     setting.reach, setting.height = reach, height
+                if regions is not None and length is not None:
+                    moved += float(length.sum())
+                    shares += np.bincount(regions[labelled], weights=length[labelled], minlength=len(GROUPS))
             turned_on[option.value] = [name for name, value in after.items() if value >= ON]
+        if moved > 0.0:
+            best = int(np.argmax(shares))
+            setting.group = GROUPS[best] if shares[best] >= GROUP_SHARE * moved else "BODY"
         if setting.kind == 'NUMBER' and all(option.label == "{:g}".format(option.value) for option in setting.options):
             everywhere = set.intersection(*(set(names) for names in turned_on.values())) if turned_on else set()
             lowest = min(option.value for option in setting.options)
