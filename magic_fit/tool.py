@@ -8,7 +8,7 @@ import bpy
 import gpu
 from gpu.types import GPUBatch, GPUVertBuf, GPUVertFormat
 
-from . import clipping, facing, hairing, hairrig, restoring, sizing, tabs
+from . import clipping, facing, filebodies, hairing, hairrig, restoring, sizing, tabs
 from .operators import (
     FACE_REPAIRS,
     MAGIC_FIT_OT_body_fit,
@@ -39,10 +39,13 @@ from .operators import (
     MAGIC_FIT_OT_pick_face,
     MAGIC_FIT_OT_pick_hair_skeleton,
     MAGIC_FIT_OT_resize,
+    MAGIC_FIT_OT_resize_bodies_read,
+    MAGIC_FIT_OT_resize_clear_file_body,
     MAGIC_FIT_OT_resize_detect_from,
     MAGIC_FIT_OT_resize_pick,
     MAGIC_FIT_OT_resize_sizes_read,
     MAGIC_FIT_OT_resize_subdivide,
+    MAGIC_FIT_OT_resize_to_file_body,
     MAGIC_FIT_OT_restore_structure,
     MAGIC_FIT_OT_skirt_weights,
     MAGIC_FIT_OT_squish,
@@ -1556,12 +1559,19 @@ def _draw_size_groups(context, layout, settings, body, shared, sliders, picked, 
         _draw_shared_note(context, layout, body, sliders)
 
 
-def _draw_resize_sizes(context, layout, settings, picks):
+def _draw_resize_sizes(context, layout, settings, picks, choice):
     """The Sizes section: the settings the To body's (else the From body's) shape keys follow, with the values to
-    resize to, and the sizes that makes (``picks``, see resize_sizes)."""
-    body = settings.resize_to_object or settings.resize_from_object
-    if body is None or body.type != 'MESH' or not (len(settings.resize_sizes) or sizing.offers_sizes(body)):
-        return
+    resize to, and the sizes that makes (``picks``, see resize_sizes). ``choice``: the To Body from a file
+    (filebodies.Picked), or None."""
+    if choice is not None:
+        # Its settings as read from the file; it has no chest sliders here to edit.
+        body = None
+        if not (len(settings.resize_sizes) or choice.body is None or choice.body.settings):
+            return
+    else:
+        body = settings.resize_to_object or settings.resize_from_object
+        if body is None or body.type != 'MESH' or not (len(settings.resize_sizes) or sizing.offers_sizes(body)):
+            return
     header, panel = layout.panel("magic_fit_resize_sizes", default_closed=False)
     header.use_property_split = False
     header.prop(settings, "resize_use_sizes")
@@ -1589,7 +1599,7 @@ def _draw_resize_sizes(context, layout, settings, picks):
     # The settings and chest sliders every size shares are listed apart: in their groups where the settings have
     # them, else in one list (from head to toe) after them.
     shared = sizing.shared_settings({item.name: item.path for item in items})
-    sliders = sizing.chest_sliders(body)
+    sliders = sizing.chest_sliders(body) if body is not None else {}
     if any(item.group for item in items):
         _draw_size_groups(context, panel, settings, body, shared, sliders, picked, draw)
     else:
@@ -1623,6 +1633,37 @@ def _draw_resize_sizes(context, layout, settings, picks):
             icon='SHAPEKEY_DATA')
 
 
+class MAGIC_FIT_MT_resize_file_bodies(bpy.types.Menu):
+    """Resize to a body in another file, listed under Resize Bodies in Magic Fit's preferences, without copying it in"""
+    bl_label = "To Body From a File"
+
+    def draw(self, context):
+        layout = self.layout
+        files = filebodies.listed()
+        if not files:
+            layout.label(text="List files under Resize Bodies in Magic Fit's preferences (Edit > Preferences > "
+                              "Add-ons)", icon='INFO')
+            return
+        for path, survey in files:
+            layout.label(text=os.path.basename(path), icon='FILE_BLEND')
+            if survey is None:
+                # Never read here: reading takes a Blender of its own, seconds long.
+                layout.operator(MAGIC_FIT_OT_resize_bodies_read.bl_idname,
+                                text="Changed since it was read: Read Again", icon='FILE_REFRESH').path = path
+                continue
+            if survey.error or not survey.bodies:
+                layout.label(text=survey.text, icon='ERROR')
+                continue
+            for body in survey.bodies:
+                row = layout.row()
+                # Shown, so it's clear why it isn't offered (its tooltip says).
+                row.enabled = body.safe
+                button = row.operator(MAGIC_FIT_OT_resize_to_file_body.bl_idname, text=body.text,
+                                      icon='OUTLINER_OB_MESH' if body.kind == 'MESH' else 'OUTLINER_OB_ARMATURE')
+                button.path, button.body = path, body.key
+            layout.separator()
+
+
 # UILayout.prop takes a placeholder from Blender 4.1 on.
 _HAS_PLACEHOLDER = 'placeholder' in bpy.types.UILayout.bl_rna.functions['prop'].parameters.keys()
 
@@ -1643,9 +1684,23 @@ class VIEW3D_PT_resize_sidebar(tabs.TabPanel, bpy.types.Panel):
         row.prop(settings, "resize_from_object")
         # The From body switched to the size the clothing's skin was made on.
         row.operator(MAGIC_FIT_OT_resize_detect_from.bl_idname, text="", icon='VIEWZOOM')
-        col.prop(settings, "resize_to_object")
+        # The To Body: a mesh in the scene, or a body in a file listed in the preferences (the menu beside it).
+        choice = filebodies.picked(settings)
+        row = col.row(align=True)
+        if choice is None:
+            row.prop(settings, "resize_to_object")
+        else:
+            split = row.split(factor=SIZE_LABEL_SHARE, align=True)
+            split.alignment = 'RIGHT'
+            split.label(text="To Body")
+            sub = split.row(align=True)
+            sub.alert = choice.problem() is not None
+            # The body first: a narrow sidebar cuts the file's name off.
+            sub.label(text=choice.short_name)
+            sub.operator(MAGIC_FIT_OT_resize_clear_file_body.bl_idname, text="", icon='X')
+        row.menu(MAGIC_FIT_MT_resize_file_bodies.__name__, text="", icon='FILE_BLEND')
         row = col.row()
-        row.active = settings.resize_to_object not in (None, body)
+        row.active = settings.resize_to_object not in (None, body) or choice is not None
         row.prop(settings, "resize_match")
 
         # The From body's sliders set to a body imported from a mod.
@@ -1658,7 +1713,7 @@ class VIEW3D_PT_resize_sidebar(tabs.TabPanel, bpy.types.Panel):
 
         # Read once for the whole panel: reading them walks every driver of the body.
         picks = resize_sizes(settings)
-        _draw_resize_sizes(context, layout, settings, picks)
+        _draw_resize_sizes(context, layout, settings, picks, choice)
 
         header, panel = layout.panel("magic_fit_resize_keys", default_closed=not settings.resize_use_keys)
         header.use_property_split = False
@@ -1667,7 +1722,9 @@ class VIEW3D_PT_resize_sidebar(tabs.TabPanel, bpy.types.Panel):
             panel.active = settings.resize_use_keys
             col = panel.column()
             _draw_key_search(col, settings, "resize_from_key", body, "From Shapekey")
-            _draw_key_search(col, settings, "resize_to_key", settings.resize_to_object or body, "To Shapekey")
+            # A body from a file has none to pick: its keys follow its sizes.
+            _draw_key_search(col, settings, "resize_to_key", None if choice is not None else
+                             settings.resize_to_object or body, "To Shapekey")
 
         header, panel = layout.panel("magic_fit_resize_options", default_closed=True)
         header.label(text="Options")
@@ -2087,6 +2144,7 @@ classes = (
     VIEW3D_PT_fit_slide_sidebar,
     VIEW3D_PT_clipping_sidebar,
     VIEW3D_PT_squish_sidebar,
+    MAGIC_FIT_MT_resize_file_bodies,
     VIEW3D_PT_resize_sidebar,
     VIEW3D_PT_line_up_sidebar,
     VIEW3D_PT_texture_relax_sidebar,

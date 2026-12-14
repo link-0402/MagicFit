@@ -16,9 +16,9 @@ from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.geometry import intersect_line_line, intersect_line_plane
 
-from . import (api, connecting, earring, easing, facedata, facing, fitting, goals, hairing, hairlineup, hairrig, heeling,
-               lineup, mending, moving, painting, pieces, refining, relaxing, resizing, restoring, sizing, skirting,
-               sliders, sliding, smoothing, sourcebody, squishing, straighten, tabs)
+from . import (api, connecting, earring, easing, facedata, facing, filebodies, fitting, goals, hairing, hairlineup,
+               hairrig, heeling, lineup, mending, moving, painting, pieces, refining, relaxing, resizing, restoring,
+               sizing, skirting, sliders, sliding, smoothing, sourcebody, squishing, straighten, tabs)
 from .cplus import rig as cplus_rig
 from .properties import COMING_MODES, SQUISH_MODES, sync_sizes
 from .robust_transfer import dependencies
@@ -672,26 +672,33 @@ def check_resize_ready(context, picks=UNREAD):
         picks = resize_sizes(settings)
     if picks is not None and picks.too_many:
         return api.too_many_sizes()
-    alone = body is not None and settings.resize_to_object in (None, body) and not settings.resize_use_keys
-    if alone and not settings.resize_use_sizes:
-        sized = body.type == 'MESH' and sizing.offers_sizes(body)
-        return "Pick a To Body, or turn on {:s}Use Shapekeys".format("Sizes or " if sized else "")
-    if settings.resize_use_sizes and picks is None and alone:
-        if settings.resize_sizes_problem:
-            return settings.resize_sizes_problem
-        if sizing.offers_sizes(settings.resize_to_object or body):
-            return "List the body's sizes"
-        return "'{:s}' has no sizes: pick a To Body".format(body.name)
-    from_key, to_key = resize_keys(settings)
-    # Which sizes change takes only the settings' values: the drivers are worked out when Resize runs (they can be
-    # hundreds, and this runs on every redraw).
-    sizes_change = picks is not None and bool(picks.changed)
-    if picks is not None and not sizes_change and settings.resize_to_object in (None, body) and not (from_key or to_key):
-        return "The body shows these sizes now: pick others"
-    problem = resizing.check_shapes(body, from_key, settings.resize_to_object, to_key, settings.resize_match,
-                                    sizes_change)
-    if problem is not None:
-        return problem
+    choice = filebodies.picked(settings)
+    if choice is not None:
+        problem = choice.problem() or _file_body_problem(settings, choice)
+        if problem is not None:
+            return problem
+    else:
+        alone = body is not None and settings.resize_to_object in (None, body) and not settings.resize_use_keys
+        if alone and not settings.resize_use_sizes:
+            sized = body.type == 'MESH' and sizing.offers_sizes(body)
+            return "Pick a To Body, or turn on {:s}Use Shapekeys".format("Sizes or " if sized else "")
+        if settings.resize_use_sizes and picks is None and alone:
+            if settings.resize_sizes_problem:
+                return settings.resize_sizes_problem
+            if sizing.offers_sizes(settings.resize_to_object or body):
+                return "List the body's sizes"
+            return "'{:s}' has no sizes: pick a To Body".format(body.name)
+        from_key, to_key = resize_keys(settings)
+        # Which sizes change takes only the settings' values: the drivers are worked out when Resize runs (they can
+        # be hundreds, and this runs on every redraw).
+        sizes_change = picks is not None and bool(picks.changed)
+        if (picks is not None and not sizes_change and settings.resize_to_object in (None, body)
+                and not (from_key or to_key)):
+            return "The body shows these sizes now: pick others"
+        problem = resizing.check_shapes(body, from_key, settings.resize_to_object, to_key, settings.resize_match,
+                                        sizes_change)
+        if problem is not None:
+            return problem
     targets = resize_targets(context)
     if not targets:
         return "Select the meshes to resize"
@@ -702,13 +709,67 @@ def check_resize_ready(context, picks=UNREAD):
     return None
 
 
+def _file_body_problem(settings, choice):
+    """Why Resize can't go from the From Body to the To Body from a file (``choice``, a filebodies.Picked), as far as
+    what was read of the file tells, or None: the rest is checked once it's appended, as Resize runs."""
+    body = settings.resize_from_object
+    if body is None:
+        return "Pick the From Body"
+    if body.type != 'MESH':
+        return "The From Body must be a mesh"
+    from_key = resize_keys(settings)[0]
+    keys = body.data.shape_keys
+    if from_key and (keys is None or keys.key_blocks.get(from_key) is None):
+        return "'{:s}' has no shape key '{:s}'".format(body.name, from_key)
+    if keys is not None and not keys.use_relative:
+        return "'{:s}' uses absolute shape keys, which Resize can't mix".format(body.name)
+    found = choice.body
+    if found is None:
+        return None
+    if settings.resize_match == 'VERTICES' and found.vertices != len(body.data.vertices):
+        return "'{:s}' and '{:s}' have different vertices: match them by UV map or shape".format(body.name,
+                                                                                                 choice.name)
+    if settings.resize_match == 'UV':
+        if body.data.uv_layers.active is None:
+            return "'{:s}' has no UV map to match it to '{:s}' by".format(body.name, choice.name)
+        if not found.uv:
+            return "'{:s}' has no UV map to match it to '{:s}' by".format(choice.name, body.name)
+    return None
+
+
+def refresh_file_body(settings):
+    """Read the file of the Auto Resize panel's To Body from a file again when it changed since it was read (its
+    sizes listed again, the picks kept). Returns its filebodies.Picked, or None for a To Body in the scene. Raises
+    ResizeError when it can't be resized to."""
+    if settings.resize_to_file:
+        # A change of the last moment counts too (redraws take the file's stamp as it was for a moment).
+        filebodies.stamp(bpy.path.abspath(settings.resize_to_file), fresh=True)
+    choice = filebodies.picked(settings)
+    if choice is None:
+        return None
+    if choice.survey is None and choice.listed and os.path.isfile(choice.path):
+        filebodies.read(choice.path)
+        if settings.resize_use_sizes:
+            sync_sizes(settings)
+        choice = filebodies.picked(settings)
+    problem = choice.problem()
+    if problem is not None:
+        raise resizing.ResizeError(problem)
+    return choice
+
+
 def resize_key_names(settings, picks=None):
     """Names of the shape keys Resize adds, one per size it makes: the To shape's name (or the Key Name setting), or
     with Sizes, each size's (after the Key Name, with several)."""
     body = settings.resize_from_object
-    other = settings.resize_to_object or body
-    to_key = resize_keys(settings)[1]
-    label = resizing.shape_label(other, to_key, body) if other is not None else ""
+    choice = filebodies.picked(settings)
+    if choice is not None:
+        # Named after the file (its shown body) or the mesh: a file body has no To Shapekey.
+        to_key, label = "", choice.key_label
+    else:
+        other = settings.resize_to_object or body
+        to_key = resize_keys(settings)[1]
+        label = resizing.shape_label(other, to_key, body) if other is not None else ""
     changed = picks.changed if picks is not None else []
     if not changed:
         return [settings.resize_key_name or label or "Resized"]
@@ -4249,15 +4310,94 @@ class MAGIC_FIT_OT_resize_sizes_read(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         settings = context.scene.body_fit_brush
+        if settings.resize_to_file:
+            return True
         body = settings.resize_to_object or settings.resize_from_object
         return body is not None and body.type == 'MESH'
 
     def execute(self, context):
         settings = context.scene.body_fit_brush
+        choice = filebodies.picked(settings)
+        if choice is not None:
+            # The file is read again: it may have changed in ways its time doesn't tell (copied over).
+            filebodies.read(choice.path, again=True)
+            choice = filebodies.picked(settings)
+            problem = choice.problem()
+            if problem is not None:
+                settings.resize_sizes.clear()
+                self.report({'WARNING'}, problem)
+                return {'FINISHED'}
         sync_sizes(settings, keep=False)
         if not len(settings.resize_sizes):
-            self.report({'WARNING'}, settings.resize_sizes_problem or "'{:s}' has no sizes to pick".format(
-                (settings.resize_to_object or settings.resize_from_object).name))
+            body = settings.resize_to_object or settings.resize_from_object
+            name = choice.name if choice is not None else body.name
+            self.report({'WARNING'}, settings.resize_sizes_problem or "'{:s}' has no sizes to pick".format(name))
+        return {'FINISHED'}
+
+
+class MAGIC_FIT_OT_resize_to_file_body(bpy.types.Operator):
+    """Resize to this body of the file: its meshes are appended only while Resize runs, and removed after"""
+    bl_idname = "magic_fit.resize_to_file_body"
+    bl_label = "To Body From a File"
+    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
+
+    path: StringProperty(options={'HIDDEN'})
+    body: StringProperty(options={'HIDDEN'})
+
+    @classmethod
+    def description(cls, _context, properties):
+        survey = filebodies.cached(properties.path)
+        found = survey.body(properties.body) if survey is not None else None
+        if found is not None and not found.safe:
+            return "Can't be used: " + found.reason
+        return cls.__doc__
+
+    def execute(self, context):
+        survey = filebodies.read(self.path)
+        found = survey.body(self.body)
+        if survey.error or found is None or not found.safe:
+            self.report({'ERROR'}, survey.error or (found.reason if found is not None else
+                                                    "'{:s}' has that body no more".format(os.path.basename(self.path))))
+            return {'CANCELLED'}
+        settings = context.scene.body_fit_brush
+        # The body first: the path's update lists its sizes (and clears the To Body in the scene).
+        settings.resize_to_file_body = self.body
+        settings.resize_to_file = self.path
+        if settings.resize_use_sizes:
+            # (Another body of the same file: the path's update may not run.)
+            sync_sizes(settings)
+        return {'FINISHED'}
+
+
+class MAGIC_FIT_OT_resize_clear_file_body(bpy.types.Operator):
+    """Resize to a body in the scene instead (or to the From body's sizes or shape keys)"""
+    bl_idname = "magic_fit.resize_clear_file_body"
+    bl_label = "Clear To Body"
+    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
+
+    def execute(self, context):
+        settings = context.scene.body_fit_brush
+        settings.resize_to_file = ""
+        settings.resize_to_file_body = ""
+        return {'FINISHED'}
+
+
+class MAGIC_FIT_OT_resize_bodies_read(bpy.types.Operator):
+    """Read the file again: the bodies it offers and their sizes"""
+    bl_idname = "magic_fit.resize_bodies_read"
+    bl_label = "Read Again"
+    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
+
+    path: StringProperty(options={'HIDDEN'})
+
+    def execute(self, context):
+        survey = filebodies.read(self.path, again=True)
+        settings = context.scene.body_fit_brush
+        choice = filebodies.picked(settings)
+        if choice is not None and settings.resize_use_sizes and filebodies._same(choice.path, self.path):
+            sync_sizes(settings)
+        self.report({'WARNING'} if survey.error or not survey.bodies else {'INFO'},
+                    "{:s}: {:s}".format(os.path.basename(self.path), survey.text))
         return {'FINISHED'}
 
 
@@ -4449,19 +4589,47 @@ class MAGIC_FIT_OT_resize(bpy.types.Operator):
 
     def execute(self, context):
         settings = context.scene.body_fit_brush
-        job = api.Job(settings)
+        try:
+            choice = refresh_file_body(settings)
+        except resizing.ResizeError as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        if choice is None:
+            return self._resize(context)
+        # A To Body from a file: its meshes are appended for the run, once out of Edit Mode (see below), and removed
+        # after. (The meshes are looked up before: which they are depends on the mode.)
+        targets = resize_targets(context)
+        edit = leave_edit_mode(context)
+        try:
+            with filebodies.loaded(choice.path, choice.key) as to_source:
+                return self._resize(context, to_source, edit, targets)
+        except resizing.ResizeError as error:
+            self.report({'ERROR'}, str(error) + (". Left Edit Mode: Ctrl+Z goes back into it" if edit else ""))
+            return {'CANCELLED'}
+
+    def _resize(self, context, to_source=None, was_editing=None, targets=None):
+        """Resize, to ``to_source`` (a filebodies.FileBody) when given, Edit Mode left already (``was_editing``:
+        whether it was on) and the meshes looked up before (``targets``)."""
+        settings = context.scene.body_fit_brush
+        job = api.Job(settings, to_source=to_source)
         body, to_body = job.body, job.to_body
         picks = resize_sizes(settings)
         sizes = picks.changed if picks is not None and picks.changed else [None]
         names = resize_key_names(settings, picks)
-        targets = resize_targets(context)
+        targets = resize_targets(context) if targets is None else targets
         if picks is not None:
             # Meshes whose keys follow the sizes themselves (a devkit's body parts) aren't resized.
             try:
-                changed = {name for size in sizes if size is not None
-                           for name in sizing.size_values(job.sized, size.values)}
+                if to_source is not None:
+                    changed = {name for size in sizes if size is not None
+                               for name in to_source.changed_keys(size.values)}
+                else:
+                    changed = {name for size in sizes if size is not None
+                               for name in sizing.size_values(job.sized, size.values)}
             except resizing.ResizeError as error:
-                self.report({'ERROR'}, str(error))
+                # (With a body from a file, Edit Mode was left already.)
+                self.report({'ERROR'}, str(error) + (". Left Edit Mode: Ctrl+Z goes back into it" if was_editing
+                                                     else ""))
                 return {'CANCELLED'}
             part = api.body_part_test(body, {setting.name for setting in picks.settings}, changed)
             following = [obj for obj in targets if part(obj)]
@@ -4477,7 +4645,7 @@ class MAGIC_FIT_OT_resize(bpy.types.Operator):
         # Shape keys can only be added outside Edit Mode, and a body in Edit Mode too (edited along with
         # the meshes) only shows its latest shape and UV map outside it. Edit Mode is left for good (see
         # leave_edit_mode): Ctrl+Z would leave the new keys on a mesh that had keys already, shown.
-        edit = leave_edit_mode(context)
+        edit = leave_edit_mode(context) if was_editing is None else was_editing
         left =". Left Edit Mode, so that Ctrl+Z takes it back" if edit else ""
         # (A run that fails has left it too: the step is there.)
         back = ". Left Edit Mode: Ctrl+Z goes back into it" if edit else ""
@@ -4529,16 +4697,19 @@ class MAGIC_FIT_OT_resize(bpy.types.Operator):
             return {'FINISHED'}
 
         run = runs[0]
-        # Body Fit fits against its Body: that should be the To body, showing the To shape.
+        # Body Fit fits against its Body: that should be the To body, showing the To shape. (A body from a file is
+        # gone again: no hint.)
         shown = to_body if to_body is not None else body
+        shown_name = to_source.name if to_source is not None else shown.name
         needed = []
-        if context.scene.magic_fit.target != shown:
-            needed.append("pick '{:s}' as the Body".format(shown.name))
-        if sizes[0] is not None:
-            needed.append("set it to {:s}".format(sizes[0].name) if needed else
-                          "set '{:s}' to {:s}".format(shown.name, sizes[0].name))
-        elif not resizing.shows_to_shape(body, job.from_key, to_body, job.to_key):
-            needed.append("switch {:s} to the To shape".format("it" if needed else "'{:s}'".format(shown.name)))
+        if to_source is None:
+            if context.scene.magic_fit.target != shown:
+                needed.append("pick '{:s}' as the Body".format(shown.name))
+            if sizes[0] is not None:
+                needed.append("set it to {:s}".format(sizes[0].name) if needed else
+                              "set '{:s}' to {:s}".format(shown.name, sizes[0].name))
+            elif not resizing.shows_to_shape(body, job.from_key, to_body, job.to_key):
+                needed.append("switch {:s} to the To shape".format("it" if needed else "'{:s}'".format(shown.name)))
         hint = "; to fit against it, " + " and ".join(needed) if needed else ""
         key_name = next(iter(run.keys.values()), names[0])
         if not run.made:
@@ -4557,7 +4728,7 @@ class MAGIC_FIT_OT_resize(bpy.types.Operator):
         if match is not None and match.spread > resizing.SHAPE_DIFFERENT:
             self.report({'WARNING'}, "'{:s}' and '{:s}' differ by {:.0f} cm in places: check there (often the chest) "
                                      "for creases, and move details tied to the skin, like piercings, by hand".format(
-                                         body.name, shown.name, 100.0 * match.spread))
+                                         body.name, shown_name, 100.0 * match.spread))
         return {'FINISHED'}
 
 
@@ -4585,17 +4756,50 @@ class MAGIC_FIT_OT_resize_subdivide(bpy.types.Operator):
 
     def execute(self, context):
         settings = context.scene.body_fit_brush
-        job = api.Job(settings)
+        try:
+            choice = refresh_file_body(settings)
+        except resizing.ResizeError as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        if choice is None:
+            return self._subdivide(context)
+        # A To Body from a file: appended out of Edit Mode for the run, and removed before going back into it.
+        targets = resize_targets(context)
+        edit = context.mode == 'EDIT_MESH'
+        if edit:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        try:
+            with filebodies.loaded(choice.path, choice.key) as to_source:
+                return self._subdivide(context, to_source, targets)
+        except resizing.ResizeError as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        finally:
+            if edit:
+                bpy.ops.object.mode_set(mode='EDIT')
+
+    def _subdivide(self, context, to_source=None, targets=None):
+        """Cut, for ``to_source`` (a filebodies.FileBody) as the To body when given, the meshes looked up before
+        (``targets``)."""
+        settings = context.scene.body_fit_brush
+        job = api.Job(settings, to_source=to_source)
         body = job.body
         picks = resize_sizes(settings)
         sizes = picks.changed if picks is not None and picks.changed else [None]
-        targets = resize_targets(context)
+        targets = resize_targets(context) if targets is None else targets
         edit = context.mode == 'EDIT_MESH'
         if edit:
             bpy.ops.object.mode_set(mode='OBJECT')
         try:
             shapes = []
             for size in sizes:
+                if to_source is not None:
+                    # The file's meshes at the size, joined as the To body's vertices are.
+                    to_shape = to_source.shape(size.values if size is not None else None)
+                    shapes.append(resizing.body_shapes(
+                        body, job.from_key, job.to_body, job.to_key, job.match,
+                        shapes=(resizing.rest_shape(body, job.source_values()), to_shape)))
+                    continue
                 to_values = sizing.size_values(job.sized, size.values) if size is not None else None
                 shapes.append(resizing.body_shapes(body, job.from_key, job.to_body, job.to_key, job.match, to_values))
             source, body_tris = shapes[0].source, shapes[0].tris
@@ -4603,8 +4807,12 @@ class MAGIC_FIT_OT_resize_subdivide(bpy.types.Operator):
                 resizing.rest_shape(body, job.source_values()), body.matrix_world))
             if picks is not None:
                 # Meshes whose keys follow the sizes themselves (a devkit's body parts) aren't resized, nor cut.
-                changed = {name for size in sizes if size is not None
-                           for name in sizing.size_values(job.sized, size.values)}
+                if to_source is not None:
+                    changed = {name for size in sizes if size is not None
+                               for name in to_source.changed_keys(size.values)}
+                else:
+                    changed = {name for size in sizes if size is not None
+                               for name in sizing.size_values(job.sized, size.values)}
                 part = api.body_part_test(body, {setting.name for setting in picks.settings}, changed)
                 targets = [obj for obj in targets if not part(obj)]
             cut = added = meshes = 0
@@ -5197,6 +5405,9 @@ classes = (
     MAGIC_FIT_OT_resize_detect_from,
     MAGIC_FIT_OT_resize_pick,
     MAGIC_FIT_OT_resize_sizes_read,
+    MAGIC_FIT_OT_resize_to_file_body,
+    MAGIC_FIT_OT_resize_clear_file_body,
+    MAGIC_FIT_OT_resize_bodies_read,
     MAGIC_FIT_OT_resize,
     MAGIC_FIT_OT_resize_subdivide,
     MAGIC_FIT_OT_line_up,

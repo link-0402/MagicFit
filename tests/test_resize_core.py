@@ -2079,6 +2079,46 @@ def test_custom_property_settings():
     driver["Heels"] = 0
 
 
+class _ResizeRun:
+    """Stands in for the Resize operator to keep what it reports."""
+    _resize = operators.MAGIC_FIT_OT_resize._resize
+
+    def __init__(self):
+        self.reports = []
+
+    def report(self, _kinds, text):
+        self.reports.append(text)
+
+
+def test_size_named_like_body_key():
+    # The size Heels 2 is named after the body key it turns on, Cinderella: the key Resize made by that name on the
+    # clothing isn't one that follows the sizes, so the second run resizes the clothing again.
+    body, garments, _driver = resize.driver_body()
+    settings = reset_settings()
+    settings.resize_from_object = body
+    settings.resize_use_sizes = True
+    bpy.ops.magic_fit.resize_pick(setting="Heels", option=2)
+    select_only(garments.values())
+    check(operators.resize_key_name(bpy.context) == "Cinderella", "named like a key: the size's name")
+    check(bpy.ops.magic_fit.resize() == {'FINISHED'}, "named like a key: resized")
+    suit = garments["Suit"]
+    made = {name: resize.positions(obj, "Cinderella") for name, obj in garments.items()}
+    records = {name: resizing.resized_keys(obj) for name, obj in garments.items()}
+    check(all("Cinderella" in record for record in records.values()), "named like a key: every mesh got the key")
+    picks = operators.resize_sizes(settings)
+    part = api.body_part_test(body, {setting.name for setting in picks.settings}, {"Cinderella"})
+    check(not any(part(obj) for obj in garments.values()), "named like a key: the clothing isn't a body part after")
+    check(operators.check_resize_ready(bpy.context) is None, "named like a key: ready again")
+    run = _ResizeRun()
+    result = operators.MAGIC_FIT_OT_resize.execute(run, bpy.context)
+    check(result == {'FINISHED'} and not any(text.startswith("Left out") for text in run.reports),
+          "named like a key: the second run resizes the clothing again ({}, {})".format(result, run.reports))
+    check(all(np.array_equal(resize.positions(obj, "Cinderella"), made[name]) for name, obj in garments.items())
+          and [block.name for block in suit.data.shape_keys.key_blocks] == ["Basis", "Cinderella"]
+          and {name: resizing.resized_keys(obj) for name, obj in garments.items()} == records,
+          "named like a key: the keys are kept")
+
+
 def test_plain_key_sizes():
     body, garments = resize.build()
     settings, _problems = listed(body)

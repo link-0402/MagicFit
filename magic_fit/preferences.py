@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """The add-on's preferences: its hotkeys, which can be changed there, the game folder Face reads the
-game's faces from, and the source bodies Line Up fits clothes from other games around."""
+game's faces from, the source bodies Line Up fits clothes from other games around, and the files Auto Resize
+can take its To Body from."""
 
 import bpy
 from bpy.props import CollectionProperty, IntProperty, PointerProperty, StringProperty
 
-from . import facedata, facing, gamefiles, sourcebody
+from . import facedata, facing, filebodies, gamefiles, sourcebody
 
 # Keys in the 3D Viewport, in every mode: (operator, label, default key, optionally the operator properties the
 # key sets). Alt Shift C isn't used by Blender's default keymap anywhere. Delete Hair Chain passes the key on
@@ -154,8 +155,102 @@ def _draw_source_bodies(layout, bodies):
         col.prop(bodies.entries[bodies.active], "mesh")
 
 
-_SOURCE_BODY_CLASSES = (SourceBodyEntry, SourceBodies, MAGIC_FIT_UL_source_bodies, MAGIC_FIT_OT_add_source_body,
-                        MAGIC_FIT_OT_remove_source_body)
+def _resize_body_changed(self, _context):
+    """Read the entry's file at once (in a Blender of its own, see filebodies), and keep what was found."""
+    filebodies.mark_changed()
+    if not self.path:
+        self.read = ""
+        return
+    self.read = filebodies.to_text(filebodies.survey_file(bpy.path.abspath(self.path)))
+
+
+class ResizeBodyEntry(bpy.types.PropertyGroup):
+    path: StringProperty(
+        name="File",
+        description="A .blend with a body to resize to, such as an FFXIV devkit: Auto Resize's To Body can be its "
+                    "shown body or one of its whole-body meshes, without copying it into your file",
+        subtype='FILE_PATH',
+        update=_resize_body_changed,
+    )
+    read: StringProperty(options={'HIDDEN'})  # what Auto Resize found in the file (filebodies.to_text)
+
+
+class ResizeBodies(bpy.types.PropertyGroup):
+    entries: CollectionProperty(type=ResizeBodyEntry)
+    active: IntProperty(min=0)
+
+
+class MAGIC_FIT_UL_resize_bodies(bpy.types.UIList):
+    """Auto Resize's body files, with what was found in each"""
+
+    def draw_item(self, _context, layout, _data, item, _icon, _active_data, _active_property, index=0, flt_flag=0):
+        row = layout.row()
+        row.prop(item, "path", text="", emboss=True)
+        if not item.path:
+            return
+        found = filebodies.from_text(item.read, bpy.path.abspath(item.path))
+        if found is None:
+            row.label(text="Changed since it was read: read it again, or Resize does when it runs", icon='INFO')
+        else:
+            row.label(text=found.text, icon='CHECKMARK' if found.usable else 'ERROR')
+
+
+class MAGIC_FIT_OT_add_resize_body(bpy.types.Operator):
+    """Add a body file to Auto Resize's Resize Bodies"""
+    bl_idname = "magic_fit.add_resize_body"
+    bl_label = "Add Resize Body"
+    bl_options = {'INTERNAL'}
+
+    @classmethod
+    def poll(cls, _context):
+        return filebodies.settings() is not None
+
+    def execute(self, _context):
+        bodies = filebodies.settings()
+        bodies.entries.add()
+        bodies.active = len(bodies.entries) - 1
+        filebodies.mark_changed()
+        return {'FINISHED'}
+
+
+class MAGIC_FIT_OT_remove_resize_body(bpy.types.Operator):
+    """Remove the selected body file from Auto Resize's Resize Bodies"""
+    bl_idname = "magic_fit.remove_resize_body"
+    bl_label = "Remove Resize Body"
+    bl_options = {'INTERNAL'}
+
+    @classmethod
+    def poll(cls, _context):
+        bodies = filebodies.settings()
+        return bodies is not None and bodies.active < len(bodies.entries)
+
+    def execute(self, _context):
+        bodies = filebodies.settings()
+        bodies.entries.remove(bodies.active)
+        bodies.active = min(bodies.active, max(len(bodies.entries) - 1, 0))
+        filebodies.mark_changed()
+        return {'FINISHED'}
+
+
+def _draw_resize_bodies(layout, bodies):
+    """The Resize Bodies files (``bodies``, a ResizeBodies) and what was found in each."""
+    col = layout.column()
+    col.label(text="Auto Resize can resize to a body in one of these files, without copying it into yours:")
+    row = col.row()
+    row.template_list("MAGIC_FIT_UL_resize_bodies", "", bodies, "entries", bodies, "active", rows=3)
+    buttons = row.column(align=True)
+    buttons.operator(MAGIC_FIT_OT_add_resize_body.bl_idname, text="", icon='ADD')
+    buttons.operator(MAGIC_FIT_OT_remove_resize_body.bl_idname, text="", icon='REMOVE')
+    if bodies.active < len(bodies.entries) and bodies.entries[bodies.active].path:
+        entry = bodies.entries[bodies.active]
+        row = col.row()
+        row.alignment = 'LEFT'
+        row.operator("magic_fit.resize_bodies_read", icon='FILE_REFRESH').path = bpy.path.abspath(entry.path)
+
+
+_LIST_CLASSES = (SourceBodyEntry, SourceBodies, MAGIC_FIT_UL_source_bodies, MAGIC_FIT_OT_add_source_body,
+                 MAGIC_FIT_OT_remove_source_body, ResizeBodyEntry, ResizeBodies, MAGIC_FIT_UL_resize_bodies,
+                 MAGIC_FIT_OT_add_resize_body, MAGIC_FIT_OT_remove_resize_body)
 
 
 class MagicFitPreferences(bpy.types.AddonPreferences):
@@ -169,12 +264,15 @@ class MagicFitPreferences(bpy.types.AddonPreferences):
         update=_game_folder_changed,
     )
     source_bodies: PointerProperty(type=SourceBodies)
+    resize_bodies: PointerProperty(type=ResizeBodies)
 
     def draw(self, context):
         layout = self.layout
         _draw_game(layout, self)
         layout.separator()
         _draw_source_bodies(layout, self.source_bodies)
+        layout.separator()
+        _draw_resize_bodies(layout, self.resize_bodies)
         layout.separator()
         col = layout.column()
         col.label(text="Hotkeys (3D Viewport, in every mode):")
@@ -191,7 +289,7 @@ class MagicFitPreferences(bpy.types.AddonPreferences):
 
 
 def register():
-    for cls in _SOURCE_BODY_CLASSES:
+    for cls in _LIST_CLASSES:
         bpy.utils.register_class(cls)
     bpy.utils.register_class(MagicFitPreferences)
     keyconfig = bpy.context.window_manager.keyconfigs.addon
@@ -213,5 +311,5 @@ def unregister():
             pass
     _registered.clear()
     bpy.utils.unregister_class(MagicFitPreferences)
-    for cls in reversed(_SOURCE_BODY_CLASSES):
+    for cls in reversed(_LIST_CLASSES):
         bpy.utils.unregister_class(cls)

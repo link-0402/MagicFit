@@ -6,8 +6,10 @@ Opens a Blender window for a few seconds. Run from the repository root:
 Screenshots are written to the directory in the MF_SCREENSHOTS environment variable (if set).
 """
 
+import json
 import os
 import sys
+import tempfile
 import traceback
 
 import bmesh
@@ -18,9 +20,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 
+import filebody  # noqa: E402
 import resize  # noqa: E402
 import magic_fit  # noqa: E402
-from magic_fit import operators, resizing, sizing, tool  # noqa: E402
+from magic_fit import filebodies, operators, resizing, sizing, tool  # noqa: E402
 
 SHOTS = os.environ.get("MF_SCREENSHOTS")
 FAILURES = []
@@ -368,7 +371,8 @@ def steps():
         drawn = []
         settings = bpy.context.scene.body_fit_brush
         with bpy.context.temp_override(window=env.window, area=env.area, region=sidebar):
-            tool._draw_resize_sizes(bpy.context, Recorder(drawn), settings, operators.resize_sizes(settings))
+            tool._draw_resize_sizes(bpy.context, Recorder(drawn), settings, operators.resize_sizes(settings),
+                                    filebodies.picked(settings))
         return ([args[0] for call, _text, args in drawn if call == 'panel'],
                 [text for call, text, _args in drawn if call == 'label' and text])
 
@@ -409,6 +413,147 @@ def steps():
     check(labels.count("Alt Hips") == 1 and "Alt Hips" in bottoms and "Every size takes these" in bottoms
           and bottoms.index("Every size takes these") < bottoms.index("Alt Hips"),
           "sizes: a shared setting under its group's marker ({!s})".format(labels))
+
+    # --- A To Body from a file listed in the preferences (a stand-in for them: the add-on isn't enabled as such).
+    path = os.path.join(tempfile.gettempdir(), "mf_file_body_ui.blend")
+    with env.override():
+        filebody.write_devkit_file(path)
+    body, garments = resize.build()
+    if not hasattr(bpy.types.WindowManager, "mf_test_resize_bodies"):
+        bpy.types.WindowManager.mf_test_resize_bodies = bpy.props.PointerProperty(
+            type=magic_fit.preferences.ResizeBodies)
+    bodies = bpy.context.window_manager.mf_test_resize_bodies
+    bodies.entries.clear()
+    filebodies.settings = lambda: bpy.context.window_manager.mf_test_resize_bodies
+    bodies.entries.add().path = path
+    settings = bpy.context.scene.body_fit_brush
+    settings.resize_use_keys = False
+    settings.resize_use_sizes = False
+    settings.property_unset("resize_key_name")
+    settings.resize_from_object = body
+    for obj in bpy.context.view_layer.objects:
+        obj.select_set(obj.name in garments)
+    # Draw errors are only printed: the panel's and the menu's are caught here.
+    drawn, errors = [], []
+
+    def caught(cls):
+        real = cls.draw
+
+        def draw(self, context):
+            drawn.append(cls.__name__)
+            try:
+                real(self, context)
+            except Exception:
+                errors.append(traceback.format_exc())
+                raise
+        cls.draw = draw
+        return real
+    panel, menu = bpy.types.VIEW3D_PT_resize_sidebar, bpy.types.MAGIC_FIT_MT_resize_file_bodies
+    real_draws = caught(panel), caught(menu)
+    try:
+        with env.override(sidebar):
+            bpy.ops.wm.call_menu(name="MAGIC_FIT_MT_resize_file_bodies")
+        yield 0.4
+        env.screenshot("resize_08_file_bodies_menu.png")
+        env.window.event_simulate(type='ESC', value='PRESS', x=middle[0], y=middle[1])
+        env.window.event_simulate(type='ESC', value='RELEASE', x=middle[0], y=middle[1])
+        yield 0.3
+        with env.override(sidebar):
+            result = bpy.ops.magic_fit.resize_to_file_body('EXEC_DEFAULT', True, path=path, body="")
+        for area in env.window.screen.areas:
+            area.tag_redraw()
+        yield 0.4
+        settings = bpy.context.scene.body_fit_brush
+        check(result == {'FINISHED'} and settings.resize_to_file == path and operators.check_resize_ready(
+            bpy.context) is None, "file body: picked, ready")
+        env.screenshot("resize_09_file_body.png")
+        check(menu.__name__ in drawn and panel.__name__ in drawn and not errors,
+              "file body: the menu and the panel draw ({}){}".format(sorted(set(drawn)),
+                                                                     "".join("\n" + error for error in errors)))
+        objects = len(bpy.data.objects)
+        with env.override(sidebar):
+            result = bpy.ops.magic_fit.resize('EXEC_DEFAULT', True)
+        yield 0.5
+        suit = bpy.data.objects["Suit"]
+        check(result == {'FINISHED'} and keys_of(suit)[-1] == "mf_file_body_ui" and len(bpy.data.objects) == objects,
+              "file body: resized to it, nothing of the file left ({})".format(keys_of(suit)))
+        with env.override():
+            bpy.ops.ed.undo()
+        yield 0.5
+        check(keys_of(bpy.data.objects["Suit"]) == [] and len(bpy.data.objects) == objects,
+              "file body: undone in one step")
+
+        # From Edit Mode: Resize leaves it (the file's meshes are appended outside it), Subdivide goes back into it.
+        def counts():
+            return len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.shape_keys), len(bpy.data.libraries)
+        for obj in bpy.context.view_layer.objects:
+            obj.select_set(obj.name == "Suit")
+        bpy.context.view_layer.objects.active = bpy.data.objects["Suit"]
+        with env.override():
+            bpy.ops.ed.undo_push(message="Before Edit Mode")
+            bpy.ops.object.mode_set('EXEC_DEFAULT', True, mode='EDIT')
+        yield 0.4
+        had = counts()
+        with env.override(sidebar):
+            check(bpy.ops.magic_fit.resize.poll(), "file body, edit mode: ready")
+            result = bpy.ops.magic_fit.resize('EXEC_DEFAULT', True)
+        yield 0.5
+        check(result == {'FINISHED'} and bpy.context.mode == 'OBJECT'
+              and keys_of(bpy.data.objects["Suit"])[-1:] == ["mf_file_body_ui"] and counts()[0] == had[0]
+              and counts()[1] == had[1] and counts()[3] == had[3],
+              "file body, edit mode: resized, Edit Mode left, nothing of the file left ({}, {}, {} -> {})".format(
+                  result, bpy.context.mode, had, counts()))
+        with env.override():
+            bpy.ops.ed.undo()
+        yield 0.5
+        check(keys_of(bpy.data.objects["Suit"]) == [] and counts() == had,
+              "file body, edit mode: one undo takes the keys off ({}, {})".format(bpy.context.mode, counts()))
+        if bpy.context.mode != 'EDIT_MESH':
+            with env.override():
+                bpy.ops.object.mode_set('EXEC_DEFAULT', True, mode='EDIT')
+            yield 0.4
+        # Its sizes grouped as the file's weights tell (marked so here: the file's parts are all in j_kosi).
+        entry = bpy.context.window_manager.mf_test_resize_bodies.entries[0]
+        data = json.loads(entry.read)
+        for setting in data["bodies"][0]["settings"]:
+            setting["group"] = "BOTTOMS" if setting["name"] == "Heels" else "BODY"
+        entry.read = json.dumps(data)
+        settings = bpy.context.scene.body_fit_brush
+        settings.resize_use_sizes = True
+        with env.override(sidebar):
+            bpy.ops.magic_fit.resize_pick('EXEC_DEFAULT', True, setting="Heels", option=2)
+        panels, labels = sizes_drawn()
+        check("magic_fit_resize_sizes_bottoms" in panels and "Bottoms" in labels and "Heels" in labels
+              and "magic_fit_resize_sizes_top" not in panels,
+              "file body: its sizes drawn in their groups ({!s}, {!s})".format(panels, labels))
+        vertices = len(bpy.data.objects["Suit"].data.vertices)
+        had = counts()
+        with env.override(sidebar):
+            check(bpy.ops.magic_fit.resize_subdivide.poll(), "file body, edit mode: Subdivide ready")
+            result = bpy.ops.magic_fit.resize_subdivide('EXEC_DEFAULT', True, tolerance=0.0001)
+        yield 0.5
+        suit = bpy.data.objects["Suit"]
+        if suit.mode == 'EDIT':
+            suit.update_from_editmode()
+        cut = len(suit.data.vertices)
+        check(result == {'FINISHED'} and bpy.context.mode == 'EDIT_MESH' and cut > vertices and counts() == had,
+              "file body, edit mode: Subdivide cut, back in Edit Mode, nothing of the file left ({}, {}, {} -> {}, "
+              "{} -> {})".format(result, bpy.context.mode, vertices, cut, had, counts()))
+        with env.override():
+            bpy.ops.ed.undo()
+        yield 0.5
+        suit = bpy.data.objects["Suit"]
+        if suit.mode == 'EDIT':
+            suit.update_from_editmode()
+        check(len(suit.data.vertices) == vertices and counts() == had,
+              "file body, edit mode: one undo takes the cut back ({}, {} vertices)".format(bpy.context.mode,
+                                                                                            len(suit.data.vertices)))
+        if bpy.context.mode != 'OBJECT':
+            with env.override():
+                bpy.ops.object.mode_set('EXEC_DEFAULT', True, mode='OBJECT')
+            yield 0.3
+    finally:
+        panel.draw, menu.draw = real_draws
 
 
 def run():

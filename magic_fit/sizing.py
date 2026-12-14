@@ -37,7 +37,7 @@ import bpy
 import numpy as np
 
 from .resizing import (ResizeError, _driven, _group_weights, _key_positions, _transform, _tris, _vertex_areas,
-                       part_labels)
+                       part_labels, resized_keys)
 
 # A setting that is a shape key nothing drives is named after the key with this in front.
 KEY_PREFIX = "key:"
@@ -667,9 +667,9 @@ def shared_settings(paths):
 
 def follows(obj, names, key_names=(), through=True, _seen=None):
     """Whether mesh ``obj`` has shape keys that follow the settings ``names``: keys driven by them (or copying keys
-    driven by them), keys named in ``key_names`` that nothing drives, or with ``through``, keys driven by a property
-    of another mesh that follows them (the YAB devkit's Piercing B reads the Torso's modifier, which a Torso key
-    switches)."""
+    driven by them), keys named in ``key_names`` that nothing drives (but for those Resize made, named after a size
+    like a body key it changes), or with ``through``, keys driven by a property of another mesh that follows them
+    (the YAB devkit's Piercing B reads the Torso's modifier, which a Torso key switches)."""
     keys = _mesh_keys(obj)
     if keys is None:
         return False
@@ -679,7 +679,8 @@ def follows(obj, names, key_names=(), through=True, _seen=None):
     names = set(names)
     if names & set(_settings_read(closure)):
         return True
-    plain = {name[len(KEY_PREFIX):] for name in names if name.startswith(KEY_PREFIX)} | set(key_names)
+    plain = ({name[len(KEY_PREFIX):] for name in names if name.startswith(KEY_PREFIX)} | set(key_names)) - set(
+        resized_keys(obj))
     if any(block.name in plain and block != keys.reference_key and not _driven(keys, block, "value")
            for block in keys.key_blocks):
         return True

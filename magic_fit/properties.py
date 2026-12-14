@@ -149,25 +149,39 @@ class SizeSetting(bpy.types.PropertyGroup):
 
 def sync_sizes(brush, keep=True):
     """List in ``brush.resize_sizes`` the settings the To Body's (else the From Body's) shape keys follow, each with
-    the value it has now picked, or with ``keep``, the values picked before where it was listed."""
-    from . import sizing
-    body = brush.resize_to_object or brush.resize_from_object
+    the value it has now picked, or with ``keep``, the values picked before where it was listed. A To Body from a
+    file has them as read from the file (see filebodies)."""
+    from . import filebodies, sizing
     before = {item.name: picked_of(item) for item in brush.resize_sizes} if keep else {}
     brush.resize_sizes.clear()
     brush.resize_sizes_problem = ""
-    if body is None or body.type != 'MESH':
-        return
-    settings, problems = sizing.body_settings(body)
+    choice = filebodies.picked(brush)
+    if choice is not None:
+        if choice.body is None:
+            return
+        problems = choice.body.problems
+        # (name, label, kind, more, group, path, options as (value, label, word), value now)
+        listed = [(setting["name"], setting["label"], setting["kind"], setting["more"], setting["group"],
+                   setting["path"],
+                   [(option["value"], option["label"], option["word"]) for option in setting["options"]],
+                   choice.body.now.get(setting["name"])) for setting in choice.body.settings]
+    else:
+        body = brush.resize_to_object or brush.resize_from_object
+        if body is None or body.type != 'MESH':
+            return
+        settings, problems = sizing.body_settings(body)
+        listed = [(setting.name, setting.label, setting.kind, setting.more, setting.group,
+                   setting.source[1] if setting.source is not None and setting.kind != 'KEY' else "",
+                   [(option.value, option.label, option.word) for option in setting.options], setting.current)
+                  for setting in settings]
     brush.resize_sizes_problem = problems[0] if problems else ""
-    for setting in settings:
+    for name, label, kind, more, group, path, options, current in listed:
         item = brush.resize_sizes.add()
-        item.name, item.label, item.kind, item.more = setting.name, setting.label, setting.kind, setting.more
-        item.group = setting.group
-        item.path = setting.source[1] if setting.source is not None and setting.kind != 'KEY' else ""
-        for option in setting.options[:MAX_OPTIONS]:
+        item.name, item.label, item.kind, item.more, item.group, item.path = name, label, kind, more, group, path
+        for value, option_label, word in options[:MAX_OPTIONS]:
             entry = item.options.add()
-            entry.value, entry.label, entry.word = option.value, option.label, option.word
-        wanted = before.get(setting.name) or {setting.current}
+            entry.value, entry.label, entry.word = value, option_label, word
+        wanted = before.get(name) or {current}
         item.picked = sum(1 << index for index, option in enumerate(item.options) if option.value in wanted)
 
 
@@ -181,6 +195,22 @@ def _resize_body_changed(self, _context):
     # Another body has other settings; those of the same names keep their picks.
     if self.resize_use_sizes:
         sync_sizes(self)
+
+
+def _resize_to_changed(self, context):
+    # A To Body in the scene takes the place of one from a file.
+    if self.resize_to_object is not None and self.resize_to_file:
+        self.resize_to_file = ""  # (its update lists the sizes)
+        return
+    _resize_body_changed(self, context)
+
+
+def _resize_to_file_changed(self, context):
+    # A To Body from a file takes the place of one in the scene.
+    if self.resize_to_file and self.resize_to_object is not None:
+        self.resize_to_object = None  # (its update lists the sizes)
+        return
+    _resize_body_changed(self, context)
 
 
 def _get_weights_tab(self):
@@ -1221,8 +1251,18 @@ class BodyFitBrushSettings(bpy.types.PropertyGroup):
         ),
         type=bpy.types.Object,
         poll=_poll_mesh,
-        update=_resize_body_changed,
+        update=_resize_to_changed,
     )
+    # Or the To Body comes from a file listed in the preferences' Resize Bodies (see filebodies): the file's absolute
+    # path, and which of its bodies (filebodies.SHOWN, else a whole-body mesh's name in the file). Set the body
+    # first: the path's update lists its sizes.
+    resize_to_file: StringProperty(
+        name="To Body File",
+        description="The file the To Body comes from, appended only while Resize runs",
+        subtype='FILE_PATH',
+        update=_resize_to_file_changed,
+    )
+    resize_to_file_body: StringProperty(name="To Body in the File")
     resize_match: EnumProperty(
         name="Match By",
         description="How to tell which spot of the To body each spot of the From body is, when they're different meshes",

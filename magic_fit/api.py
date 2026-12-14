@@ -78,7 +78,7 @@ import time
 import bpy
 import numpy as np
 
-from . import bodyparts, properties, resizing, sizing
+from . import bodyparts, filebodies, properties, resizing, sizing
 from .resizing import ResizeError
 
 # Raised when what this module offers changes; other add-ons check they know it. 2 added Resizer, 3 its
@@ -138,8 +138,10 @@ def picked(brush):
     for a body it lists none for."""
     if not brush.resize_use_sizes or not len(brush.resize_sizes):
         return None
+    # A To body from a file has its settings' values as read from the file.
+    choice = filebodies.picked(brush)
     body = brush.resize_to_object or brush.resize_from_object
-    if body is None or body.type != 'MESH':
+    if choice is not None and choice.body is None or choice is None and (body is None or body.type != 'MESH'):
         return None
     settings = []
     for item in brush.resize_sizes:
@@ -148,7 +150,10 @@ def picked(brush):
                                  (None, item.path) if item.path else None)
         setting.more, setting.group = item.more, item.group
         settings.append(setting)
-    now = sizing.now_values(body, [setting.name for setting in settings])
+    if choice is not None:
+        now = {setting.name: choice.body.now.get(setting.name) for setting in settings}
+    else:
+        now = sizing.now_values(body, [setting.name for setting in settings])
     for setting in settings:
         setting.current = now.get(setting.name)
     return Picks(settings, {item.name: properties.picked_of(item) for item in brush.resize_sizes}, now)
@@ -181,16 +186,20 @@ def body_sizes(body):
 class Job:
     """A resize as the Auto Resize panel's settings (``brush``, Scene.body_fit_brush) say: the From and To bodies (the
     To body None for the From body itself), their keys, how the bodies are matched and the options. ``body`` overrides
-    the From Body."""
+    the From Body. ``to_source``, a body appended from a file (filebodies.FileBody), is the To body: its joined mesh,
+    shaped at each size by `to_source.shape`; a To Body from a file has no To Shapekey."""
 
-    def __init__(self, brush, body=None):
+    def __init__(self, brush, body=None, to_source=None):
         self.body = body if body is not None else brush.resize_from_object
-        to_body = brush.resize_to_object
+        self.to_source = to_source
+        to_body = brush.resize_to_object if to_source is None else to_source.obj
         self.to_body = to_body if to_body is not None and to_body != self.body else None
         if brush.resize_use_keys:
             self.from_key, self.to_key = brush.resize_from_key, brush.resize_to_key
         else:
             self.from_key, self.to_key = "", ""
+        if to_source is not None or brush.resize_to_file:
+            self.to_key = ""
         self.match = brush.resize_match
         self.radius, self.bridge = brush.resize_radius, brush.resize_bridge
         self.rigid_size, self.keep_close = brush.resize_rigid_size, brush.resize_keep_close
@@ -385,8 +394,13 @@ class _Sizes:
         run.skin = list(self.skin)
         body = job.body
         other = job.sized
-        to_values = sizing.size_values(other, size.values) if size is not None else None
-        to_shape = resizing.rest_shape(other, job.target_values(to_values), self.groups.setdefault(other, {}))
+        if job.to_source is not None:
+            # The file's meshes at the size, joined as the To body's vertices are (in its object space).
+            to_values = None
+            to_shape = job.to_source.shape(size.values if size is not None else None)
+        else:
+            to_values = sizing.size_values(other, size.values) if size is not None else None
+            to_shape = resizing.rest_shape(other, job.target_values(to_values), self.groups.setdefault(other, {}))
         target = resizing._transform(to_shape, other.matrix_world)
         if other == body and np.array_equal(target, self.source):
             run.keys = {obj: None for obj in meshes}
@@ -1051,6 +1065,10 @@ class Resizer:
     def __init__(self, target, sizes=None, *, scene=None, body=None, substitute=False):
         scene = scene if scene is not None else bpy.context.scene
         brush = scene.body_fit_brush
+        if brush.resize_to_file:
+            # Its meshes are appended only while the panel's Resize runs.
+            raise ResizeError("The To Body comes from a file, which only Magic Fit's Auto Resize panel can resize "
+                              "to: pick one in the scene")
         job = self.job = Job(brush, body)
         if job.body is None:
             raise ResizeError("Pick the From Body in Magic Fit's Auto Resize panel")
@@ -1140,8 +1158,8 @@ def resize_collection(target, sizes=None, *, scene=None, body=None, progress=Non
     parts) aren't resized, nor are the bodies themselves; the others get a shape key per size, kept and reused (see
     resize_meshes). With ``substitute``, meshes standing for a devkit's parts aren't resized either: each
     SizedMeshes' ``substitutes`` maps them to the parts to export in their place (see Resizer). Returns a list of
-    SizedMeshes, one per size; show one with its ``shown()``. Raises ResizeError. To resize one size at a time, use
-    a Resizer.
+    SizedMeshes, one per size; show one with its ``shown()``. Raises ResizeError, also when the panel's To Body
+    comes from a file (only the panel's Resize appends it). To resize one size at a time, use a Resizer.
     """
     started = time.perf_counter()
     with _object_mode():
