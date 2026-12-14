@@ -123,6 +123,41 @@ COVER_RIGID_FACING = 0.5
 # link held to its neighbours this much more than to its own push (none, for a link that needs none). Pushed one by
 # one, neighbouring links went different ways and the chain came apart.
 COVER_CHAIN_STIFFNESS = 4.0
+# After the rounds, up to this many more look along the lines out of the body instead (see `_ray_pushes`): the
+# triangle tracked from the source shape misses a body that comes out through an inner layer, under a sheet that
+# no longer lies over it (it tracked the sheet, the inner layer lay inside the body there). The body's vertices
+# some clothing covered on the source shape and none covers now push the first clothing in from them out.
+COVER_RAY_ROUNDS = 2
+# Covered on the source shape: the line out from this far inside the body (clothing lying on it counts) meets a
+# triangle facing along it (by COVER_FACING), passing up to this many edge-on ones (the side of a strap or a hem).
+COVER_RAY_FROM_INSIDE = 0.0001
+COVER_RAY_HOPS = 8
+# Covered now: any clothing out along the line before the body itself, up to this far, whatever its slant (a slanted
+# outer layer lying just over the vertex still covers it). Otherwise the first clothing the line in meets, up to this
+# far and before the body, is pushed out, if it faces along the line (an edge-on one gets no push); never a deeper
+# layer past it, which pushed an inner layer out away from the garment's own skin.
+COVER_RAY_FAR = 0.035
+COVER_RAY_IN = 0.010
+# Only where the body came out through it by more than this, to this much over the vertex: shallower pokes hardly show
+# (under about a millimetre not at all), and pushing them lifted cloth off the garment's own skin.
+COVER_RAY_DEPTH = 0.002
+COVER_RAY_OUT = 0.0001
+# Clothing whose spot lay this deep in the source body is left (an inner layer kept inside it, not come apart from
+# it), and so are its corners lying this deep (as are fixed ones, skin). The corners that can move share the push by
+# their weights at the spot, each its weight over the sum of their squared weights, so the spot moves as far as it
+# needs: where that sum is under this, the few corners left would go several times as far as the spot (a triangle
+# whose fixed corner carries about half the weight), and the spot is left. Each corner takes at most twice the push,
+# and at most this far a round.
+COVER_RAY_BURIED = 0.002
+COVER_RAY_CORNER_INSIDE = 0.005
+COVER_RAY_SHARE = 0.25
+COVER_RAY_MAX_PUSH = 0.012
+# No push where the body has less free space than this out from the vertex (a crease that closed); nor to clothing
+# whose spot lay farther than this from the vertex on the source shape, or over body facing away from it there (the
+# normals agreeing less than this): clothing slid over from elsewhere isn't the vertex's.
+COVER_RAY_CLOSED = 0.0004
+COVER_RAY_SLIDE = 0.04
+COVER_RAY_SAME_SIDE = 0.25
 
 # Rigid parts with this share of their points closer to the body than this lie on it: they follow its surface, as
 # skin does (see ShapeChange.bind), and grow or shrink with it (see keep_rigid).
@@ -1326,6 +1361,15 @@ class _Cover:
             if len(rows):
                 lies = np.nan_to_num(height, nan=0.0)[tris[found]].mean(axis=1) >= COVER_OVER * distances
                 self.over = rows[lies], found[lies], distances[lies]
+        # For the rounds along the lines out of the body (see COVER_RAY_ROUNDS): the clothing's triangles, the body's
+        # vertices it covers (any layer), and what `_ray_pushes` looks at on this shape: the points, the body's normal
+        # under each, the body's vertices, their normals and the triangles around each.
+        self.cloth = tris[clothing]
+        self.covered = _covered(body, points, self.cloth)
+        self.points = points
+        self.under_normals = np.where((near.found & ~near.beyond)[:, None], near.normal, 0.0)
+        self.body_co, self.body_normals = body.co, body.normals
+        self.around = _vertex_triangles(body)
         # The meshes' edges (welded), each both ways, for spreading pushes.
         pairs = np.sort(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]), axis=1)
         pairs = np.unique(pairs, axis=0)
@@ -1338,6 +1382,165 @@ def _kept(height):
     return np.minimum(height, COVER_KEEP) - PUSH_SLACK
 
 
+def _first_facing(cast, origin, ray, reach):
+    """The first triangle facing along ``ray`` (by COVER_FACING, either side) that the ray from ``origin`` (Vectors)
+    meets within ``reach``, passing up to COVER_RAY_HOPS edge-on ones (the side of a strap or a hem), by the ``cast`` of
+    a BVH tree: (where, triangle, how far), or None."""
+    travelled, start = 0.0, origin
+    for _ in range(COVER_RAY_HOPS):
+        if travelled >= reach:
+            return None
+        hit, normal, index, distance = cast(start, ray, reach - travelled)
+        if hit is None:
+            return None
+        travelled += distance
+        if abs(normal.dot(ray)) >= COVER_FACING:
+            return hit, index, travelled
+        start = hit + 1e-5 * ray
+        travelled += 1e-5
+    return None
+
+
+def _first_hit(cast, origin, ray, reach):
+    """The first triangle the ray from ``origin`` along ``ray`` (Vectors) meets within ``reach``, by the ``cast`` of a
+    BVH tree: (where, triangle, how far), or None without one, or where it faces along the ray less than COVER_FACING
+    (either side; nothing past it counts)."""
+    hit, normal, index, distance = cast(origin, ray, reach)
+    if hit is None or abs(normal.dot(ray)) < COVER_FACING:
+        return None
+    return hit, index, distance
+
+
+def _ahead(cast, origin, ray, reach):
+    """How far the ray from ``origin`` along ``ray`` goes before meeting a triangle of the ``cast``'s tree, up to
+    ``reach``."""
+    hit = cast(origin, ray, reach)
+    return reach if hit[0] is None else hit[3]
+
+
+def _covered(body, points, cloth):
+    """The vertices of the ``body`` (welded, of a BodySurface) that the clothing (``points``, triangles ``cloth``)
+    covers: the line out along the vertex's normal (from COVER_RAY_FROM_INSIDE inside the body, so clothing lying on it
+    counts) meets a triangle of it facing along the line within COVER_REACH, before the body itself, at a spot lying
+    over this part of the body (see COVER_OVER)."""
+    from mathutils import Vector
+    if not len(cloth):
+        return np.zeros(0, dtype=np.int64)
+    used = points[np.unique(cloth)]
+    low, high = used.min(axis=0) - COVER_REACH, used.max(axis=0) + COVER_REACH
+    rows = np.flatnonzero(((body.co >= low) & (body.co <= high)).all(axis=1)
+                          & (np.einsum("ij,ij->i", body.normals, body.normals) > 0.5))
+    cast = BVHTree.FromPolygons(points.tolist(), cloth.tolist(), all_triangles=True).ray_cast
+    own = body._bvh.ray_cast
+    hit_rows, hits, depths = [], [], []
+    for k, co, normal in zip(rows.tolist(), body.co[rows].tolist(), body.normals[rows].tolist()):
+        co, ray = Vector(co), Vector(normal)
+        reach = min(_ahead(own, co + 1e-5 * ray, ray, COVER_REACH) + 1e-5, COVER_REACH)
+        found = _first_facing(cast, co - COVER_RAY_FROM_INSIDE * ray, ray, reach + COVER_RAY_FROM_INSIDE)
+        if found is not None:
+            hit_rows.append(k)
+            hits.append(found[0][:])
+            depths.append(found[2] - COVER_RAY_FROM_INSIDE)
+    if not hit_rows:
+        return np.zeros(0, dtype=np.int64)
+    near = body.nearest(np.array(hits))
+    lies = near.found & (near.distance >= COVER_OVER * np.array(depths) - COVER_RAY_FROM_INSIDE)
+    return np.unique(np.array(hit_rows, dtype=np.int64)[lies])
+
+
+def _vertex_triangles(body):
+    """The triangles around each (welded) vertex of the ``body`` (a BodySurface), as sets."""
+    around = [set() for _ in range(len(body.co))]
+    for index, (a, b, c) in enumerate(body.corners.tolist()):
+        around[a].add(index)
+        around[b].add(index)
+        around[c].add(index)
+    return around
+
+
+def _body_span(body, around, k, limit):
+    """How much free space the ``body`` (a BodySurface) has out from its (welded) vertex ``k`` along its normal: up to
+    the first triangle of the body not around the vertex (``around``, see `_vertex_triangles`) facing back along the
+    line (the other side of a crease), or ``limit``."""
+    from mathutils import Vector
+    cast = body._bvh.ray_cast
+    ray = Vector(body.normals[k].tolist())
+    start = Vector(body.co[k].tolist()) + 1e-5 * ray
+    travelled = 1e-5
+    for _ in range(4):
+        if travelled >= limit:
+            break
+        hit, _normal, index, distance = cast(start, ray, limit - travelled)
+        if hit is None:
+            break
+        travelled += distance
+        if index not in around[k] and float(body.tri_normals[index] @ body.normals[k]) < -0.1:
+            return travelled
+        start = hit + 1e-5 * ray
+        travelled += 1e-5
+    return limit
+
+
+def _ray_pushes(found, body, now, still):
+    """Pushes for the clothing at ``now`` (welded points of ``found``, a _Cover; ``still`` ones don't move) over the
+    vertices of the ``body`` (the target shape) it covered on the source shape (see COVER_RAY_ROUNDS). A vertex with
+    any clothing out along its normal (within COVER_RAY_FAR, before the body itself) is covered. Otherwise the first
+    clothing the line in from it meets (within COVER_RAY_IN, before the body), if that faces along the line and the
+    body came out through it by more than COVER_RAY_DEPTH, is pushed out until it lies COVER_RAY_OUT over the vertex
+    (see COVER_RAY_BURIED and COVER_RAY_CLOSED for where it isn't). Returns (triangles' corners, the push of each
+    corner, the way of each), for `keep_covered`'s offers."""
+    from mathutils import Vector
+    from .fitting import _barycentric
+    cast = BVHTree.FromPolygons(now.tolist(), found.cloth.tolist(), all_triangles=True).ray_cast
+    own = body._bvh.ray_cast
+    rows, tris, hits, depths = [], [], [], []
+    covered = found.covered
+    for k, co, normal in zip(covered.tolist(), body.co[covered].tolist(), body.normals[covered].tolist()):
+        co, ray = Vector(co), Vector(normal)
+        reach = min(_ahead(own, co + 1e-5 * ray, ray, COVER_RAY_FAR) + 1e-5, COVER_RAY_FAR)
+        if cast(co + 1e-6 * ray, ray, reach - 1e-6)[0] is not None:
+            continue
+        back = -ray
+        limit = min(_ahead(own, co - 1e-5 * ray, back, COVER_RAY_IN) + 1e-5, COVER_RAY_IN)
+        hit = _first_hit(cast, co + 1e-5 * ray, back, limit + 1e-5)
+        if hit is not None:
+            rows.append(k)
+            tris.append(hit[1])
+            hits.append(hit[0][:])
+            depths.append(max(hit[2] - 1e-5, 0.0))
+    if not rows:
+        return np.zeros((0, 3), dtype=np.int64), np.zeros((0, 3)), np.zeros((0, 3))
+    rows, depths = np.array(rows, dtype=np.int64), np.array(depths)
+    corners = found.cloth[np.array(tris, dtype=np.int64)]
+    hits = np.array(hits)
+    bary = _barycentric(hits, now[corners[:, 0]], now[corners[:, 1]], now[corners[:, 2]])
+    height = np.nan_to_num(found.height, nan=0.0)
+    spot = np.einsum("ij,ij->i", bary, height[corners])
+    # Not clothing that lay deep in the body; only deep pokes, pushed just out.
+    keep = spot >= -COVER_RAY_BURIED
+    keep &= depths > COVER_RAY_DEPTH
+    # Not in a crease that closed.
+    span = np.full(len(rows), np.inf)
+    for i in np.flatnonzero(keep).tolist():
+        span[i] = _body_span(body, found.around, int(rows[i]), COVER_RAY_FAR)
+    keep &= span >= COVER_RAY_CLOSED
+    # Clothing in from the vertex that lay near it on the source shape, over body facing the same way.
+    was = np.einsum("ij,ijk->ik", bary, found.points[corners])
+    near = np.linalg.norm(was - found.body_co[rows], axis=1) <= COVER_RAY_SLIDE
+    normal = np.einsum("ij,ijk->ik", bary, found.under_normals[corners])
+    normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-12)
+    alike = np.einsum("ij,ij->i", normal, found.body_normals[rows]) >= COVER_RAY_SAME_SIDE
+    keep &= near & alike
+    short = np.where(keep, depths + COVER_RAY_OUT, 0.0)
+    # Shared among the corners that can move (not skin, nor deep in the source body), by their weights (see
+    # COVER_RAY_SHARE).
+    movable = (height[corners] >= -COVER_RAY_CORNER_INSIDE) & ~still[corners]
+    weight = np.where(movable, bary, 0.0)
+    denom = (bary * weight).sum(axis=1, keepdims=True)
+    share = np.where(denom >= COVER_RAY_SHARE, np.minimum(weight / np.maximum(denom, 1e-12), 2.0), 0.0)
+    return corners, np.minimum(short[:, None] * share, COVER_RAY_MAX_PUSH), body.normals[rows]
+
+
 def keep_covered(found, moved, body, rigid=None, chain=None):
     """Push clothing back out over the body after a move (Keep Covered).
 
@@ -1348,7 +1551,9 @@ def keep_covered(found, moved, body, rigid=None, chain=None):
     So a point that sank closer to the body than it lay (up to COVER_KEEP, less PUSH_SLACK) is pushed back out, and
     where a vertex of the body comes out through the triangle that covered it (inside its edges, seen along its
     normal), the triangle's corners are pushed out until it covers the vertex as it did, each by its share of the
-    spot over the vertex. Pushes go along the body's normal, and are spread to the clothing around within
+    spot over the vertex. Then, where a vertex the clothing covered on the source shape has none over it now and came
+    out deep through the first clothing in from it, that clothing is pushed just out over it (see COVER_RAY_ROUNDS and
+    `_ray_pushes`). Pushes go along the body's normal, and are spread to the clothing around within
     COVER_SPREAD so it comes along smoothly; rigid parts (``rigid``, a label per point, -1 for none) move whole, as far
     as their point that needs it most (of those pushed about their way, see COVER_RIGID_FACING), and fixed points
     (skin) never move. The links of a chain (``chain``: for each point its link, from 0, -1 for none; touching pairs of links;
@@ -1375,7 +1580,11 @@ def keep_covered(found, moved, body, rigid=None, chain=None):
     corners, under, outward = tris[over_tri], body.co[rows], body.normals[rows]
     over_kept = _kept(distances)
     total = np.zeros((count, 3))
-    for _ in range(COVER_ROUNDS):
+
+    def push_out(rays):
+        """One round: measure where the clothing is now and push it out, by what was found on the source shape (or,
+        ``rays``, along the lines out of the body alone, see COVER_RAY_ROUNDS). False where nothing needed a push."""
+        nonlocal total
         now = points + total
         need = np.zeros(count)
         direction = np.zeros((count, 3))
@@ -1389,32 +1598,38 @@ def keep_covered(found, moved, body, rigid=None, chain=None):
             need[which[order]] = amount[order]
             direction[which[order]] = way[order]
 
-        # Points sunk toward the body, from where it is closest now.
-        near = body.nearest(now[on_body])
-        offer(on_body, np.where(near.found & ~near.beyond, body_kept - near.distance, 0.0), near.normal)
-        # Vertices of the body out through the triangles over them: where the line out along the vertex's normal meets
-        # the triangle's plane (within its edges), how far over the vertex that is.
-        if len(rows):
-            a, b, c = (now[corners[:, k]] for k in range(3))
-            unit = np.cross(b - a, c - a)
-            unit /= np.maximum(np.linalg.norm(unit, axis=1, keepdims=True), 1e-30)
-            facing = np.einsum("ij,ij->i", unit, outward)
-            across = np.abs(facing) >= COVER_FACING
-            height = np.einsum("ij,ij->i", a - under, unit) / np.where(across, facing, 1.0)
-            bary = _barycentric(under + height[:, None] * outward, a, b, c)
-            within = (bary.min(axis=1) >= -COVER_EDGE) & across
-            short = np.where(within, over_kept - height, 0.0)
-            share = np.clip(bary, 0.0, None)
-            share /= np.maximum(share.sum(axis=1, keepdims=True), 1e-12)
-            share /= np.maximum((share * share).sum(axis=1, keepdims=True), 1e-12)
+        if rays:
+            # The clothing each vertex of the body that clothing covered comes out through now, along its line.
+            ray_corners, amounts, ways = _ray_pushes(found, body, now, still)
             for k in range(3):
-                offer(corners[:, k], short * share[:, k], outward)
+                offer(ray_corners[:, k], amounts[:, k], ways)
+        else:
+            # Points sunk toward the body, from where it is closest now.
+            near = body.nearest(now[on_body])
+            offer(on_body, np.where(near.found & ~near.beyond, body_kept - near.distance, 0.0), near.normal)
+            # Vertices of the body out through the triangles over them: where the line out along the vertex's normal
+            # meets the triangle's plane (within its edges), how far over the vertex that is.
+            if len(rows):
+                a, b, c = (now[corners[:, k]] for k in range(3))
+                unit = np.cross(b - a, c - a)
+                unit /= np.maximum(np.linalg.norm(unit, axis=1, keepdims=True), 1e-30)
+                facing = np.einsum("ij,ij->i", unit, outward)
+                across = np.abs(facing) >= COVER_FACING
+                height = np.einsum("ij,ij->i", a - under, unit) / np.where(across, facing, 1.0)
+                bary = _barycentric(under + height[:, None] * outward, a, b, c)
+                within = (bary.min(axis=1) >= -COVER_EDGE) & across
+                short = np.where(within, over_kept - height, 0.0)
+                share = np.clip(bary, 0.0, None)
+                share /= np.maximum(share.sum(axis=1, keepdims=True), 1e-12)
+                share /= np.maximum((share * share).sum(axis=1, keepdims=True), 1e-12)
+                for k in range(3):
+                    offer(corners[:, k], short * share[:, k], outward)
         need[still] = 0.0
         # A push farther than clothing is looked for is clothing lost, not body coming out.
         need[need > COVER_REACH] = 0.0
         pushed = need > 1e-6
         if not pushed.any():
-            break
+            return False
         push = np.where(pushed[:, None], need[:, None] * direction, 0.0)
         step = np.zeros((count, 3))
         # Rigid parts move whole: along their points' pushes, as far as the one that needs it most.
@@ -1452,6 +1667,14 @@ def keep_covered(found, moved, body, rigid=None, chain=None):
                 step += _spread_pushes(found, own, loose, still | (group >= 0), now)
         step = _not_deeper(body, now, step, group < 0)
         total += _unflipped(tris, found.normals, now, step)
+        return True
+
+    for _ in range(COVER_ROUNDS):
+        if not push_out(False):
+            break
+    for _ in range(COVER_RAY_ROUNDS if len(found.covered) else 0):
+        if not push_out(True):
+            break
     return np.asarray(moved, dtype=np.float64) + total[weld]
 
 

@@ -1202,6 +1202,211 @@ def test_keep_covered_not_deeper():
     check(np.allclose(kept[2], up[2]), "covered: ...but a point inside one box still goes up out of it")
 
 
+SPIKE = (0.004, -0.002)
+OTHER_SPIKE = (-0.030, -0.028)
+
+
+def layered_chest(bump, extra=None, lift=None, inside=0.0005, other=False, fixed=None):
+    """A flat chest (facing -y, 2 mm vertices) that grows a spike ``bump`` high at one vertex (SPIKE; only it more than
+    1.5 mm farther out than before), and with ``other`` a second at OTHER_SPIKE, under an inner sheet ``inside`` the
+    chest (15 mm vertices) and a patch 10 mm out over the first spike (10 mm vertices) that slides 3 cm aside, plus
+    ``extra`` (a function of the first spike's tip and its normal at the target giving a triangle there, which lies
+    ``lift`` farther in at the source, by default as far from the flat chest). ``fixed`` are points (indices) that stay
+    where they are. Returns (the clothing at the source, where it went, its triangles, the inner sheet's triangles, a
+    _Cover of it, the target shape, the first tip and its normal there)."""
+    steps = np.linspace(-0.05, 0.05, 51)
+    flat, body_quads = resize.grid(steps, steps, lambda x, z: np.zeros_like(x))
+    body_tris = np.concatenate([body_quads[:, [0, 1, 2]], body_quads[:, [0, 2, 3]]])
+    grown = flat.copy()
+    for x, z in (SPIKE, OTHER_SPIKE) if other else (SPIKE,):
+        grown[:, 1] -= bump * np.exp(-((flat[:, 0] - x) ** 2 + (flat[:, 2] - z) ** 2) / (2.0 * 0.0012 ** 2))
+    source = resizing._surface(flat, body_tris)
+    body = resizing._surface(grown, body_tris, like=source)
+    tip, normal = spike_tip(body, SPIKE, bump)
+    sheet_steps = np.arange(-0.0375, 0.0375 + 1e-9, 0.015)
+    inner, inner_quads = resize.grid(sheet_steps, sheet_steps, lambda x, z: np.full_like(x, inside))
+    patch, patch_quads = resize.grid(SPIKE[0] + np.array([-0.009, 0.001, 0.011]),
+                                     SPIKE[1] + np.array([-0.006, 0.004, 0.014]), lambda x, z: np.full_like(x, -0.01))
+    start = np.concatenate([inner, patch])
+    moved = np.concatenate([inner, patch + (0.03, 0.0, 0.0)])
+    quads = np.concatenate([inner_quads, patch_quads + len(inner)])
+    tris = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+    inner_tris = tris[(tris < len(inner)).all(axis=1)]
+    if extra is not None:
+        corners = extra(tip, normal)
+        tris = np.concatenate([tris, [np.arange(3) + len(start)]])
+        start = np.concatenate([start, corners + (0.0, bump if lift is None else lift, 0.0)])
+        moved = np.concatenate([moved, corners])
+    still = None
+    if fixed is not None:
+        still = np.zeros(len(start), dtype=bool)
+        still[fixed] = True
+    return start, moved, tris, inner_tris, resizing._Cover(start, tris, source, still), body, tip, normal
+
+
+def spike_tip(body, at, bump):
+    """The tip of the spike ``bump`` high at ``at`` (x, z) on the ``body`` (a BodySurface), and its normal there."""
+    k = int(np.argmin(np.linalg.norm(body.co - (at[0], -bump, at[1]), axis=1)))
+    return body.co[k], body.normals[k]
+
+
+def inner_point(start, x, z):
+    """The inner sheet's point at ``x``, ``z`` among ``start`` (see `layered_chest`)."""
+    return int(np.flatnonzero(np.isclose(start[:, 0], x) & np.isclose(start[:, 2], z) & (start[:, 1] > 0.0))[0])
+
+
+def slanted(normal, centre, back, ahead, width):
+    """A triangle through ``centre``, its slope at 0.4 (the cosine) against ``normal``: an edge ``width`` to either
+    side ``back`` along its slope from the centre, its last corner ``ahead`` (out along the normal)."""
+    side = np.cross(normal, (1.0, 0.0, 0.0))
+    side /= np.linalg.norm(side)
+    slope = 0.4 * np.cross(side, normal) + math.sqrt(1.0 - 0.4 ** 2) * normal
+    edge = centre - back * slope
+    return np.array([edge - width * side, edge + width * side, centre + ahead * slope])
+
+
+def through(points, tris, tip, normal):
+    """How far the body's ``tip`` comes out through the triangles ``tris`` of ``points`` along its ``normal`` (0: not
+    through them)."""
+    bvh = BVHTree.FromPolygons(points.tolist(), np.asarray(tris).tolist(), all_triangles=True)
+    hit = bvh.ray_cast(tip.tolist(), (-normal).tolist(), 0.05)
+    return 0.0 if hit[0] is None else hit[3]
+
+
+def over(points, tris, tip, normal):
+    """How far out over the body's ``tip`` the triangles ``tris`` of ``points`` lie along its ``normal`` (None: not over
+    it)."""
+    bvh = BVHTree.FromPolygons(points.tolist(), np.asarray(tris).tolist(), all_triangles=True)
+    hit = bvh.ray_cast(tip.tolist(), normal.tolist(), 0.05)
+    return None if hit[0] is None else hit[3]
+
+
+def covered_without_rays(found, moved, body):
+    """Keep Covered without the rounds along the lines out of the body (COVER_RAY_ROUNDS)."""
+    rounds = resizing.COVER_RAY_ROUNDS
+    resizing.COVER_RAY_ROUNDS = 0
+    try:
+        return resizing.keep_covered(found, moved, body)
+    finally:
+        resizing.COVER_RAY_ROUNDS = rounds
+
+
+def test_keep_covered_layers():
+    # The spike comes out 3 mm through the inner sheet (inside the chest at the source, so the line out from the tip
+    # met the patch there), and the patch no longer lies over it.
+    start, moved, tris, inner_tris, found, body, tip, normal = layered_chest(0.0025)
+    check(len(found.covered) > 0,
+          "covered, layers: the chest under the patch counts as covered at the source ({:d} vertices)".format(
+              len(found.covered)))
+    plain = covered_without_rays(found, moved, body)
+    check(through(plain, inner_tris, tip, normal) > resizing.COVER_RAY_DEPTH,
+          "covered, layers: by the tracked patch alone, the spike stays out through the inner sheet ({:.1f} mm)".format(
+              through(plain, inner_tris, tip, normal) * 1000))
+    covered = resizing.keep_covered(found, moved, body)
+    out = over(covered, inner_tris, tip, normal)
+    check(out is not None and 0.0001 <= out < 0.0005,
+          "covered, layers: along the lines out of the chest, the inner sheet ends just over the spike (0.1 to 0.5 mm: "
+          "{:.2f} mm)".format(-1.0 if out is None else out * 1000))
+    pushed = covered - plain
+    check(pushed[:, 1].max() <= 1e-9, "covered, layers: ...only ever pushing out")
+    check(resize.flipped(start, covered, tris) == 0, "covered, layers: ...without turning a face of it over")
+
+
+def test_keep_covered_slanted_layer():
+    # As in test_keep_covered_layers, with a slanted triangle (its slope at 0.4 against the tip's normal, under
+    # COVER_FACING) lying 0.25 mm out over the tip: it still covers it.
+    _start, moved, tris, inner_tris, found, body, tip, normal = layered_chest(
+        0.0025, lambda tip, normal: slanted(normal, tip + 0.00025 * normal, 0.0002, 0.004, 0.002))
+    corners = moved[tris[-1]]
+    facing = np.cross(corners[1] - corners[0], corners[2] - corners[0])
+    facing = abs(float(facing @ normal)) / np.linalg.norm(facing)
+    check(facing < resizing.COVER_FACING and through(moved, tris[-1:], tip + 0.001 * normal, normal) > 0.0,
+          "covered, slanted layer: a triangle slanted against the tip ({:.2f}) lies over it".format(facing))
+    plain = covered_without_rays(found, moved, body)
+    covered = resizing.keep_covered(found, moved, body)
+    check(np.array_equal(covered, plain) and through(covered, inner_tris, tip, normal) > resizing.COVER_RAY_DEPTH,
+          "covered, slanted layer: ...covers it, the inner sheet under it isn't pushed ({:.1f} mm through it)".format(
+              through(covered, inner_tris, tip, normal) * 1000))
+
+
+def test_keep_covered_shallow():
+    # As in test_keep_covered_layers, but the spike comes out only 1.5 mm through the inner sheet.
+    _start, moved, _tris, inner_tris, found, body, tip, normal = layered_chest(0.001)
+    plain = covered_without_rays(found, moved, body)
+    covered = resizing.keep_covered(found, moved, body)
+    poke = through(plain, inner_tris, tip, normal)
+    check(0.0 < poke < resizing.COVER_RAY_DEPTH and np.array_equal(covered, plain),
+          "covered, shallow: a poke under COVER_RAY_DEPTH ({:.1f} mm) is left as the rounds left it".format(
+              poke * 1000))
+
+
+def test_keep_covered_edge_on():
+    # As in test_keep_covered_layers, but the spike 4 mm high, with a slanted triangle (its slope at 0.4 against the
+    # tip's normal) 3 mm in from the tip, inside the spike: the first clothing in from the tip, edge-on. At the source
+    # it lay about 1 mm inside the chest (not buried).
+    _start, moved, tris, inner_tris, found, body, tip, normal = layered_chest(
+        0.004, lambda tip, normal: slanted(normal, tip - 0.003 * normal, -0.0002, -0.0005, 0.0005), lift=0.002)
+    first = through(moved, tris[-1:], tip, normal)
+    lay = found.height[found.weld[-3:]].min()
+    check(abs(first - 0.003) < 1e-6 and first < through(moved, inner_tris, tip, normal)
+          and lay > -resizing.COVER_RAY_BURIED,
+          "covered, edge-on: the line in from the tip meets the slanted triangle first, {:.1f} mm in (it lay {:.1f} mm "
+          "inside the chest at most)".format(first * 1000, -lay * 1000))
+    plain = covered_without_rays(found, moved, body)
+    covered = resizing.keep_covered(found, moved, body)
+    check(np.array_equal(covered[-3:], plain[-3:]), "covered, edge-on: ...it isn't pushed")
+    check(np.array_equal(covered[:-3], plain[:-3]) and through(covered, inner_tris, tip, normal) > 0.004,
+          "covered, edge-on: ...nor the inner sheet past it ({:.1f} mm through it)".format(
+              through(covered, inner_tris, tip, normal) * 1000))
+
+
+def test_keep_covered_not_covered_there():
+    # As in test_keep_covered_layers, with a second spike as high outside the patch: no clothing covered the chest
+    # there at the source.
+    start, moved, _tris, inner_tris, found, body, tip, normal = layered_chest(0.0025, other=True)
+    other_tip, other_normal = spike_tip(body, OTHER_SPIKE, 0.0025)
+    plain = covered_without_rays(found, moved, body)
+    covered = resizing.keep_covered(found, moved, body)
+    around = [inner_point(start, x, z) for x in (-0.0375, -0.0225) for z in (-0.0375, -0.0225)]
+    poke = through(covered, inner_tris, other_tip, other_normal)
+    check(through(covered, inner_tris, tip, normal) == 0.0 and np.array_equal(covered[around], plain[around])
+          and poke > resizing.COVER_RAY_DEPTH,
+          "covered, not covered there: the inner sheet covers the spike under the patch, and is left over the other "
+          "({:.1f} mm through)".format(poke * 1000))
+
+
+def test_keep_covered_fixed_corner():
+    # As in test_keep_covered_layers, with a corner of the inner sheet's triangle the tip comes out through fixed
+    # (skin): the corner carrying the least weight at the tip, then the one carrying the most.
+    a, b, c = (-0.0075, -0.0075), (0.0075, -0.0075), (0.0075, 0.0075)
+    start = layered_chest(0.0025)[0]
+    corners = [inner_point(start, x, z) for x, z in (a, b, c)]
+    weights = fitting._barycentric(np.array([(SPIKE[0], 0.0005, SPIKE[1])]), *(start[[k]] for k in corners))[0]
+    least, most = corners[int(np.argmin(weights))], corners[int(np.argmax(weights))]
+    _start, moved, _tris, inner_tris, found, body, tip, normal = layered_chest(0.0025, fixed=[least])
+    covered = resizing.keep_covered(found, moved, body)
+    check(np.array_equal(covered[least], moved[least]) and through(covered, inner_tris, tip, normal) == 0.0,
+          "covered, fixed corner: with the corner carrying {:.2f} of the weight fixed, it stays and the others cover "
+          "the spike".format(weights.min()))
+    _start, moved, _tris, inner_tris, found, body, tip, normal = layered_chest(0.0025, fixed=[most])
+    plain = covered_without_rays(found, moved, body)
+    covered = resizing.keep_covered(found, moved, body)
+    check(np.array_equal(covered, plain) and through(covered, inner_tris, tip, normal) > resizing.COVER_RAY_DEPTH,
+          "covered, fixed corner: with the one carrying {:.2f} fixed, the others would go too far: no push".format(
+              weights.max()))
+
+
+def test_keep_covered_buried():
+    # As in test_keep_covered_layers, but the inner sheet 2.5 mm inside the chest at the source (deeper than
+    # COVER_RAY_BURIED): kept inside it, not come apart from it.
+    _start, moved, _tris, inner_tris, found, body, tip, normal = layered_chest(0.0025, inside=0.0025)
+    plain = covered_without_rays(found, moved, body)
+    covered = resizing.keep_covered(found, moved, body)
+    poke = through(covered, inner_tris, tip, normal)
+    check(np.array_equal(covered, plain) and poke > resizing.COVER_RAY_DEPTH,
+          "covered, buried: an inner sheet lying deep in the chest is left ({:.1f} mm through it)".format(poke * 1000))
+
+
 def test_subdivide_for_sizes():
     # The same chest and bump as test_keep_covered, and the coarse sheet as a mesh with a shape key, a vertex group, a
     # UV map and custom normals.
