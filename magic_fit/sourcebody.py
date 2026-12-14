@@ -7,7 +7,8 @@ listed body file matches a model when every main bone of the model is a bone and
 body, and the joints fall on the model's once the body is turned about the vertical axis and moved sideways
 (`match`), with no scaling and no change in height. The head's bone is left out of both: outfits of one base
 put that joint in different places. Line Up then lines the outfit up together with that body,
-carries the clothes from it to the FFXIV body with Resize's by-shape field and eases them (`fit`).
+carries the clothes from it to the FFXIV body with Resize's by-shape field and eases them (`fit`). A listed file is
+surveyed in a Blender of its own before anything of it is loaded (`survey`): appending some objects crashes Blender.
 """
 
 import json
@@ -20,7 +21,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix
 
-from . import api, easing, lineup, resizing
+from . import api, easing, filebodies, lineup, resizing
 
 TOLERANCE = 0.012  # m: every shared joint must lie this close for a body to match
 LEAST_JOINTS = 3  # shared joints a match needs
@@ -28,6 +29,9 @@ BODY_WORDS = ("body", "skin")  # a mesh named with one of these words is the bod
 RADIUS = 0.01  # m: how wide the field averages the body's change at the skin (Resize's Smoothing)
 BRIDGE = 0.08  # m: Resize's Bridge
 RIGID_SIZE = 0.04  # m: loose parts of the clothes up to this size move rigidly in the field (Resize's Rigid Parts)
+# What an unsafe object's reason tells the user to do instead (filebodies.unsafe_reason).
+ADVICE = "List a copy of the file without those drivers"
+SURVEYS_KEPT = 8  # files whose survey is kept in memory (`survey`)
 
 
 class SourceBodyError(Exception):
@@ -38,6 +42,11 @@ class Refused(SourceBodyError):
     """The source body and the body can't be matched by shape. The message is Resize's reason."""
 
 
+class Unsafe(SourceBodyError):
+    """The file's body (or its armature) can't be appended: appending it crashes Blender. The message is the reason
+    (filebodies.unsafe_reason)."""
+
+
 @dataclass
 class Found:
     """What a body file holds, as matching needs it."""
@@ -45,6 +54,10 @@ class Found:
     groups: frozenset = frozenset()  # its vertex group names
     joints: dict = field(default_factory=dict)  # bone name -> rest head in world space (np.ndarray of 3)
     error: str = ""  # why the file can't be used, else ""
+    # The file's (time modified, size) as surveyed, None when not surveyed (`to_text` takes it then).
+    stamp: tuple | None = field(default=None, compare=False, repr=False)
+    unsafe: bool = False  # the error is why the body can't be appended (Unsafe)
+    transient: bool = False  # the error is the survey's that may pass (filebodies.ChildRun.transient): read again
 
     @property
     def text(self):
@@ -143,11 +156,9 @@ class Loaded:
 _BODY_NAME = re.compile(r"(?<![a-z])(" + "|".join(BODY_WORDS) + r")(?![a-z])")
 
 
-def pick_body(objects, names, mesh="", file="the file"):
-    """The body among ``objects`` (``names[k]`` the file's name of ``objects[k]``) and its armature: of the meshes
-    bent by an armature among ``objects`` whose deform bones tell limbs, the one the file calls ``mesh``; without
-    ``mesh``, the one with the most vertices of those named with a word of BODY_WORDS, else of them all. Raises
-    SourceBodyError without one."""
+def body_candidates(objects, names):
+    """The meshes among ``objects`` (``names[k]`` the file's name of ``objects[k]``) bent by an armature among
+    ``objects`` whose deform bones tell limbs: (name, vertex count, (mesh, armature)) each, in their order."""
     limbs = {}
     candidates = []
     for obj, name in zip(objects, names):
@@ -159,54 +170,241 @@ def pick_body(objects, names, mesh="", file="the file"):
         if armature not in limbs:
             limbs[armature] = lineup.has_half(lineup.rig_parts(armature)[1])
         if limbs[armature]:
-            candidates.append((obj, name, armature))
+            candidates.append((name, len(obj.data.vertices), (obj, armature)))
+    return candidates
+
+
+def _picked(candidates, mesh="", file="the file"):
+    """The one of ``candidates`` ((name, vertex count, anything), as `body_candidates` lists them) that is the body:
+    the one named ``mesh``; without ``mesh``, the one with the most vertices of those named with a word of
+    BODY_WORDS, else of them all. Raises SourceBodyError without one (``file``: what to call the file)."""
     if mesh:
-        picked = next((candidate for candidate in candidates if candidate[1] == mesh), None)
+        picked = next((candidate for candidate in candidates if candidate[0] == mesh), None)
         if picked is None:
             raise SourceBodyError("No mesh '{:s}' bent by an armature in '{:s}'".format(mesh, file))
+        return picked
+    if not candidates:
+        raise SourceBodyError("No body in '{:s}': it needs a mesh bent by an armature whose bones tell arms "
+                              "and legs".format(file))
+    named = [candidate for candidate in candidates if _BODY_NAME.search(candidate[0].lower())]
+    return max(named or candidates, key=lambda candidate: candidate[1])
+
+
+def pick_body(objects, names, mesh="", file="the file"):
+    """The body among ``objects`` (``names[k]`` the file's name of ``objects[k]``) and its armature: of the meshes
+    bent by an armature among ``objects`` whose deform bones tell limbs, the one the file calls ``mesh``; without
+    ``mesh``, the one with the most vertices of those named with a word of BODY_WORDS, else of them all. Raises
+    SourceBodyError without one."""
+    return _picked(body_candidates(objects, names), mesh, file)[2]
+
+
+# -----------------------------------------------------------------------------
+# The survey of a body file, in a Blender that only opened it
+#
+# Appending (or linking) an object whose drivers lead to Blender's window manager, a screen, a workspace or a scene
+# crashes Blender, uncatchably (every body of Yet Another Devkit has such a driver, see filebodies). So a listed file
+# is surveyed first in a Blender of its own (filebodies.run_child runs `survey_here` there): which of its objects can
+# be appended, its bodies and their joints, and the bodies Line Up and unrigged pieces would pick. Nothing of a file is
+# loaded here but the objects its survey, at the file's version now, found safe.
+
+@dataclass
+class FileSurvey:
+    """What a body file holds, as surveyed (`survey`) at the file's ``mtime`` and ``size``, or why it couldn't be read
+    (``error``; ``transient`` when reading again may do: filebodies.ChildRun.transient). ``reasons``: each object's
+    name in the file -> why appending it crashes Blender ("" when it doesn't), in the order an append lists them
+    (`_load_order`). ``candidates``: the meshes `body_candidates` lists, as dicts (name, armature, vertices, groups);
+    ``joints``: each of their armatures' bone name -> rest head in world space (a list of 3). ``pick``: the body
+    picked without a mesh named, or why none (``pick_error``); ``pieces``: the body for unrigged pieces
+    (pieces.pick_body: a dict of body, feet and rig names), or why none (``pieces_error``)."""
+    mtime: float = 0.0
+    size: int = 0
+    error: str = ""
+    transient: bool = False
+    reasons: dict = field(default_factory=dict)
+    candidates: list = field(default_factory=list)
+    joints: dict = field(default_factory=dict)
+    pick: str = ""
+    pick_error: str = ""
+    pieces: dict = field(default_factory=dict)
+    pieces_error: str = ""
+
+    @property
+    def stamp(self):
+        return self.mtime, self.size
+
+
+def _load_order():
+    """The open file's own objects in the order an append from it lists them (`source.objects`), which the picks
+    follow among equals, as they did when every object was appended: the reverse of bpy.data's (measured in Blender
+    5.2.1; the open file can't list its own names that way, "Cannot load from the current blend file")."""
+    return [obj for obj in bpy.data.objects if obj.library is None][::-1]
+
+
+def survey_here():
+    """What the open file holds for Line Up (FileSurvey's fields but the stamp and errors), as a dict: run by
+    filebodies_child.py in a Blender that only opened the file. Every object is first put in a collection of the scene
+    and hidden, as `_appended` puts them, so that they stand where they would there."""
+    from . import pieces  # (pieces imports this module)
+    file = os.path.basename(bpy.data.filepath)
+    objects = _load_order()
+    graph = filebodies.uses_graph()
+    reasons = {obj.name: filebodies.unsafe_reason([obj], graph, ADVICE) for obj in objects}
+    scene = bpy.context.scene or (bpy.data.scenes[0] if len(bpy.data.scenes) else bpy.data.scenes.new("Scene"))
+    view_layer = bpy.context.view_layer or scene.view_layers[0]
+    collection = bpy.data.collections.new("Source Body")
+    scene.collection.children.link(collection)
+    for obj in objects:
+        collection.objects.link(obj)
+    for obj in objects:
+        obj.hide_set(True, view_layer=view_layer)
+    view_layer.update()  # their matrices, under their parents
+    found = body_candidates(objects, [obj.name for obj in objects])
+    joints = {}
+    for _name, _count, (_obj, armature) in found:
+        if armature.name not in joints:
+            world = armature.matrix_world
+            joints[armature.name] = {bone.name: [float(x) for x in world @ bone.head_local]
+                                     for bone in armature.data.bones}
+    try:
+        pick, pick_error = _picked(found, "", file)[0], ""
+    except SourceBodyError as error:
+        pick, pick_error = "", str(error)
+    try:
+        picked = pieces.pick_body(objects, file)
+        for_pieces = {"body": picked.body.name, "feet": [obj.name for obj in picked.feet],
+                      "rig": picked.armature.name}
+        pieces_error = ""
+    except pieces.PiecesError as error:
+        for_pieces, pieces_error = {}, str(error)
+    except Exception as error:  # noqa: BLE001 - only for the pieces: the file's body may still serve
+        for_pieces, pieces_error = {}, "Couldn't read '{:s}': {:s}".format(file, str(error) or type(error).__name__)
+    return {"reasons": [[obj.name, reasons[obj.name]] for obj in objects],
+            "candidates": [{"name": name, "armature": armature.name, "vertices": count,
+                            "groups": sorted(group.name for group in obj.vertex_groups)}
+                           for name, count, (obj, armature) in found],
+            "joints": joints, "pick": pick, "pick_error": pick_error, "pieces": for_pieces,
+            "pieces_error": pieces_error}
+
+
+def _parsed(data):
+    return FileSurvey(reasons={str(name): str(reason) for name, reason in data["reasons"]},
+                      candidates=[{"name": str(item["name"]), "armature": str(item["armature"]),
+                                   "vertices": int(item["vertices"]), "groups": [str(name) for name in item["groups"]]}
+                                  for item in data["candidates"]],
+                      joints={str(armature): {str(name): [float(x) for x in point] for name, point in bones.items()}
+                              for armature, bones in data["joints"].items()},
+                      pick=str(data["pick"]), pick_error=str(data["pick_error"]), pieces=dict(data["pieces"]),
+                      pieces_error=str(data["pieces_error"]))
+
+
+_SURVEYS = {}  # (normcase path, mtime, size) -> FileSurvey: a Line Up run reads a file, then loads it
+
+
+def survey(path):
+    """What the .blend ``path`` holds for Line Up (a FileSurvey), surveyed in a Blender of its own that only opens it
+    (filebodies.run_child), once per version of the file; never raises: a file that can't be read comes back with its
+    error, in Line Up's words for a file that doesn't exist or isn't a .blend file."""
+    where = os.path.normcase(os.path.normpath(path))
+    kept = _SURVEYS.get((where,) + tuple(filebodies.stamp(path, fresh=True)))
+    if kept is not None:
+        return kept
+    run = filebodies.run_child(path, "lineup", _parsed)
+    found = run.found if run.found is not None else FileSurvey()
+    found.mtime, found.size, found.transient = run.mtime, run.size, run.transient
+    if run.problem == filebodies.NO_FILE:
+        found.error = "The source body file '{:s}' doesn't exist".format(path)
+    elif run.problem == filebodies.NOT_BLEND:
+        found.error = "The source body file '{:s}' isn't a .blend file".format(path)
     else:
-        if not candidates:
-            raise SourceBodyError("No body in '{:s}': it needs a mesh bent by an armature whose bones tell arms "
-                                  "and legs".format(file))
-        named = [candidate for candidate in candidates if _BODY_NAME.search(candidate[1].lower())]
-        picked = max(named or candidates, key=lambda candidate: len(candidate[0].data.vertices))
-    return picked[0], picked[2]
+        found.error = run.error
+    if not found.error:
+        if len(_SURVEYS) >= SURVEYS_KEPT:
+            del _SURVEYS[next(iter(_SURVEYS))]
+        # Under the file's version as it was before the survey: changed meanwhile, it is surveyed again.
+        _SURVEYS[(where, run.mtime, run.size)] = found
+    return found
+
+
+def forget_surveys():
+    """Survey every file again next time (in the tests)."""
+    _SURVEYS.clear()
+
+
+def _body_of(found, mesh, file):
+    """The candidate (a dict of FileSurvey.candidates) that is the body of the survey ``found`` of the file ``file``
+    (its name): the mesh the file calls ``mesh``, else the one picked. Raises SourceBodyError when the file couldn't
+    be read, has no such body, or the body or its armature can't be appended."""
+    if found.error:
+        raise SourceBodyError(found.error)
+    if mesh:
+        picked = _picked([(item["name"], item["vertices"], item) for item in found.candidates], mesh, file)[2]
+    elif found.pick_error:
+        raise SourceBodyError(found.pick_error)
+    else:
+        picked = next(item for item in found.candidates if item["name"] == found.pick)
+    reason = found.reasons.get(picked["name"]) or found.reasons.get(picked["armature"])
+    if reason:
+        raise Unsafe(reason)
+    return picked
+
+
+def append_safe(path, found, error):
+    """Append the objects of the .blend ``path`` that its survey ``found`` marks safe, in the file's order. Returns
+    (the appended objects, their names in the file: an appended object is renamed beside one of the user's with the
+    same name). Raises ``error`` (an exception class), loading nothing unsafe, when the file changed since its survey,
+    holds an object the survey didn't see, or isn't a .blend file."""
+    file = os.path.basename(path)
+    if filebodies.stamp(path, fresh=True) != found.stamp:
+        raise error("'{:s}' changed while it was read: run Line Up again".format(file))
+    unseen = []
+    try:
+        with filebodies._load_library(path) as (source, target):
+            unseen = [name for name in source.objects if name not in found.reasons]
+            names = [name for name in source.objects if found.reasons.get(name) == ""] if not unseen else []
+            target.objects = list(names)
+    except OSError:
+        raise error("The source body file '{:s}' isn't a .blend file".format(path)) from None
+    if unseen:
+        raise error("'{:s}' changed while it was read: run Line Up again".format(file))
+    pairs = [(obj, name) for obj, name in zip(target.objects, names) if obj is not None]
+    return [obj for obj, _name in pairs], [name for _obj, name in pairs]
 
 
 @contextmanager
 def _appended(path, mesh=""):
-    """The objects of the .blend ``path`` appended for the time of the ``with`` block, hidden, the body's armature
-    at its rest pose; yields (a Loaded, the body's name in the file). Everything the load brought is removed
-    after, and only that."""
+    """The body of the .blend ``path`` (``mesh``: its name in the file, else the one picked), its armature and the
+    other objects of the file that can be appended (see `survey`), appended for the time of the ``with`` block,
+    hidden, the body's armature at its rest pose; yields (a Loaded, the body's name in the file). Everything the load
+    brought is removed after, and only that. Raises SourceBodyError, loading nothing, when the file can't be read,
+    lacks the body or the body can't be appended."""
     if not path or not os.path.isfile(path):
         raise SourceBodyError("The source body file '{:s}' doesn't exist".format(path))
+    found = survey(path)
+    picked = _body_of(found, mesh, os.path.basename(path))
     before = {item.as_pointer() for item in bpy.data.all_ids}
     brought = None  # pointers of what the load brought, the collection and the file's Library entry included
     try:
         collection = bpy.data.collections.new("Source Body")
         bpy.context.scene.collection.children.link(collection)
         try:
-            with bpy.data.libraries.load(path, link=False) as (source, target):
-                names = list(source.objects)
-                target.objects = list(source.objects)
-        except OSError:
-            raise SourceBodyError("The source body file '{:s}' isn't a .blend file".format(path)) from None
+            objects, names = append_safe(path, found, SourceBodyError)
         finally:
             # Taken as the load ends: a datablock made later, while the caller's block runs, is someone else's.
             brought = {item.as_pointer() for item in bpy.data.all_ids} - before
-        # The file's own names: an appended object is renamed beside one of the user's with the same name.
-        pairs = [(obj, name) for obj, name in zip(target.objects, names) if obj is not None]
-        objects = [obj for obj, _name in pairs]
-        names = [name for _obj, name in pairs]
+        by_name = dict(zip(names, objects))
+        for name in (picked["name"], picked["armature"]):
+            if name not in by_name:
+                raise SourceBodyError("'{:s}' has no '{:s}' anymore: run Line Up again".format(
+                    os.path.basename(path), name))
         for obj in objects:
             collection.objects.link(obj)
         for obj in objects:
             obj.hide_set(True)
         bpy.context.view_layer.update()  # their matrices, under their parents
-        body, armature = pick_body(objects, names, mesh, os.path.basename(path))
+        armature = by_name[picked["armature"]]
         armature.data.pose_position = 'REST'
         bpy.context.view_layer.update()
-        yield Loaded(body, armature, objects), names[objects.index(body)]
+        yield Loaded(by_name[picked["name"]], armature, objects), picked["name"]
     finally:
         if brought is None:
             brought = {item.as_pointer() for item in bpy.data.all_ids} - before
@@ -235,44 +433,45 @@ def place(load, placement):
 
 
 def read_file(path, mesh=""):
-    """What the .blend ``path`` holds (a Found), from loading it once; never raises: a file that can't be used
-    comes back with its error."""
+    """What the .blend ``path`` holds (a Found), from its survey (`survey`: nothing of it is loaded here); never
+    raises: a file that can't be used comes back with its error, a body that can't be appended with the reason."""
+    found = None
     try:
-        with _appended(path, mesh) as (load, name):
-            world = load.armature.matrix_world
-            joints = {bone.name: np.array(world @ bone.head_local, dtype=np.float64)
-                      for bone in load.armature.data.bones}
-            return Found(body=name, groups=frozenset(group.name for group in load.body.vertex_groups),
-                         joints=joints)
+        if not path or not os.path.isfile(path):
+            raise SourceBodyError("The source body file '{:s}' doesn't exist".format(path))
+        found = survey(path)
+        picked = _body_of(found, mesh, os.path.basename(path))
+        joints = {name: np.array(point, dtype=np.float64) for name, point in found.joints[picked["armature"]].items()}
+        return Found(body=picked["name"], groups=frozenset(picked["groups"]), joints=joints, stamp=found.stamp)
     except SourceBodyError as error:
-        return Found(error=str(error))
+        return Found(error=str(error), stamp=found.stamp if found is not None else None,
+                     unsafe=isinstance(error, Unsafe), transient=found is not None and found.transient)
     except Exception as error:
         return Found(error="Couldn't read '{:s}': {:s}".format(os.path.basename(path),
                                                               str(error) or type(error).__name__))
 
 
-def _mtime(path):
-    return os.path.getmtime(path) if path and os.path.isfile(path) else 0.0
-
-
 def to_text(found, path, mesh):
-    """``found`` as text to keep in the preferences, with the file's version and the mesh asked for."""
-    return json.dumps({"mtime": _mtime(path), "mesh": mesh, "body": found.body, "groups": sorted(found.groups),
+    """``found`` as text to keep in the preferences, with the file's version (as surveyed) and the mesh asked for."""
+    mtime, size = found.stamp if found.stamp is not None else filebodies.stamp(path, fresh=True)
+    return json.dumps({"mtime": mtime, "size": size, "mesh": mesh, "body": found.body,
+                       "groups": sorted(found.groups),
                        "joints": {name: [float(x) for x in point] for name, point in found.joints.items()},
-                       "error": found.error})
+                       "error": found.error, "unsafe": found.unsafe, "transient": found.transient})
 
 
-def from_text(text, path, mesh):
-    """The Found that `to_text` kept, or None when there's none for ``mesh`` and the file as it is now."""
+def from_text(text, path, mesh, fresh=False):
+    """The Found that `to_text` kept, or None when there's none for ``mesh`` and the file as it is now (its
+    filebodies.stamp, ``fresh`` or as taken a moment ago: the panel asks on every redraw)."""
     if not text:
         return None
     try:
         data = json.loads(text)
-        if data["mesh"] != mesh or data["mtime"] != _mtime(path):
+        if data["mesh"] != mesh or (data["mtime"], data["size"]) != tuple(filebodies.stamp(path, fresh)):
             return None
         return Found(body=data["body"], groups=frozenset(data["groups"]),
                      joints={name: np.array(point, dtype=np.float64) for name, point in data["joints"].items()},
-                     error=data["error"])
+                     error=data["error"], unsafe=bool(data.get("unsafe")), transient=bool(data.get("transient")))
     except (ValueError, TypeError, KeyError, AttributeError):
         return None
 
@@ -301,7 +500,8 @@ def settings():
 
 
 def listed():
-    """The listed body files (Listed) in the list's order, entries without a path left out."""
+    """The listed body files (Listed) in the list's order, entries without a path left out. Never reads a file:
+    the panel asks on every redraw."""
     bodies = settings()
     if bodies is None:
         return []
@@ -320,7 +520,8 @@ def mark_changed():
 
 
 def refresh():
-    """Read every listed file that isn't read at its current version, and keep what was found."""
+    """Read every listed file that isn't read at its current version, or whose survey failed in a way that may pass
+    (Found.transient), and keep what was found."""
     bodies = settings()
     if bodies is None:
         return
@@ -328,7 +529,8 @@ def refresh():
     for entry in bodies.entries:
         if entry.path:
             path = bpy.path.abspath(entry.path)
-            if from_text(entry.read, path, entry.mesh) is None:
+            kept = from_text(entry.read, path, entry.mesh, fresh=True)
+            if kept is None or kept.transient:
                 entry.read = to_text(read_file(path, entry.mesh), path, entry.mesh)
                 changed = True
     if changed:

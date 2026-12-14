@@ -6,7 +6,8 @@ The files are listed in the add-on's preferences (Resize Bodies). Each is survey
 Blender of its own that only opens it (`survey_file` runs filebodies_child.py there, which runs `survey_here`): the
 bodies it offers, the settings their shape keys follow and whether they can be appended. Appending (or linking) an
 object whose drivers lead to Blender's window manager crashes Blender, uncatchably (every body of Yet Another Devkit
-has such a driver): a file is checked there before anything of it is loaded here (`unsafe_reason`).
+has such a driver): a file is checked there before anything of it is loaded here (`unsafe_reason`). Line Up's
+source bodies are surveyed the same way (`run_child`, sourcebody.survey).
 
 A file offers its shown body, the meshes it shows that an armature bends and that are drawn with the game's skin
 material (the RueXB devkit's TOP and BOTTOM parts, as a user would copy them in and join them), and each mesh whose
@@ -46,6 +47,11 @@ CHILD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "filebodies_chi
 # What appending must never reach (see unsafe_reason), by what to call it.
 _UNSAFE = ((bpy.types.WindowManager, "window manager"), (bpy.types.Screen, "screens"),
            (bpy.types.WorkSpace, "workspaces"), (bpy.types.Scene, "scenes"))
+# What an unsafe body's reason tells Auto Resize's user to do instead (unsafe_reason).
+RESIZE_ADVICE = "Open the file to resize there"
+# Why `run_child` couldn't read a file, when it's one a caller words its own way (ChildRun.problem).
+NO_FILE = 'NO_FILE'
+NOT_BLEND = 'NOT_BLEND'
 # The version of what `to_text` keeps: a survey kept by another is read again.
 FORMAT = 3
 # How long a file's stamp is taken as it was (seconds): the panel asks on every redraw, and the file may be on a share.
@@ -175,10 +181,10 @@ def uses_graph():
     return uses, by_pointer
 
 
-def unsafe_reason(objects, graph=None):
+def unsafe_reason(objects, graph=None, advice=RESIZE_ADVICE):
     """Why appending ``objects`` would crash Blender, or "" when it won't: what they use, what that uses and so on
     (a driver's target too) reaches Blender's window manager, a screen, a workspace or a scene. ``graph`` is what
-    `uses_graph` gives, when read already."""
+    `uses_graph` gives, when read already; ``advice`` ends the reason (what to do instead)."""
     uses, by_pointer = graph if graph is not None else uses_graph()
     for obj in objects:
         seen = {obj.as_pointer()}
@@ -192,7 +198,7 @@ def unsafe_reason(objects, graph=None):
                 what = next((what for kind, what in _UNSAFE if isinstance(item, kind)), None)
                 if what is not None:
                     return ("'{:s}' uses Blender's {:s} (through its drivers or properties): appending it crashes "
-                            "Blender. Open the file to resize there".format(obj.name, what))
+                            "Blender. {:s}".format(obj.name, what, advice))
                 todo.append(pointer)
     return ""
 
@@ -322,16 +328,31 @@ def _bodies(items):
             for item in items]
 
 
-def survey_file(path):
-    """What the .blend ``path`` offers (a Survey), read in a Blender of its own that only opens it (see the module's
-    text); never raises: a file that can't be read comes back with its error."""
+@dataclass
+class ChildRun:
+    """What `run_child` gave: the file's ``mtime`` and ``size`` as taken before it was read, what the survey found
+    (``found``, as the caller's ``parse`` made it), or why it couldn't be read (``error``, and ``problem``: NO_FILE,
+    NOT_BLEND or "", for callers that word those their own way). ``transient``: the other Blender took too long,
+    couldn't start or stopped without an answer, which reading again may not."""
+    mtime: float = 0.0
+    size: int = 0
+    found: object = None
+    error: str = ""
+    problem: str = ""
+    transient: bool = False
+
+
+def run_child(path, kind, parse):
+    """Survey the .blend ``path`` in a Blender of its own that only opens it (filebodies_child.py, with its own user
+    folders and temp folder): ``kind`` 'resize' runs `survey_here`, 'lineup' sourcebody.survey_here. ``parse`` makes
+    what it found (as JSON) into what the caller keeps. Returns a ChildRun; never raises."""
     name = os.path.basename(path)
     mtime, size = found = stamp(path, fresh=True)
     if not path or found == MISSING:
-        return Survey(error="The file '{:s}' doesn't exist".format(path))
+        return ChildRun(error="The file '{:s}' doesn't exist".format(path), problem=NO_FILE)
 
-    def failed(error):
-        return Survey(mtime, error=error, size=size)
+    def failed(error, problem="", transient=False):
+        return ChildRun(mtime, size, error=error, problem=problem, transient=transient)
     try:
         with open(path, "rb") as handle:
             start = handle.read(7)
@@ -339,31 +360,42 @@ def survey_file(path):
         return failed("Couldn't read '{:s}': {:s}".format(name, str(error)))
     if not start.startswith(BLEND_STARTS):
         # (Blender would stop at once, as it does when it crashes.)
-        return failed("'{:s}' isn't a .blend file".format(name))
+        return failed("'{:s}' isn't a .blend file".format(name), NOT_BLEND)
     folder = tempfile.mkdtemp(prefix="magic_fit_survey_")
     try:
         out = os.path.join(folder, "survey.json")
         command = [bpy.app.binary_path, "--background", "--factory-startup", path, "--python", CHILD, "--", out,
-                   path]
+                   path, kind]
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             done = subprocess.run(command, env=_child_env(folder), stdin=subprocess.DEVNULL, capture_output=True,
                                   timeout=TIMEOUT, creationflags=flags)
         except subprocess.TimeoutExpired:
-            return failed("Reading '{:s}' took longer than {:.0f} s".format(name, TIMEOUT))
+            return failed("Reading '{:s}' took longer than {:.0f} s".format(name, TIMEOUT), transient=True)
         except OSError as error:
-            return failed("Couldn't start Blender to read '{:s}': {:s}".format(name, str(error)))
+            return failed("Couldn't start Blender to read '{:s}': {:s}".format(name, str(error)), transient=True)
         if not os.path.isfile(out):
-            return failed("Blender stopped while reading '{:s}' (exit code {:d})".format(name, done.returncode))
+            return failed("Blender stopped while reading '{:s}' (exit code {:d})".format(name, done.returncode),
+                          transient=True)
         with open(out, encoding="utf-8") as handle:
             data = json.load(handle)
         if data.get("error"):
-            return failed("Couldn't read '{:s}': {:s}".format(name, data["error"]))
-        return Survey(mtime, _bodies(data["bodies"]), size=size)
+            return failed("Couldn't read '{:s}': {:s}".format(name, data["error"]),
+                          NOT_BLEND if data.get("unopened") else "")
+        return ChildRun(mtime, size, parse(data["found"]))
     except (OSError, ValueError, KeyError, TypeError) as error:
         return failed("Couldn't read '{:s}': {:s}".format(name, str(error) or type(error).__name__))
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+def survey_file(path):
+    """What the .blend ``path`` offers (a Survey), read in a Blender of its own that only opens it (see the module's
+    text); never raises: a file that can't be read comes back with its error."""
+    run = run_child(path, "resize", _bodies)
+    if run.error:
+        return Survey(run.mtime, error=run.error, size=run.size)
+    return Survey(run.mtime, run.found, size=run.size)
 
 
 def to_text(survey):

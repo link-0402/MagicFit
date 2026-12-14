@@ -696,6 +696,41 @@ def prims_only_blend(path):
         bpy.data.meshes.remove(data)
 
 
+def window_manager_driver(obj):
+    """Give ``obj`` a driver reading the window manager, as Yet Another Devkit's bodies have: appending it crashes
+    Blender."""
+    var = obj.driver_add("location", 0).driver.variables.new()
+    var.type = 'SINGLE_PROP'
+    var.targets[0].id_type = 'WINDOWMANAGER'
+    var.targets[0].id = bpy.context.window_manager
+    var.targets[0].data_path = "is_interface_locked"
+
+
+def unsafe_copy(source, path, owners=(), extra=False):
+    """Save to ``path`` the objects of the .blend ``source`` in a clean scene (the whole open file, as a user saves
+    one), those named ``owners`` with a driver reading the window manager; with ``extra``, an empty "WM Reader" with
+    one too. Then remove all that again."""
+    clear()
+    before = {item.as_pointer() for item in bpy.data.all_ids}
+    try:
+        with bpy.data.libraries.load(source, link=False) as (found, loaded):
+            loaded.objects = list(found.objects)
+        for obj in loaded.objects:
+            if obj is not None:
+                bpy.context.scene.collection.objects.link(obj)
+                if obj.name in owners:
+                    window_manager_driver(obj)
+        if extra:
+            reader = bpy.data.objects.new("WM Reader", None)
+            bpy.context.scene.collection.objects.link(reader)
+            window_manager_driver(reader)
+        bpy.ops.wm.save_as_mainfile(filepath=path, copy=True, check_existing=False)
+    finally:
+        made = [item for item in bpy.data.all_ids if item.as_pointer() not in before]
+        if made:
+            bpy.data.batch_remove(made)
+
+
 BASE_THICKNESS = 0.95     # the base body's tubes against the FFXIV body's
 JACKET_THICKNESS = 1.045  # an outfit made on it: 10 % looser than the base
 

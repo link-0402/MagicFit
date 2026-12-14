@@ -860,7 +860,8 @@ def check_lineup_ready(context):
             return "Only root prims are selected: select the export's other pieces"
         return "Line up the unrigged pieces on their own, without other meshes"
     if state == 'IMPORT' and not pieces.body_file():
-        return NO_PIECES_BODY
+        # A listed file whose body can't be appended is told why, rather than asked for.
+        return pieces.unsafe_listed() or NO_PIECES_BODY
     # Placing the pieces on their source body needs SciPy and robust-laplacian, as Weight Transfer does.
     missing = dependencies.problem() if state == 'IMPORT' else None
     if missing is not None:
@@ -5137,7 +5138,7 @@ class MAGIC_FIT_OT_line_up(bpy.types.Operator):
         sourcebody.refresh()
         path = pieces.body_file(read=True)
         if not path:
-            self.report({'ERROR'}, NO_PIECES_BODY)
+            self.report({'ERROR'}, pieces.unsafe_listed() or NO_PIECES_BODY)
             return {'CANCELLED'}
         try:
             done = pieces.line_up(context, meshes, body, self.stretch, self.fit_shape, around=self.use_source_body,

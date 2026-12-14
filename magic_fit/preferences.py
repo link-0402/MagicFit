@@ -60,7 +60,7 @@ def _draw_game(layout, prefs):
 
 
 def _source_body_changed(self, _context):
-    """Read the entry's file at once, and keep what was found."""
+    """Read the entry's file at once (in a Blender of its own, see sourcebody.survey), and keep what was found."""
     sourcebody.mark_changed()
     if not self.path:
         self.read = ""

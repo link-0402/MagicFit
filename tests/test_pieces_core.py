@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(ROOT, "deps"))  # SciPy, for placing pieces
 
 import lineup as fixture  # noqa: E402
 import magic_fit  # noqa: E402
-from magic_fit import lineup, operators, pieces, sourcebody  # noqa: E402
+from magic_fit import filebodies, lineup, operators, pieces, sourcebody  # noqa: E402
 
 FAILURES = []
 SHARED = (0.3, -0.2, 0.05)
@@ -515,6 +515,7 @@ def test_body_file_at_run():
         check(operators.check_lineup_ready(bpy.context) == message, "at run: a base without mPelvis isn't taken")
         changed = os.path.getmtime(base) + 10.0
         os.utime(base, (changed, changed))
+        filebodies.forget_stamps()  # the panel takes a file's stamp as it was a moment ago
         check(operators.check_lineup_ready(bpy.context) is None and pieces.body_file() == base,
               "at run: changed since it was read, the panel counts it")
         try:
@@ -581,6 +582,89 @@ def test_missing_body():
         check("No body for unrigged pieces" in str(error),
               "load: refuses a file without a body for the pieces ({!s})".format(error))
     check(snapshot() == before, "load: nothing stays behind from a file without a body")
+
+
+def test_unsafe_body_never_loads():
+    # The pieces' body, its feet or its rig with a driver reading the window manager (appending it crashes Blender):
+    # refused with the reason, nothing of the file loaded. An unsafe object beside them is left out of the load.
+    source = body_blend()
+    path = os.path.join(tempfile.gettempdir(), "piece_body_unsafe.blend")
+    calls = []
+    real = filebodies._load_library
+    filebodies._load_library = lambda where: calls.append(where) or real(where)
+    try:
+        for owner, named in (("Piece Body", "Piece Body"), ("Piece Feet", "Piece Feet"), ("Piece Rig", "Piece Body")):
+            fixture.unsafe_copy(source, path, owners=(owner,))
+            before = snapshot()
+            try:
+                with pieces.loaded_body(path):
+                    pass
+                check(False, "unsafe: refuses a file whose {:s} can't be appended".format(owner))
+            except pieces.PiecesError as error:
+                check(str(error).startswith("'{:s}' uses Blender's window manager".format(named)) and
+                      str(error).endswith("List a copy of the file without those drivers") and not calls and
+                      snapshot() == before,
+                      "unsafe: refuses a file whose {:s} can't be appended, loading nothing ({!s})".format(owner, error))
+        fixture.unsafe_copy(source, path, extra=True)
+        before = snapshot()
+        with pieces.loaded_body(path) as loaded:
+            check(loaded.body.name == "Piece Body" and [obj.name for obj in loaded.feet] == ["Piece Feet"] and
+                  loaded.armature.name == "Piece Rig" and len(calls) == 1 and "WM Reader" not in bpy.data.objects,
+                  "unsafe: an unsafe object beside the body is left out, the body, feet and rig loaded")
+        check(snapshot() == before, "unsafe: nothing loaded stays behind")
+    finally:
+        filebodies._load_library = real
+
+
+def test_unsafe_body_file_told():
+    # The only listed file's body can't be appended: the panel and Line Up say why, rather than asking for a body.
+    source = body_blend()
+    path = os.path.join(tempfile.gettempdir(), "piece_body_unsafe.blend")
+    fixture.unsafe_copy(source, path, owners=("Piece Body",))
+    _path, _body, made, _board, _root = import_scene()
+    points = [world_points(obj) for obj in made]
+    reason = ("'Piece Body' uses Blender's window manager (through its drivers or properties): appending it crashes "
+              "Blender. List a copy of the file without those drivers")
+    try:
+        with_list([path])
+        check(operators.check_lineup_ready(bpy.context) == reason,
+              "unsafe listed: the panel says why ({!s})".format(operators.check_lineup_ready(bpy.context)))
+        try:
+            outcome = bpy.ops.magic_fit.line_up()
+        except RuntimeError as error:  # an operator's error report, in the background
+            outcome = {'CANCELLED'} if reason in str(error) else {str(error)}
+        same = all(np.abs(world_points(obj) - p).max() < 1e-9 for obj, p in zip(made, points))
+        check(outcome == {'CANCELLED'} and same, "unsafe listed: Line Up says why and changes nothing ({!s})".format(
+            outcome))
+        with_list([])
+        check(operators.check_lineup_ready(bpy.context) == operators.NO_PIECES_BODY,
+              "unsafe listed: with none listed, the panel asks for a body")
+    finally:
+        with_list(None)
+
+
+def test_linked_rig():
+    # The body's rig is linked from another file: the body brings it, as the whole file's append did.
+    source = body_blend("piece_rig_source.blend")
+    path = os.path.join(tempfile.gettempdir(), "piece_body_linked_rig.blend")
+    before = {item.as_pointer() for item in bpy.data.all_ids}
+    with bpy.data.libraries.load(source, link=False) as (found, appended):
+        appended.objects = ["Piece Body", "Piece Feet"]
+    with bpy.data.libraries.load(source, link=True) as (found, linked):
+        linked.objects = ["Piece Rig"]
+    for obj in appended.objects:
+        for modifier in obj.modifiers:
+            if modifier.type == 'ARMATURE':
+                modifier.object = linked.objects[0]
+    bpy.data.libraries.write(path, set(appended.objects), fake_user=True)
+    bpy.data.batch_remove([item for item in bpy.data.all_ids if item.as_pointer() not in before])
+    before = snapshot()
+    with pieces.loaded_body(path) as loaded:
+        check(loaded.body.name == "Piece Body" and [obj.name for obj in loaded.feet] == ["Piece Feet"] and
+              loaded.armature.name == "Piece Rig" and loaded.armature.library is not None and
+              loaded.armature.data.pose_position == 'REST',
+              "linked rig: the body, its feet and the rig it brought, linked")
+    check(snapshot() == before, "linked rig: nothing loaded stays behind")
 
 
 # -----------------------------------------------------------------------------

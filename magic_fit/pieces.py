@@ -247,6 +247,13 @@ def body_file(read=False):
     return ""
 
 
+def unsafe_listed():
+    """Why the body of the first listed Source Body whose body can't be appended can't be (its Found's error, as last
+    read), or None: told instead of asking for a body file when `body_file` finds none, as that file is listed."""
+    return next((item.found.error for item in sourcebody.listed() if item.found is not None and item.found.unsafe),
+                None)
+
+
 @dataclass
 class PiecesBody:
     body: object
@@ -312,25 +319,38 @@ def pick_body(objects, name="the file"):
 @contextmanager
 def loaded_body(path):
     """The body for unrigged pieces of the .blend ``path`` (a PiecesBody), appended for the time of the ``with``
-    block at its rest pose, hidden, and removed again after, with everything else the file brought."""
+    block at its rest pose, hidden, and removed again after, with everything else the file brought. Only the objects
+    of the file that can be appended are (see sourcebody.survey); raises PiecesError, loading nothing, when the file
+    can't be read, has no body for the pieces, or its body, feet or rig can't be appended."""
     if not path or not os.path.isfile(path):
         raise PiecesError("The source body file '{:s}' doesn't exist".format(path))
+    found = sourcebody.survey(path)
+    if found.error or found.pieces_error:
+        raise PiecesError(found.error or found.pieces_error)
+    wanted = [found.pieces["body"]] + list(found.pieces["feet"])
+    reason = next((found.reasons.get(name) for name in wanted + [found.pieces["rig"]] if found.reasons.get(name)),
+                  None)
+    if reason:
+        raise PiecesError(reason)
     before = {item.as_pointer() for item in bpy.data.all_ids}
     try:
         collection = bpy.data.collections.new("Source Body")
         bpy.context.scene.collection.children.link(collection)
-        try:
-            with bpy.data.libraries.load(path, link=False) as (source, loaded):
-                loaded.objects = list(source.objects)
-        except OSError:
-            raise PiecesError("The source body file '{:s}' isn't a .blend file".format(path)) from None
-        objects = [obj for obj in loaded.objects if obj is not None]
+        objects, names = sourcebody.append_safe(path, found, PiecesError)
+        by_name = dict(zip(names, objects))
+        # The rig as the body brought it: it may be linked from another file, and then isn't among the file's own
+        # objects.
+        rig = _rig_of(by_name[wanted[0]]) if wanted[0] in by_name else None
+        gone = next((name for name in wanted if name not in by_name), None if rig is not None else
+                    found.pieces["rig"])
+        if gone is not None:
+            raise PiecesError("'{:s}' has no '{:s}' anymore: run Line Up again".format(os.path.basename(path), gone))
         for obj in objects:
             collection.objects.link(obj)
         for obj in objects:
             obj.hide_set(True)
         bpy.context.view_layer.update()  # their matrices, under their parents
-        picked = pick_body(objects, os.path.basename(path))
+        picked = PiecesBody(by_name[wanted[0]], [by_name[name] for name in found.pieces["feet"]], rig)
         picked.armature.data.pose_position = 'REST'
         bpy.context.view_layer.update()
         yield picked

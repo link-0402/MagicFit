@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import lineup as fixture  # noqa: E402
 import magic_fit  # noqa: E402
-from magic_fit import easing, lineup, operators, sourcebody  # noqa: E402
+from magic_fit import easing, filebodies, lineup, operators, sourcebody  # noqa: E402
 
 FAILURES = []
 
@@ -263,6 +263,7 @@ def test_read_file_and_text():
     check(sourcebody.from_text(text, path, "Other") is None and sourcebody.from_text("", path, "") is None and
           sourcebody.from_text("{", path, "") is None, "text: another mesh name, no text or broken text gives nothing")
     os.utime(path, (os.path.getatime(path), os.path.getmtime(path) + 5.0))
+    filebodies.forget_stamps()  # a file's stamp is taken as it was a moment ago
     check(sourcebody.from_text(text, path, "") is None, "text: a file changed since gives nothing")
     gone = os.path.join(tempfile.gettempdir(), "mf_no_such.blend")
     missing = sourcebody.read_file(gone)
@@ -763,6 +764,7 @@ def test_listed_and_choose():
         sourcebody.refresh()
         check(sourcebody.choose(armature) is not None, "list: refresh reads it")
         os.utime(heeled, (os.path.getatime(heeled), os.path.getmtime(heeled) + 5.0))
+        filebodies.forget_stamps()
         check(sourcebody.listed()[1].found is None, "list: a file changed on disk counts as not read")
         bpy.ops.magic_fit.remove_source_body()
         bpy.ops.magic_fit.add_source_body()
@@ -792,6 +794,7 @@ def test_note_names_the_file_the_run_uses():
         # The first file changed on disk: reading it again can change the choice, so no body is named until then.
         bodies = with_list([flat, copy])
         os.utime(flat, (os.path.getatime(flat), os.path.getmtime(flat) + 5.0))
+        filebodies.forget_stamps()
         check(operators.source_body_note(bpy.context) == "Read when Line Up runs" and
               sourcebody.choose(armature).listed.path == copy,
               "note: while a listed file waits to be read, the panel names no body")
@@ -1039,6 +1042,7 @@ def test_operator_stale_and_missing_files():
     try:
         with_list([path])
         os.utime(path, (os.path.getatime(path), os.path.getmtime(path) + 5.0))
+        filebodies.forget_stamps()
         check(operators.source_body_note(bpy.context) == "Read when Line Up runs", "stale: the panel says the file is read at the run")
         result = bpy.ops.magic_fit.line_up()
         positions = fixture.world_positions(bpy.data.objects["Jacket"]).copy()
@@ -1148,6 +1152,256 @@ def test_report_texts():
                                                          "other first")) ==
           [('WARNING', "Source body 'BODY' not used: Only 12% of 'BODY' lies over 'Body': line them up on each other first")],
           "report: a body that was not used after all is named with the reason")
+
+
+# -----------------------------------------------------------------------------
+# Files that can't be appended (sourcebody.survey)
+
+REASON = ("'Base Body' uses Blender's window manager (through its drivers or properties): appending it crashes "
+          "Blender. List a copy of the file without those drivers")
+
+
+@contextlib.contextmanager
+def counted_loads():
+    """Yields a list that gets the path of each file appended from (filebodies._load_library) while the block runs."""
+    calls = []
+    real = filebodies._load_library
+    filebodies._load_library = lambda path: calls.append(path) or real(path)
+    try:
+        yield calls
+    finally:
+        filebodies._load_library = real
+
+
+def test_unsafe_file_never_loads():
+    # A base whose body has a driver reading the window manager, as Yet Another Devkit's bodies have: appending it
+    # crashes Blender. Its survey, in a Blender of its own, finds it; nothing of the file is loaded here.
+    source = os.path.join(tempfile.gettempdir(), "mf_source_body.blend")
+    path = os.path.join(tempfile.gettempdir(), "mf_source_unsafe.blend")
+    fixture.clear()
+    fixture.write_source_body_blend(source)
+    fixture.unsafe_copy(source, path, owners=("Base Body",))
+    _model, armature, _joints, _markers, _weights = fixture.build_on_base()
+    before = snapshot()
+    try:
+        with counted_loads() as calls:
+            found = sourcebody.read_file(path)
+            check(found.error == REASON and found.text == REASON and not calls,
+                  "unsafe: read_file says why, loading nothing ({})".format(found.error))
+            check(sourcebody.read_file(path, "Base Body").error == REASON, "unsafe: ...also with the mesh named")
+            try:
+                with sourcebody.loaded(path):
+                    pass
+                check(False, "unsafe: loaded refuses it")
+            except sourcebody.SourceBodyError as error:
+                check(str(error) == REASON and not calls and snapshot() == before,
+                      "unsafe: loaded refuses it, loading nothing ({})".format(error))
+            bodies = with_list([path])
+            listed = sourcebody.listed()
+            check(len(listed) == 1 and listed[0].found is not None and listed[0].found.error == REASON and not calls,
+                  "unsafe: setting the entry's path reads it, loading nothing, and the list says why")
+            check(sourcebody.choose(armature) is None, "unsafe: Line Up passes it over")
+            bodies.entries[0].read = ""
+            sourcebody.refresh()
+            check(sourcebody.listed()[0].found.error == REASON and not calls, "unsafe: refresh reads it, loading nothing")
+            # The outfit of the same file is no body Line Up picks, but can be named: it can be appended.
+            named = sourcebody.read_file(path, "Loose Outfit")
+            check(named.error == "" and named.body == "Loose Outfit", "unsafe: a safe mesh of the file can be named")
+            with sourcebody.loaded(path, "Loose Outfit") as load:
+                check(len(calls) == 1 and sorted(obj.name for obj in load.objects) == ["Armature", "Loose Outfit"],
+                      "unsafe: ...and is appended with its armature, the unsafe body left out ({})".format(
+                          [obj.name for obj in load.objects]))
+            check(snapshot() == before, "unsafe: nothing of the file is left after")
+    finally:
+        with_list(None)
+
+
+def test_mixed_file():
+    # A safe base with an unsafe object beside it: the body is appended, the object never is.
+    source = os.path.join(tempfile.gettempdir(), "mf_source_body.blend")
+    path = os.path.join(tempfile.gettempdir(), "mf_source_mixed.blend")
+    fixture.clear()
+    made, _faces = fixture.write_source_body_blend(source)
+    fixture.unsafe_copy(source, path, extra=True)
+    before = snapshot()
+    pointers = {item.as_pointer() for item in bpy.data.all_ids}
+    with counted_loads() as calls:
+        found = sourcebody.read_file(path)
+        joints = fixture.base_joints()
+        check(found.error == "" and found.body == "Base Body" and not calls and
+              np.abs(found.joints["Knee_L"] - joints["knee_l"]).max() < 1e-6,
+              "mixed: read from its survey, its joints where they stand ({})".format(found.text))
+        with sourcebody.loaded(path) as load:
+            names = sorted(obj.name for obj in load.objects)
+            check(len(calls) == 1 and names == ["Armature", "Base Body", "Loose Outfit"] and
+                  "WM Reader" not in bpy.data.objects and
+                  np.abs(lineup.mesh_positions(load.body) - made).max() < 1e-6,
+                  "mixed: the body and the rest appended, the unsafe object left out ({})".format(names))
+    check(snapshot() == before and {item.as_pointer() for item in bpy.data.all_ids} == pointers,
+          "mixed: nothing of the file is left after")
+
+
+def test_changed_file_surveyed_again():
+    # A file changed after its survey is never loaded as surveyed: refused while it changes, surveyed again after.
+    path = os.path.join(tempfile.gettempdir(), "mf_source_changing.blend")
+    fixture.clear()
+    fixture.write_source_body_blend(path)
+    runs = []
+    real = filebodies.run_child
+
+    def touching(where, kind, parse):
+        out = real(where, kind, parse)
+        runs.append(kind)
+        if len(runs) == 1:  # the file changes as its first survey ends
+            os.utime(where, (os.path.getatime(where), os.path.getmtime(where) + 5.0))
+        return out
+
+    filebodies.run_child = touching
+    try:
+        with counted_loads() as calls:
+            try:
+                with sourcebody.loaded(path):
+                    pass
+                check(False, "changed: refused while it changes")
+            except sourcebody.SourceBodyError as error:
+                check(str(error) == "'mf_source_changing.blend' changed while it was read: run Line Up again" and
+                      runs == ["lineup"] and not calls,
+                      "changed: refused when it changed during its survey, loading nothing ({})".format(error))
+            with sourcebody.loaded(path):
+                pass
+            check(len(runs) == 2 and len(calls) == 1, "changed: surveyed again, then loaded")
+            found = sourcebody.read_file(path)
+            with sourcebody.loaded(path):
+                pass
+            check(len(runs) == 2 and len(calls) == 2 and found.error == "",
+                  "changed: unchanged, its survey serves read_file and loaded alike ({:d} surveys)".format(len(runs)))
+            fixture.write_source_body_blend(path, lift=0.12)
+            found = sourcebody.read_file(path)
+            lifted = fixture.base_joints(0.12)
+            check(len(runs) == 3 and np.abs(found.joints["Knee_L"] - lifted["knee_l"]).max() < 1e-6,
+                  "changed: written again, it is surveyed again ({:d} surveys)".format(len(runs)))
+    finally:
+        filebodies.run_child = real
+
+
+def test_old_text_reads_again():
+    # A file read before the size was kept (or by a Line Up that loaded files to read them) counts as not read.
+    path, _made, _faces = body_file()
+    found = sourcebody.read_file(path)
+    text = sourcebody.to_text(found, path, "")
+    import json
+    data = json.loads(text)
+    del data["size"]
+    check(sourcebody.from_text(text, path, "") is not None and sourcebody.from_text(json.dumps(data), path, "") is None,
+          "text: kept without the file's size, it counts as not read")
+
+
+def test_transient_failure_read_again():
+    # The other Blender took too long once: the list shows it, and the next refresh reads the file again. A file
+    # that isn't a .blend is not read again until it changes.
+    path, _made, _faces = body_file("mf_source_transient.blend")
+    real = filebodies.run_child
+    runs = []
+
+    def failing_once(where, kind, parse):
+        runs.append(where)
+        if len(runs) == 1:
+            mtime, size = filebodies.stamp(where, fresh=True)
+            return filebodies.ChildRun(mtime, size, error="Reading 'mf_source_transient.blend' took longer than "
+                                                          "120 s", transient=True)
+        return real(where, kind, parse)
+
+    filebodies.run_child = failing_once
+    try:
+        bodies = with_list([path])
+        first = sourcebody.listed()[0].found
+        check(first is not None and first.transient and first.text == "Reading 'mf_source_transient.blend' took "
+                                                                         "longer than 120 s",
+              "transient: the list shows the failure ({})".format(first.text if first else None))
+        sourcebody.refresh()
+        again = sourcebody.listed()[0].found
+        check(len(runs) == 2 and again.error == "" and again.body == "Base Body" and not again.transient,
+              "transient: refresh reads it again and keeps what it found ({:d} surveys, {})".format(len(runs),
+                                                                                                 again.text))
+        sourcebody.refresh()
+        check(len(runs) == 2, "transient: once read, refresh reads it no more")
+        other = os.path.join(tempfile.gettempdir(), "mf_source_text.blend")
+        with open(other, "w") as handle:
+            handle.write("not a blend")
+        bodies = with_list([other])
+        count = len(runs)
+        sourcebody.refresh()
+        check(len(runs) == count and "isn't a .blend file" in sourcebody.listed()[0].found.error and
+              not sourcebody.listed()[0].found.transient, "transient: a file that isn't a .blend is no such failure")
+    finally:
+        filebodies.run_child = real
+        with_list(None)
+
+
+def test_tie_picks_as_appended():
+    # Two meshes named as bodies with as many vertices: of equals, the first an append lists, as when every object
+    # was appended to pick from.
+    source = os.path.join(tempfile.gettempdir(), "mf_source_body.blend")
+    path = os.path.join(tempfile.gettempdir(), "mf_source_tie.blend")
+    fixture.clear()
+    fixture.write_source_body_blend(source)
+    before = {item.as_pointer() for item in bpy.data.all_ids}
+    for _copy in range(2):
+        with bpy.data.libraries.load(source, link=False) as (found, loaded):
+            loaded.objects = list(found.objects)
+    objects = [obj for obj in bpy.data.objects if obj.as_pointer() not in before]
+    bpy.data.libraries.write(path, set(objects), fake_user=True)
+    bpy.data.batch_remove([item for item in bpy.data.all_ids if item.as_pointer() not in before])
+    with bpy.data.libraries.load(path, link=False) as (found, _loaded):
+        order = list(found.objects)
+    bpy.data.batch_remove([item for item in bpy.data.all_ids if item.as_pointer() not in before])
+    first = next(name for name in order if name in ("Base Body", "Base Body.001"))
+    read = sourcebody.read_file(path)
+    with sourcebody.loaded(path) as load:
+        name = load.body.name
+    check(read.body == first and name == first,
+          "tie: the first an append lists is picked ({!r}, read {!r}, loaded {!r}, of {})".format(
+              first, read.body, name, order))
+
+
+def rewrite(path, keep=None, extra=False):
+    """Write the .blend ``path`` again with its objects named ``keep`` (all, without), and with ``extra`` an empty
+    "Grown" too; then remove what that brought."""
+    before = {item.as_pointer() for item in bpy.data.all_ids}
+    with bpy.data.libraries.load(path, link=False) as (found, loaded):
+        loaded.objects = list(found.objects)
+    objects = [obj for obj in loaded.objects if obj is not None and (keep is None or obj.name in keep)]
+    if extra:
+        objects.append(bpy.data.objects.new("Grown", None))
+    bpy.data.libraries.write(path, set(objects), fake_user=True)
+    bpy.data.batch_remove([item for item in bpy.data.all_ids if item.as_pointer() not in before])
+
+
+def test_file_unlike_its_survey():
+    # Changed in a way its stamp doesn't tell (made so here): an object the survey didn't see refuses the load before
+    # anything is appended; a body the file has no more is said so, and nothing is left.
+    real = filebodies.stamp
+    for name, keep, extra, wanted in (
+            ("mf_source_grown.blend", None, True, "'mf_source_grown.blend' changed while it was read: run Line Up again"),
+            ("mf_source_shrunk.blend", ("Armature", "Loose Outfit"), False,
+             "'mf_source_shrunk.blend' has no 'Base Body' anymore: run Line Up again")):
+        path, _made, _faces = body_file(name)
+        surveyed = sourcebody.survey(path).stamp
+        rewrite(path, keep, extra)
+        before = snapshot()
+        filebodies.stamp = lambda where, fresh=False, path=path, surveyed=surveyed: (
+            surveyed if where == path else real(where, fresh))
+        try:
+            with counted_loads() as calls:
+                try:
+                    with sourcebody.loaded(path):
+                        pass
+                    check(False, "unlike: refused ({:s})".format(name))
+                except sourcebody.SourceBodyError as error:
+                    check(str(error) == wanted and len(calls) == 1 and snapshot() == before,
+                          "unlike: {:s}, nothing left ({})".format(wanted, error))
+        finally:
+            filebodies.stamp = real
 
 
 def main():
