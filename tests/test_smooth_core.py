@@ -532,6 +532,36 @@ def test_blend_all_matches_per_vertex():
               memberships, worst))
 
 
+def test_read_whole_mesh():
+    # Read all at once (through bmesh) or vertex by vertex, a stroke sees the same weights, zero-weight memberships
+    # too, also after it wrote some of them.
+    def weights(part, co):
+        return {smooth.BONES[part]: np.clip(co[:, 0] * 5.0, 0.1, 1.0), "j_c": np.full(len(co), 0.2)}
+
+    def run(fill_whole):
+        _rig, sheet, _owner = smooth.build(weights=weights)
+        sheet.vertex_groups["j_b"].add(list(range(0, len(sheet.data.vertices), 5)), 0.0, 'REPLACE')
+        smoothing.clear_cache()
+        saved, smoothing.FILL_WHOLE = smoothing.FILL_WHOLE, fill_whole
+        try:
+            stroke = new_stroke(sheet)
+            co = smooth.rest_co(sheet)
+            near = np.flatnonzero(np.abs(co[:, 0] - 0.1) < 0.02)
+            stroke.apply(near, np.ones(len(near)))
+            sheet.data.update()
+            stroke.apply(np.flatnonzero(co[:, 0] < 0.15), np.full(int((co[:, 0] < 0.15).sum()), 0.5))
+            sheet.data.update()
+            stroke._read_many(list(range(len(sheet.data.vertices))))
+            return stroke.current, stroke.start, stroke.modified
+        finally:
+            smoothing.FILL_WHOLE = saved
+            smoothing.clear_cache()
+
+    whole, by_vertex = run(0.0), run(2.0)
+    check(whole[2] and whole[0] == by_vertex[0] and whole[1] == by_vertex[1] and whole[0] != whole[1],
+          "whole mesh read: the same weights as read vertex by vertex, before and after the stroke wrote them")
+
+
 def test_no_armature():
     _rig, sheet, _owner = smooth.build(armature=False, groups=smooth.BONES + ("Mask",))
     group = sheet.vertex_groups["Mask"]

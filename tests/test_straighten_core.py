@@ -310,6 +310,104 @@ def test_no_bones_around():
     check(np.array_equal(cleavage.weights(garment), start), "all groups locked: nothing changes")
 
 
+def rigged(name, x):
+    """An armature with one bone along +Y at ``x`` (its rest matrix a plain translation) and a strip around it,
+    weighted to it and deformed by it. Returns (armature, strip)."""
+    arm = bpy.data.objects.new(name, bpy.data.armatures.new(name))
+    bpy.context.scene.collection.objects.link(arm)
+    bpy.context.view_layer.objects.active = arm
+    bpy.ops.object.mode_set(mode='EDIT')
+    bone = arm.data.edit_bones.new("bone")
+    bone.head, bone.tail = (x, 0.0, 0.0), (x, 1.0, 0.0)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    co = [(x + side, y, 0.05) for y in (0.0, 0.5, 1.0) for side in (-0.1, 0.1)]
+    mesh = bpy.data.meshes.new(name + " Strip")
+    mesh.from_pydata(co, [], [(0, 1, 3, 2), (2, 3, 5, 4)])
+    strip = bpy.data.objects.new(name + " Strip", mesh)
+    bpy.context.scene.collection.objects.link(strip)
+    strip.vertex_groups.new(name="bone").add(list(range(len(co))), 1.0, 'REPLACE')
+    strip.modifiers.new("Armature", 'ARMATURE').object = arm
+    return arm, strip
+
+
+def clear_scene():
+    if bpy.context.object is not None and bpy.context.object.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj)
+
+
+def forced_rest(objects):
+    """The positions of ``objects`` with every armature deforming them switched to its rest position."""
+    datas = []
+    for obj in objects:
+        for mod in obj.modifiers:
+            if mod.type == 'ARMATURE' and mod.object is not None and mod.object.data not in datas:
+                datas.append(mod.object.data)
+    for data in datas:
+        data.pose_position = 'REST'
+    try:
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        return [painting.read_geometry(obj, depsgraph, source='INDEXED').co for obj in objects]
+    finally:
+        for data in datas:
+            data.pose_position = 'POSE'
+        bpy.context.evaluated_depsgraph_get()
+
+
+def same_as_rest(objects, message):
+    rests = [geometry.co for geometry in straighten.rest_geometry(bpy.context, objects, ('INDEXED',) * len(objects))]
+    poses = [mod.object.data.pose_position for obj in objects for mod in obj.modifiers if mod.type == 'ARMATURE']
+    expected = forced_rest(objects)
+    check(all(np.array_equal(a, b) for a, b in zip(rests, expected)) and set(poses) == {'POSE'},
+          "rest geometry: " + message + ", exactly as in the rest position, the pose put back")
+
+
+def test_at_rest():
+    clear_scene()
+    arm, strip = rigged("Rig", 0.0)
+    bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    check(straighten._at_rest(arm, depsgraph), "at rest: a pose that leaves the bone where it rests")
+    same_as_rest((strip,), "pose at rest, kept in Pose Position")
+
+    arm.pose.bones["bone"].rotation_mode = 'XYZ'
+    arm.pose.bones["bone"].rotation_euler = (0.3, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    posed = painting.read_geometry(strip, depsgraph, source='INDEXED').co
+    check(not straighten._at_rest(arm, depsgraph) and not np.array_equal(posed, forced_rest((strip,))[0]),
+          "at rest: not with the bone turned (it moves the strip)")
+    same_as_rest((strip,), "bone turned")
+
+    arm.pose.bones["bone"].rotation_euler = (0.0, 0.0, 0.0)
+    arm.data.bones["bone"].bbone_segments = 2
+    bpy.context.view_layer.update()
+    check(not straighten._at_rest(arm, bpy.context.evaluated_depsgraph_get()), "at rest: never with B-Bones")
+    same_as_rest((strip,), "B-Bones")
+
+
+def test_at_rest_through_another_rig():
+    # B's bone copies A's, which A's pose puts exactly where B's bone rests: B is at rest only while A is posed.
+    for order in ("A first", "B first"):
+        clear_scene()
+        arm_a, strip_a = rigged("A", 0.0)
+        arm_b, strip_b = rigged("B", 1.0)
+        arm_a.pose.bones["bone"].location = (1.0, 0.0, 0.0)
+        constraint = arm_b.pose.bones["bone"].constraints.new('COPY_TRANSFORMS')
+        constraint.target, constraint.subtarget = arm_a, "bone"
+        bpy.context.view_layer.update()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        at_rest = straighten._at_rest(arm_b, depsgraph) and not straighten._at_rest(arm_a, depsgraph)
+        arm_a.data.pose_position = 'REST'
+        left = not straighten._at_rest(arm_b, bpy.context.evaluated_depsgraph_get())
+        arm_a.data.pose_position = 'POSE'
+        bpy.context.evaluated_depsgraph_get()
+        check(at_rest and left, "through another rig ({:s}): B is at rest only while A is posed".format(order))
+        same_as_rest((strip_a, strip_b) if order == "A first" else (strip_b, strip_a),
+                     "through another rig, " + order)
+
+
 def main():
     tests = [value for name, value in globals().items() if name.startswith("test_")]
     for test in tests:

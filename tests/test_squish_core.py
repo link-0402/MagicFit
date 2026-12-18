@@ -706,6 +706,31 @@ def test_deep_press_keeps_facing():
     check(turned(co[:n], body[1], went) == 0, "15 mm in: no triangle of the skin turns over")
 
 
+def test_skin_cache():
+    # A second move on the same skin uses the skin worked out for the first, and moves as a move made cold does; a
+    # skin changed by a micrometre is worked out again.
+    body, cloth = skin(), square()
+    squishing.clear_cache()
+    first = squished(body, cloth)[0]
+    cached = squishing._skin_cache[3]
+    second = squished(body, cloth)[0]
+    reused = squishing._skin_cache[3] is cached
+    squishing.clear_cache()
+    cold = squished(body, cloth)[0]
+    went = [move.positions(DOWN) for move in (first, second, cold)]
+    check(reused and np.array_equal(went[0], went[2]) and np.array_equal(went[1], went[2]),
+          "skin cache: a second move on the same skin uses it again, and moves as one made cold")
+    nudged = body[0].copy()
+    nudged[len(nudged) // 2, 2] += 1e-6
+    cached = squishing._skin_cache[3]
+    warm = squished((nudged, body[1]), cloth)[0].positions(DOWN)
+    rebuilt = squishing._skin_cache[3] is not cached
+    squishing.clear_cache()
+    check(rebuilt and np.array_equal(warm, squished((nudged, body[1]), cloth)[0].positions(DOWN)),
+          "skin cache: a skin moved by a micrometre is worked out again")
+    squishing.clear_cache()
+
+
 def test_speed():
     began = time.perf_counter()
     move, n, co = squished(skin(), square())

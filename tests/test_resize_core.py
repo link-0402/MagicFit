@@ -980,6 +980,26 @@ def test_shared():
                   worst, entries, ", pairs over the limit" if limit < saved else ""))
 
 
+def test_threads_give_the_same():
+    # Averages over several chunks of points come out the same in one thread as in THREADS.
+    rng = np.random.default_rng(7)
+    points = rng.random((3 * resizing.CHUNK + 100, 3)) * 0.2
+    reach = 0.02 + 0.01 * rng.random(len(points))
+    samples = (rng.random((2000, 3)) * 0.2, 1e-4 + rng.random(2000) * 1e-4, rng.normal(size=(2000, 3)) * 0.01)
+    shares = rng.random(len(points))
+    saved = resizing.THREADS
+    try:
+        threaded = resizing._average(points, reach, samples), resizing._blend_shares(points, shares)
+        resizing.THREADS = 1
+        alone = resizing._average(points, reach, samples), resizing._blend_shares(points, shares)
+    finally:
+        resizing.THREADS = saved
+    check(saved > 1 and all(np.array_equal(a, b) for a, b in zip(threaded, alone)) and threaded[0].any()
+          and 0.0 < threaded[1].mean() < 1.0,
+          "threads: {:d} points averaged in {:d} threads as in one (displacements and blend shares)".format(
+              len(points), saved))
+
+
 def test_steps_and_limits():
     shape_change, large, small, _quads = change()
     largest = float(np.linalg.norm(small - large, axis=1).max())
@@ -2307,6 +2327,47 @@ def test_fresh_keys_follow_neighbours():
           "fresh with others: a mesh 5 m off leaves the suit's key as it is ({:d} made, {:d} kept)".format(
               runs[0].made, runs[0].kept))
     bpy.data.objects.remove(far)
+
+
+def test_kept_shared():
+    # The last resize's Shared (api._kept) is used again when only what its key leaves out changes (a mesh made
+    # Rigid, faces drawn with the skin material): the keys come out as a fresh run makes them.
+    body, garments = resize.build()
+    suit, bridge = garments["Suit"], garments["Bridge"]
+    meshes = [suit, bridge]
+    settings = reset_settings()
+    settings.resize_from_object = body
+    settings.resize_use_keys = True
+    settings.resize_to_key = "Small"
+
+    def run():
+        # Every key made anew, so what's compared is what the Shared gives, not which keys are kept.
+        for obj in meshes:
+            resizing.remove_resized_keys(obj)
+        api.resize_meshes(meshes, [None], api.Job(settings), ["Sized"])
+        return [resize.positions(obj, "Sized") for obj in meshes]
+
+    def make_rigid():
+        bridge.magic_fit_transfer.rigid = True
+
+    def draw_skin():
+        suit.data.materials.append(bpy.data.materials.new(resize.SKIN_MATERIAL))
+
+    api.clear_cache()
+    before = run()
+    for how, change in (("the bridge made Rigid", make_rigid), ("the suit drawn with skin", draw_skin)):
+        kept = api._kept[1]
+        change()
+        again = run()
+        reused = api._kept[1] is kept
+        api.clear_cache()
+        fresh = run()
+        check(reused and not all(np.array_equal(a, b) for a, b in zip(before, again))
+              and all(np.array_equal(a, b) for a, b in zip(again, fresh)),
+              "kept Shared, {:s}: used again ({!s}), the keys changed, as a fresh run makes them ({:.1e} m off)".format(
+                  how, reused, max(float(np.abs(a - b).max()) for a, b in zip(again, fresh))))
+        before = fresh
+    api.clear_cache()
 
 
 def test_fresh_keys_follow_matching():

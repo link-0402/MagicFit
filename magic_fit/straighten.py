@@ -100,20 +100,30 @@ def rest_geometry(context, objects, sources):
     """`read_geometry` of each of ``objects`` (with the matching ``sources``) with the armatures that
     deform them in their rest position: what the mesh looks like before posing and bone scaling. Poses
     are put back right after. Armatures whose pose leaves every bone at rest stay as they are: switching
-    them would give the same meshes, after evaluating them all again."""
+    them would give the same meshes, after evaluating them all again. One may only be at rest through
+    another's pose (its bones constrained to the other's), so those left are judged again after each switch."""
     switched = []
     try:
         depsgraph = context.evaluated_depsgraph_get()
-        for arm in _armatures(objects):
-            data = arm.data
-            if data.pose_position == 'POSE' and data not in switched and not _at_rest(arm, depsgraph):
+        left = _armatures(objects)
+        while left:
+            kept, before = [], len(switched)
+            for arm in left:
+                data = arm.data
+                if data.pose_position != 'POSE':
+                    continue
+                if _at_rest(arm, depsgraph):
+                    kept.append(arm)
+                    continue
                 try:
                     data.pose_position = 'REST'
                 except (AttributeError, TypeError, RuntimeError):
                     continue  # read-only (linked) armature: judge as displayed
                 switched.append(data)
-        if switched:
+            if len(switched) == before:
+                break
             depsgraph = context.evaluated_depsgraph_get()
+            left = kept
         return [read_geometry(obj, depsgraph, source=source) for obj, source in zip(objects, sources)]
     finally:
         for data in switched:
