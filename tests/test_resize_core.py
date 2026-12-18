@@ -2370,6 +2370,39 @@ def test_kept_shared():
     api.clear_cache()
 
 
+def test_fresh_keys_follow_other_rigid():
+    # With Keep Close, a mesh's key depends on the other meshes' rigid parts (Keep Covered pushes it out over where
+    # they end up): another mesh made Rigid makes it again, as a fresh run makes it.
+    body, garments = resize.build()
+    suit, bridge = garments["Suit"], garments["Bridge"]
+    meshes = [suit, bridge]
+    settings = reset_settings()
+    settings.resize_from_object = body
+    settings.resize_use_keys = True
+    settings.resize_to_key = "Small"
+    job = api.Job(settings)
+    check(job.keep_close, "other rigid: Keep Close is on by default")
+
+    def made():
+        return api.resize_meshes(meshes, [None], api.Job(settings), ["Sized"])[0][0].made
+
+    first, again = made(), made()
+    bridge.magic_fit_transfer.rigid = True
+    remade = made()
+    kept = resize.positions(suit, "Sized")
+    for obj in meshes:
+        resizing.remove_resized_keys(obj)
+    made()
+    fresh = resize.positions(suit, "Sized")
+    check((first, again, remade) == (2, 0, 2) and np.array_equal(kept, fresh),
+          "other rigid: made {}, kept {}, made again {} once the bridge is Rigid, as a fresh run ({:.1e} m off)".format(
+              first, again, remade, float(np.abs(kept - fresh).max())))
+    bridge.magic_fit_transfer.rigid = False
+    for obj in meshes:
+        resizing.remove_resized_keys(obj)
+    api.clear_cache()
+
+
 def test_fresh_keys_follow_matching():
     # For two bodies, what matches them besides their shapes counts too: their triangles, the UV maps matching them
     # and the parts their groups tell for a match by shape. One body's sizes and keys go by its positions alone, so

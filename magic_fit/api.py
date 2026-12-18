@@ -381,6 +381,11 @@ class _Sizes:
         around = []
         if self.cover is not None:
             around += [self.points, self.cover]
+            # Rigid parts move whole, and the others are pushed back out over where they end up. Counted only when
+            # there are some, so keys made before this counted, with none, stay as they are.
+            rigid = self.rigid >= 0
+            if rigid.any():
+                around.append(rigid)
         if self.bound.any():
             held = self.bound > 0.0
             around += [self.points[held], self.bound[held], self.faces if self.faces is not None else np.zeros(0)]
