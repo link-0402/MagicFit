@@ -45,3 +45,4 @@ def unregister():
     operators.clear_follow_cache()
     facing.clear_cache()
     api.clear_cache()
+    squishing.clear_cache()

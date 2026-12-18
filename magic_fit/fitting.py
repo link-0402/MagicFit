@@ -956,9 +956,24 @@ class BodySurface:
         scale = (1.0 / (spread * (2.0 * gap + spread))).astype(np.float32)
         gap_squared = np.square(gap).astype(np.float32)
         total = np.zeros((count, 7))
-        # Blocks of points close together (sorted by cells ``spread`` wide), each against the body
-        # around it only.
-        order = np.lexsort(np.floor(points / spread).T[::-1])
+        # Blocks of points close together, each against the body around it only: cells ``spread`` wide
+        # in Morton (z-order), so each block is compact in all three axes rather than a long column that
+        # reaches much of the body. (Cells past 21 bits along an axis wrap: blocks only get less compact.)
+        # One block needs no order.
+        order = np.arange(count)
+        if count > SMOOTHED_CHUNK:
+            cells = np.floor(points / spread).astype(np.int64)
+            key = np.zeros(count, dtype=np.int64)
+            for axis in range(3):
+                # The cell's bits along the axis, spread to every third bit.
+                x = (cells[:, axis] - cells[:, axis].min()) & 0x1fffff
+                x = (x | (x << 32)) & 0x1f00000000ffff
+                x = (x | (x << 16)) & 0x1f0000ff0000ff
+                x = (x | (x << 8)) & 0x100f00f00f00f00f
+                x = (x | (x << 4)) & 0x10c30c30c30c30c3
+                x = (x | (x << 2)) & 0x1249249249249249
+                key |= x << axis
+            order = np.argsort(key, kind="stable")
         for first in range(0, count, SMOOTHED_CHUNK):
             rows = order[first:first + SMOOTHED_CHUNK]
             part = points[rows]

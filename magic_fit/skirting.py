@@ -41,7 +41,7 @@ import numpy as np
 from mathutils import Vector
 from mathutils.interpolate import poly_3d_calc
 
-from . import fitting, goals, painting, straighten
+from . import fitting, goals, hairing, painting, straighten
 from .goals import DEFAULT_MAX_GROUPS, smoothstep
 
 # Skirt bones: j_sk_<position>_<segment>_<side>.
@@ -428,16 +428,18 @@ class AutoTest:
         count = len(geometry.co)
         weights = np.zeros((count, len(names)))
         if geometry.weights is not None:
-            rows = geometry.weights
+            for index, row in enumerate(geometry.weights):
+                for group, weight in row:
+                    k = column.get(group)
+                    if k is not None:
+                        weights[index, k] = weight
         elif len(body.data.vertices) == count:
-            rows = (((elem.group, elem.weight) for elem in vert.groups) for vert in body.data.vertices)
-        else:
-            rows = ()
-        for index, row in enumerate(rows):
-            for group, weight in row:
-                k = column.get(group)
-                if k is not None:
-                    weights[index, k] = weight
+            sizes, groups, values = hairing.deform_weights(body)
+            lookup = np.full(max(len(body.vertex_groups), int(groups.max(initial=-1)) + 1), -1, dtype=np.int64)
+            lookup[list(column)] = list(column.values())
+            k = lookup[groups]
+            kept = k >= 0
+            weights[np.repeat(np.arange(count), sizes)[kept], k[kept]] = values[kept]
         used = [name for k, name in enumerate(names) if weights[:, k].any()]
         if not used:
             raise SkirtError("Auto needs a body weighted to the butt or thighs (iv_shiri, j_asi_a...)")

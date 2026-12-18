@@ -41,7 +41,9 @@ Like `painting`, nothing here depends on the 3D view.
 """
 
 from itertools import chain
+from operator import itemgetter
 
+import bmesh
 import numpy as np
 from mathutils.bvhtree import BVHTree
 
@@ -80,6 +82,9 @@ USE_SCIPY = True
 # `SmoothStroke._fill` reads the weights of this many vertices at a time into one array (a region of a large
 # Reach on a dense mesh holds 100k vertices).
 FILL_CHUNK = 16384
+# It reads the weights of the whole mesh at once (through bmesh) when it needs more than this share of its vertices
+# not read yet, rather than vertex by vertex.
+FILL_WHOLE = 0.25
 _direct = []  # [(scipy.sparse, splu)] once imported, [None] when there's no SciPy
 
 
@@ -676,8 +681,7 @@ class SmoothStroke(goals.GoalStroke):
         size = np.bincount(owner, minlength=len(nodes))
         source = self.current if self.accumulate else self.start
         members = self.members[positions].tolist()
-        for vert in members:
-            self._read(vert)
+        self._read_many(members)
         block = np.zeros((len(nodes), len(self.columns)))
         confidence = np.zeros(len(nodes))
         for start in range(0, len(members), FILL_CHUNK):
@@ -694,6 +698,29 @@ class SmoothStroke(goals.GoalStroke):
         self.table[nodes] = block
         self.confidence[nodes] = confidence
         self.known[nodes] = True
+
+    def _read_many(self, verts):
+        """`_read` each of ``verts``. Many of them come from one read of the whole mesh: the same weights, as
+        the stroke has written only to vertices it read before."""
+        current, start = self.current, self.start
+        missing = [vert for vert in verts if vert not in current]
+        if len(missing) <= FILL_WHOLE * len(self.mesh.vertices):
+            for vert in missing:
+                self._read(vert)
+            return
+        # Through bmesh's deform layer, which Python reads far faster than ``MeshVertex.groups`` (and which,
+        # unlike those, doesn't give a mesh never weighted a deform layer).
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(self.mesh)
+            layer = bm.verts.layers.deform.active
+            deform = list(map(itemgetter(layer), bm.verts)) if layer is not None else None
+            for vert in missing:
+                weights = dict(deform[vert].items()) if deform is not None else {}
+                current[vert] = weights
+                start[vert] = dict(weights)
+        finally:
+            bm.free()
 
     def _smooth(self, nodes):
         """Work out the smoothed weights of ``nodes``: what the weights around them make of them."""

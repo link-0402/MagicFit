@@ -78,21 +78,42 @@ def _armatures(objects):
     return result
 
 
+def _at_rest(arm, depsgraph):
+    """Whether the pose of the armature object ``arm`` leaves every bone exactly where it rests (whatever
+    its transforms, constraints and drivers make of it), so it deforms everything exactly as its rest
+    position does. Armatures with B-Bones never are: their curves have pose settings of their own."""
+    arm_eval = arm.evaluated_get(depsgraph)
+    pose, bones = arm_eval.pose, arm_eval.data.bones
+    if pose is None or len(pose.bones) != len(bones) or any(bone.bbone_segments > 1 for bone in bones):
+        return False
+    count = len(bones)
+    posed = np.empty(16 * count, dtype=np.float32)
+    rest = np.empty(16 * count, dtype=np.float32)
+    pose.bones.foreach_get("matrix", posed)
+    bones.foreach_get("matrix_local", rest)
+    index = {bone.name: k for k, bone in enumerate(bones)}
+    order = [index.get(bone.name, -1) for bone in pose.bones]
+    return -1 not in order and np.array_equal(posed.reshape(count, 16), rest.reshape(count, 16)[order])
+
+
 def rest_geometry(context, objects, sources):
     """`read_geometry` of each of ``objects`` (with the matching ``sources``) with the armatures that
     deform them in their rest position: what the mesh looks like before posing and bone scaling. Poses
-    are put back right after."""
+    are put back right after. Armatures whose pose leaves every bone at rest stay as they are: switching
+    them would give the same meshes, after evaluating them all again."""
     switched = []
     try:
+        depsgraph = context.evaluated_depsgraph_get()
         for arm in _armatures(objects):
             data = arm.data
-            if data.pose_position == 'POSE' and data not in switched:
+            if data.pose_position == 'POSE' and data not in switched and not _at_rest(arm, depsgraph):
                 try:
                     data.pose_position = 'REST'
                 except (AttributeError, TypeError, RuntimeError):
                     continue  # read-only (linked) armature: judge as displayed
                 switched.append(data)
-        depsgraph = context.evaluated_depsgraph_get()
+        if switched:
+            depsgraph = context.evaluated_depsgraph_get()
         return [read_geometry(obj, depsgraph, source=source) for obj, source in zip(objects, sources)]
     finally:
         for data in switched:

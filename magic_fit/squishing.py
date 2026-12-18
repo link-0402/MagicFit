@@ -176,6 +176,29 @@ def _welded_surface(co, tris, distance):
     return body, body._weld[groups]
 
 
+# The skin of the last move, kept for the next one until its shape changes: (positions, triangles, weld
+# distance, (the surface, vertex -> welded vertex, its smoothed normals)). Nothing changes them later.
+_skin_cache = None
+
+
+def _skin(co, tris, distance):
+    """`_welded_surface` of the body and its `smoothed_normals`, the same as the last move's when the body is."""
+    global _skin_cache
+    entry = _skin_cache
+    if (entry is not None and entry[2] == distance and np.array_equal(entry[0], co) and
+            np.array_equal(entry[1], tris)):
+        return entry[3]
+    body, weld = _welded_surface(co, tris, distance)
+    skin = body, weld, smoothed_normals(body, NORMAL_SMOOTH)
+    _skin_cache = (co.copy(), tris.copy(), distance, skin)
+    return skin
+
+
+def clear_cache():
+    global _skin_cache
+    _skin_cache = None
+
+
 class _Cover:
     """The clothing over each vertex of the skin (``body``, a `fitting.BodySurface`, with its smoothed
     ``normals``): the clothing (positions ``cloth_co``, triangles ``cloth_tris``) that moves, where it lies over
@@ -340,8 +363,8 @@ class SquishMove:
         )
         self.cloth_rest = cloth_co = shape[n:]
         cloth_tris = tris[tris[:, 0] >= n] - n
-        self.body, self.weld = body, weld = _welded_surface(shape[:n], tris[tris[:, 0] < n], weld_distance)
-        self.normals = smoothed_normals(body, NORMAL_SMOOTH)
+        body, weld, self.normals = _skin(shape[:n], tris[tris[:, 0] < n], weld_distance)
+        self.body, self.weld = body, weld
         count = len(body.co)
         # The vertices that stay put: those that may not move, and the ones welded to them (see `moving.FitMove`).
         self.fixed = fixed = self.move.fixed[self.move.weld]
