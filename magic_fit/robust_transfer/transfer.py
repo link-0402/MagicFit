@@ -270,6 +270,21 @@ def weld_distance(settings):
     return max(weld, weighttransfer.BRIDGE_WELD)
 
 
+def welded(batch, settings):
+    """weighttransfer.find_vertex_merge_map of the vertices of the targets ``batch`` joined, at weld_distance.
+    Worked out once per transfer: the first target keeps it for these vertex arrays (matching, trust, the
+    solve, Hem Follow, the sides and the crotch all weld them alike)."""
+    vertices = [target['vertices'] for target in batch]
+    distance = weld_distance(settings)
+    known = batch[0].setdefault('merge_maps', [])
+    for arrays, at, merge in known:
+        if at == distance and len(arrays) == len(vertices) and all(a is b for a, b in zip(arrays, vertices)):
+            return merge
+    merge = weighttransfer.find_vertex_merge_map(np.concatenate(vertices), distance)
+    known.append((vertices, distance, merge))
+    return merge
+
+
 def digit_columns(names):
     """Which of the body's groups ``names`` are finger or toe bones (weighttransfer.DIGIT_BONE)."""
     return np.array([bool(weighttransfer.DIGIT_BONE.match(name)) for name in names], dtype=bool)
@@ -290,9 +305,10 @@ def match_target(target, source_vertices, source_triangles, source_normals,
     # In a crease, the middle takes both walls' weights, and so does all of a part spanning it edge-on, so a
     # part wedged in it (a thong in the butt cleft) doesn't follow whichever wall it happened to match or
     # reach with an edge. Not between fingers and toes: a glove finger keeps its own.
-    spans = weighttransfer.crease_bridges(
-        target['vertices'], target['triangles'], match.points, match.distances, cosines,
-        weighttransfer.find_vertex_merge_map(target['vertices'], weld_distance(settings)))
+    # Kept as found (``bridges``) for the trust and sitting, which work it out the same way.
+    bridges = weighttransfer.crease_bridges(
+        target['vertices'], target['triangles'], match.points, match.distances, cosines, welded([target], settings))
+    spans = bridges.copy()
     # Not cast at all for fingers and toes: between_walls leaves vertices spanning nothing as they are.
     spans[digit_share >= weighttransfer.DIGIT_SHARE[0]] = 0.0
     # The skin's own weights, before the walls are blended in (between_walls returns a copy): split_like_skin.
@@ -311,7 +327,7 @@ def match_target(target, source_vertices, source_triangles, source_normals,
     # prepare_batch works it out again over meshes sharing a solve.
     target.update(weights=match.weights, masked=masked, outward=outward, digit_share=digit_share,
                   distances=match.distances, cosines=cosines, points=match.points, point_normals=match.normals,
-                  closest_weights=match.weights.copy(), skin_weights=skin_weights, spans=spans)
+                  closest_weights=match.weights.copy(), skin_weights=skin_weights, spans=spans, bridges=bridges)
     bridge_trust([target], settings)
     if strides is not None:
         # Where the body touches the mesh from outside, there's no leg under it to follow.
@@ -347,7 +363,10 @@ def bridge_trust(batch, settings):
         np.concatenate([t['distances'] for t in batch]), np.concatenate([t['cosines'] for t in batch]),
         np.concatenate([t['points'] for t in batch]), weighttransfer.BRIDGE_SOFT_LENGTH,
         weld_distance(settings), MAX_DISTANCE,
-        np.concatenate([t.get('digit_share', np.zeros(len(t['vertices']))) for t in batch]))
+        np.concatenate([t.get('digit_share', np.zeros(len(t['vertices']))) for t in batch]),
+        welded(batch, settings),
+        # Meshes welded together can bridge across each other: worked out again for them.
+        batch[0].get('bridges') if len(batch) == 1 else None)
     for target, start, end in zip(batch, offsets, offsets[1:]):
         trust = confidence[start:end].copy()
         faceless = np.ones(len(trust), dtype=bool)
@@ -374,6 +393,7 @@ def prepare_batch(batch, settings):
         np.concatenate([t['outward'] for t in batch]) if all('outward' in t for t in batch) else None,
         # How high each vertex lies above the body, so layers of one part are linked too.
         np.concatenate([t['distances'] for t in batch]) if all('distances' in t for t in batch) else None,
+        welded(batch, settings),
     )
     return domain, offsets
 
@@ -430,8 +450,7 @@ def follow_hems(batch, domain, settings, partial):
         ends = np.cumsum([0] + [len(t['vertices']) for t in group])
         vertices = np.concatenate([t['vertices'] for t in group])
         triangles = np.concatenate([t['triangles'] + offset for t, offset in zip(group, ends)])
-        merge_map = weighttransfer.find_vertex_merge_map(
-            vertices, max(weld_distance(settings), weighttransfer.BRIDGE_WELD))
+        merge_map = welded(group, settings)
         strides = group[0]['strides']
         joined = {key: np.concatenate([t[key] for t in group]) for key in (
             'normals', 'points', 'point_normals', 'distances', 'cosines', 'closest_weights', 'weights', 'leg_share')}
@@ -442,7 +461,7 @@ def follow_hems(batch, domain, settings, partial):
         pull = np.maximum(pull, weighttransfer.flex_follow(
             vertices, triangles, merge_map, *(joined[key] for key in (
                 'points', 'point_normals', 'distances', 'cosines', 'closest_weights', 'weights')),
-            strides.get('flex', [])))
+            strides.get('flex', []), group[0].get('bridges') if len(group) == 1 else None))
         for position, start, end in zip(members, ends, ends[1:]):
             pulls[position] = pull[start:end]
     # With a template (see cplus_follow), anywhere its skin would pass through the mesh.
@@ -488,7 +507,7 @@ def follow_hems(batch, domain, settings, partial):
     confidence = np.concatenate(confidences)
     before = np.concatenate([target_confidence(t) for t in batch])
     loose = weighttransfer.torn_pins(
-        triangles, weighttransfer.find_vertex_merge_map(vertices, weld_distance(settings)), prior,
+        triangles, welded(batch, settings), prior,
         np.concatenate([t['weights'] for t in batch]), confidence >= 1, (confidence >= 1) & (before < 1))
     if np.any(loose):
         prior, confidences = held([np.where(loose[start:end], 0.0, template)
@@ -634,7 +653,7 @@ def keep_sides(target, names, settings):
     # In world units: an armature scaled as a whole scales its x
     x = sign * (vertices @ inverse[0, :3] + inverse[0, 3]) * np.linalg.norm(np.asarray(frame)[:3, 0])
     triangles = np.asarray(target['triangles'], dtype=np.int64).reshape(-1, 3)
-    merge = weighttransfer.find_vertex_merge_map(vertices, weld_distance(settings))
+    merge = welded([target], settings)
     clusters = int(merge.max()) + 1 if len(merge) else 0
     joined = merge[triangles]
     graph = sparse.coo_matrix((np.ones(3 * len(joined)), (np.r_[joined[:, 0], joined[:, 1], joined[:, 2]],
@@ -687,8 +706,7 @@ def smooth_crotch(target, settings):
         solved = solved & (target['strength'] > 0)
     weights = target['weights']
     smoothed = weighttransfer.smooth_crotch(
-        target['vertices'], target['triangles'],
-        weighttransfer.find_vertex_merge_map(target['vertices'], weld_distance(settings)), weights,
+        target['vertices'], target['triangles'], welded([target], settings), weights,
         strides['hips'], strides['knees'], strides['down'], solved)
     changed = int(np.count_nonzero(np.any(smoothed != weights, axis=1)))
     weights[:] = smoothed
@@ -777,8 +795,6 @@ def stage_weights(target, names, included, apply_mask=False, clear_others=False)
     an imported mod's skirt bones) are cleared where the transfer writes, so they neither stay on top
     of the new weights nor get normalized into them."""
     obj = target['obj']
-    current = {g.name: w.copy() for g, w in zip(obj.vertex_groups, util.get_groups_arr(obj).T)}
-    final = {name: w.copy() for name, w in current.items()}
     mask = np.ones(len(obj.data.vertices))
     object_settings = obj.magic_fit_transfer
     if apply_mask and util.is_group_valid(obj.vertex_groups, object_settings.vertex_group):
@@ -787,6 +803,15 @@ def stage_weights(target, names, included, apply_mask=False, clear_others=False)
             mask = 1 - mask
     if 'strength' in target:
         mask *= target['strength'] * target['supported']
+    transferred = {name for name, use in zip(names, included) if use}
+    # Reading the current weights (a Python pass over every vertex) is skipped when nothing keeps any of them:
+    # the whole mesh is written and every group is replaced or cleared.
+    kept = (np.any(mask < 1) or any(
+        group.lock_weight or not (group.name in transferred or (clear_others and is_deform_group(target, group.name)))
+        for group in obj.vertex_groups))
+    current = ({g.name: w.copy() for g, w in zip(obj.vertex_groups, util.get_groups_arr(obj).T)} if kept
+               else {g.name: np.zeros(len(mask), dtype=np.float32) for g in obj.vertex_groups})
+    final = {name: w.copy() for name, w in current.items()}
     writable = set()
     for index, name in enumerate(names):
         group = obj.vertex_groups.get(name)
@@ -800,7 +825,6 @@ def stage_weights(target, names, included, apply_mask=False, clear_others=False)
         final[name][(mask > 0) & (final[name] < 1e-5)] = 0
         writable.add(name)
     if clear_others:
-        transferred = {name for name, use in zip(names, included) if use}
         for group in obj.vertex_groups:
             if group.name in transferred or group.lock_weight or not is_deform_group(target, group.name):
                 continue

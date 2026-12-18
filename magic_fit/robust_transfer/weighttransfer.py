@@ -511,7 +511,7 @@ def crease_bridges(vertices, triangles, points, distances, cosines, merge_map):
 
 
 def bridge_confidence(vertices, triangles, distances, cosines, points=None, soft_length=BRIDGE_SOFT_LENGTH,
-                      weld_distance=BRIDGE_WELD, max_distance=np.inf, digits=None):
+                      weld_distance=BRIDGE_WELD, max_distance=np.inf, digits=None, merge_map=None, bridge=None):
     """Trust in each vertex's closest-point match, in [BRIDGE_FLOOR, 1].
 
     The solver pulls a weakly matched vertex towards its match with its area times t / (1 - t) /
@@ -537,6 +537,8 @@ def bridge_confidence(vertices, triangles, distances, cosines, points=None, soft
     BRIDGE_BORDER_ZERO_ANGLE: a hem along a thigh follows it, while a strap across a crease still blends.
     Coincident vertices (within weld_distance, at least BRIDGE_WELD) share their normals' agreement, so
     split seams get the same input on both sides. Matches farther than max_distance only get the floor.
+    ``merge_map`` (find_vertex_merge_map at that distance) and ``bridge`` (crease_bridges with these inputs),
+    when the caller has them already, aren't worked out again.
     """
     V = np.asarray(vertices, dtype=np.float64)
     distances = np.asarray(distances, dtype=np.float64)
@@ -544,11 +546,13 @@ def bridge_confidence(vertices, triangles, distances, cosines, points=None, soft
     raw = np.nan_to_num(np.asarray(cosines, dtype=np.float64), nan=0.0)
     if not (np.isfinite(soft_length) and soft_length > 0):
         raise ValueError("The trust needs a positive soft length")
-    merge_map = find_vertex_merge_map(V, max(weld_distance, BRIDGE_WELD))
+    if merge_map is None:
+        merge_map = find_vertex_merge_map(V, max(weld_distance, BRIDGE_WELD))
     sizes = np.bincount(merge_map).astype(np.float64)
     cosines = (np.bincount(merge_map, weights=np.clip(raw, 0.0, 1.0)) / sizes)[merge_map]
-    bridge = (crease_bridges(V, triangles, points, distances, raw, merge_map) if points is not None
-              else np.zeros(len(V)))
+    if bridge is None:
+        bridge = (crease_bridges(V, triangles, points, distances, raw, merge_map) if points is not None
+                  else np.zeros(len(V)))
     softness = SKIN_SOFTNESS + (BRIDGE_SOFTNESS - SKIN_SOFTNESS) * bridge
     full, zero = np.cos(np.radians(BRIDGE_FULL_ANGLE)), np.cos(np.radians(BRIDGE_ZERO_ANGLE))
     agreement = _smoothstep((cosines - zero) / (full - zero))
@@ -836,20 +840,39 @@ def flex_poses(names, rest, parents, front, down=(0.0, 0.0, -1.0)):
             for bones in ((legs[0],), (legs[1],), tuple(legs))]
 
 
+def _blend(weights, parts):
+    """Each row's blend of ``parts`` (one array per weight column) by its positive ``weights``, over the
+    columns any row has weight in. One sparse product instead of a pass per column: 0.15 to 0.07 s per
+    follow_needed pose on 81k vertices."""
+    used = np.flatnonzero(weights.any(axis=0))
+    shape = parts.shape[1:]
+    if not len(used):
+        return np.zeros((len(weights),) + shape)
+    positive = weights[:, used]
+    rows = sp.sparse.csr_matrix(np.where(positive > 0, positive, 0))
+    return np.asarray(rows @ parts[used].reshape(len(used), -1)).reshape((len(weights),) + shape)
+
+
+def _skin_matrices(weights, matrices):
+    """Each row's skinning matrix (3 x 4): ``matrices`` (4 x 4 per weight column) blended by its weights."""
+    return _blend(weights, np.asarray(matrices, dtype=np.float64)[:, :3, :])
+
+
+def _skin_with(points, blended):
+    """``points`` moved by their skinning matrices (_skin_matrices)."""
+    return np.einsum('nij,nj->ni', blended[:, :, :3], points) + blended[:, :, 3]
+
+
 def _skin(points, weights, matrices):
-    homogeneous = np.hstack((points, np.ones((len(points), 1))))
-    out = np.zeros((len(points), 3))
-    for column in np.flatnonzero(weights.any(axis=0)):
-        rows = weights[:, column] > 0
-        out[rows] += weights[rows, column, np.newaxis] * (homogeneous[rows] @ matrices[column].T)[:, :3]
-    return out
+    return _skin_with(points, _skin_matrices(weights, matrices))
 
 
 def _skin_normals(normals, weights, matrices):
-    out = np.zeros_like(normals)
-    for column in np.flatnonzero(weights.any(axis=0)):
-        rows = weights[:, column] > 0
-        out[rows] += weights[rows, column, np.newaxis] * (normals[rows] @ np.linalg.inv(matrices[column][:3, :3]))
+    used = np.flatnonzero(weights.any(axis=0))
+    inverse = np.zeros((len(matrices), 3, 3))
+    # Only the columns in use: another column's matrix may be singular (a bone scaled to nothing).
+    inverse[used] = np.linalg.inv(np.asarray(matrices, dtype=np.float64)[used, :3, :3])
+    out = np.einsum('nj,nji->ni', normals, _blend(weights, inverse))
     return out / np.maximum(np.linalg.norm(out, axis=1, keepdims=True), np.finfo(np.float64).tiny)
 
 
@@ -908,9 +931,11 @@ def follow_needed(vertices, points, point_normals, matched, solved, poses):
     follow, current = _normalized_rows(matched), _normalized_rows(solved)
     needed = np.zeros(len(x))
     for matrices in poses:
-        body = _skin(p, follow, matrices)
+        # The closest-point weights' matrices move both the skin and the vertex.
+        following = _skin_matrices(follow, matrices)
+        body = _skin_with(p, following)
         body_normals = _skin_normals(n, follow, matrices)
-        keep = np.einsum('ij,ij->i', _skin(x, follow, matrices) - body, body_normals)
+        keep = np.einsum('ij,ij->i', _skin_with(x, following) - body, body_normals)
         gap = np.einsum('ij,ij->i', _skin(x, current, matrices) - body, body_normals)
         margin = np.maximum(HEM_MARGIN * keep, HEM_MIN_GAP)
         short = (gap < margin) & (keep - gap > 1e-5)
@@ -921,10 +946,11 @@ def follow_needed(vertices, points, point_normals, matched, solved, poses):
 
 
 def flex_follow(vertices, triangles, merge_map, points, point_normals, distances, cosines, matched, solved,
-                poses):
+                poses, bridge=None):
     """follow_needed for sitting (``poses``, see flex_poses) on every vertex with closest-point weights
     ``matched`` and ``solved`` weights, as much where the mesh bridges a crease as HEM_FLEX_BRIDGE allows
-    (crease_bridges, with ``points``, ``distances``, ``cosines`` and ``merge_map`` as for it)."""
+    (crease_bridges, with ``points``, ``distances``, ``cosines`` and ``merge_map`` as for it, or ``bridge``
+    when the caller has it already)."""
     pull = np.zeros(len(vertices))
     rows = np.flatnonzero((np.asarray(matched).sum(axis=1) > 0) & (np.asarray(solved).sum(axis=1) > 0))
     if not len(rows) or not poses:
@@ -932,7 +958,8 @@ def flex_follow(vertices, triangles, merge_map, points, point_normals, distances
     pull[rows] = follow_needed(vertices[rows], points[rows], point_normals[rows], matched[rows], solved[rows],
                                poses)
     if np.any(pull > 0):
-        bridge = crease_bridges(vertices, triangles, points, distances, cosines, merge_map)
+        if bridge is None:
+            bridge = crease_bridges(vertices, triangles, points, distances, cosines, merge_map)
         pull *= 1 - (1 - HEM_FLEX_BRIDGE) * bridge
     return pull
 
@@ -1374,7 +1401,7 @@ def _link_loose_parts(V, F, L, mass, anchors, normals=None, heights=None):
 
 
 def prepare_inpainting(V2, F2, W2, Matched, mode, virtual_merge_distance=0.0,
-                       confidence=None, soft_length=0.0, normals=None, heights=None):
+                       confidence=None, soft_length=0.0, normals=None, heights=None, merge_map=None):
     """Build the actual solver graph, shared by solving and loose-part selection.
 
     Matched vertices are exact constraints. Other vertices with a positive
@@ -1389,7 +1416,8 @@ def prepare_inpainting(V2, F2, W2, Matched, mode, virtual_merge_distance=0.0,
     outward_normals, zero where they don't count) when given, and layers of one
     part linked too with the vertices' ``heights`` above the body (their match
     distances). True and False stand for 'POINT' and 'SURFACE', like the
-    standalone add-on's point_cloud flag.
+    standalone add-on's point_cloud flag. ``merge_map``: find_vertex_merge_map of the vertices at
+    virtual_merge_distance, when the caller has it already; used when that is the weld distance.
     """
     if isinstance(mode, bool):
         mode = 'POINT' if mode else 'SURFACE'
@@ -1436,7 +1464,8 @@ def prepare_inpainting(V2, F2, W2, Matched, mode, virtual_merge_distance=0.0,
     if mode != 'SURFACE':
         diagonal = np.linalg.norm(V.max(axis=0) - V.min(axis=0))
         weld_distance = max(weld_distance, POINT_WELD_TOLERANCE * diagonal)
-    merge_map = find_vertex_merge_map(V, weld_distance)
+    if merge_map is None or weld_distance != virtual_merge_distance:
+        merge_map = find_vertex_merge_map(V, weld_distance)
     V, F, W, matched, confidence = _collapse_vertices_for_inpainting(
         V, F, W, matched, merge_map, confidence)
     n = len(V)
