@@ -1193,9 +1193,9 @@ def test_custom_brush():
         chain.light = True
     lighter = hairing.build_stroke(bpy.context, obj, settings)
     # This hair has nothing over the scalp standing off the cap for light chains to change: the key tells.
-    check(lighter.rig.light and hairing._brush_cache[0][-2:] == (lighter.rig.cap_depth, tuple(sorted(lighter.rig.light))),
+    check(lighter.rig.light and hairing._brush_cache[0][0][-2:] == (lighter.rig.cap_depth, tuple(sorted(lighter.rig.light))),
           "own brush: the weights kept are those of the light chains ({})".format(sorted(lighter.rig.light)))
-    # A chain's kind set to Bun and back, its bones where they were: the brush works the weights out again each time.
+    # A chain's kind set to Bun and back, its bones where they were: the brush works the Bun weights out, and back finds the earlier ones kept.
     kind = state.chains[0].kind
     state.chains[0].kind = 'bun'
     bunned = hairing.build_stroke(bpy.context, obj, settings)

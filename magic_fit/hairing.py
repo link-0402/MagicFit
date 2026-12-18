@@ -1080,14 +1080,16 @@ def _solve(size, rows, columns, entries, rhs, guess):
         def multiply(x):
             return matrix @ x
     else:
-        order = np.argsort(rows, kind='stable')
-        rows, columns, entries = rows[order], columns[order], entries[order]
-        starts = np.flatnonzero(np.diff(rows, prepend=-1))
+        # The repeats added up first, as SciPy's matrix does: the links and edges give each entry about three
+        # times (1.2 million for 436,000 on a hair of 37,000 vertices), multiplied at every iteration.
+        cells, at = np.unique(rows * size + columns, return_inverse=True)
+        entries = np.bincount(at.reshape(-1), entries)
+        rows, columns = cells // size, cells % size
 
         def multiply(x):
-            product = np.zeros_like(x)
-            if len(rows):
-                product[rows[starts]] = np.add.reduceat(x[columns] * entries[:, None], starts, axis=0)
+            product = np.empty_like(x)
+            for column in range(x.shape[1]):
+                product[:, column] = np.bincount(rows, entries * x[columns, column], minlength=size)
             return product
 
     return straighten._conjugate_gradient(multiply, rhs, guess, 1.0 / diagonal, LAYER_SOLVE_ITERATIONS,
@@ -1837,21 +1839,24 @@ def build_stroke(context, obj, settings):
 
 
 # The hair weights the brush worked out last, kept for the next stroke on the same hair, until the hair, its
-# other parts' weights or the settings change: holding the layers together takes a moment.
-_brush_cache = None
+# other parts' weights or the settings change: holding the layers together takes a moment. Those of the last
+# few hairs, newest first, so switching between a hair's parts doesn't work them out again at each stroke.
+BRUSH_CACHE_SIZE = 4
+_brush_cache = []
 
 
 def _brush_weights(key, arrays, work_out):
-    global _brush_cache
-    entry = _brush_cache
-    if (entry is not None and entry[0] == key and len(entry[1]) == len(arrays)
-            and all(np.array_equal(old, new) for old, new in zip(entry[1], arrays))):
-        return entry[2]
+    for index, entry in enumerate(_brush_cache):
+        if (entry[0] == key and len(entry[1]) == len(arrays)
+                and all(np.array_equal(old, new) for old, new in zip(entry[1], arrays))):
+            _brush_cache.insert(0, _brush_cache.pop(index))
+            return entry[2]
     weights = work_out()
-    _brush_cache = (key, [np.array(array, copy=True) for array in arrays], weights)
+    # The hair's old weights go: they're for a mesh or other parts it no longer has.
+    _brush_cache[:] = [entry for entry in _brush_cache if entry[0] != key][:BRUSH_CACHE_SIZE - 1]
+    _brush_cache.insert(0, (key, [np.array(array, copy=True) for array in arrays], weights))
     return weights
 
 
 def clear_cache():
-    global _brush_cache
-    _brush_cache = None
+    _brush_cache.clear()
