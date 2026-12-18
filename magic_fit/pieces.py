@@ -488,14 +488,20 @@ def _costs(gaps):
     return np.sort(squares, axis=-1)[..., :kept].mean(axis=-1)
 
 
-def place(points, body_points, body_normals, seed=0):
-    """Where the piece ``points`` (world) sits on the body (``body_points`` with ``body_normals``), moved only.
-    Returns a Placement."""
+def body_tree(body_points):
+    """The cKDTree of ``body_points``, for `place`."""
     from .robust_transfer import dependencies
     dependencies.add_dll_directories()
     from scipy.spatial import cKDTree
 
-    tree = cKDTree(body_points)
+    return cKDTree(body_points)
+
+
+def place(points, body_points, body_normals, seed=0, tree=None):
+    """Where the piece ``points`` (world) sits on the body (``body_points`` with ``body_normals``; ``tree``: their
+    `body_tree`, made here if not given), moved only. Returns a Placement."""
+    if tree is None:
+        tree = body_tree(body_points)
     rng = np.random.default_rng(seed)
     middle = (points.min(axis=0) + points.max(axis=0)) / 2.0
     centred = points - middle
@@ -646,11 +652,12 @@ def place_import(spread, body_points, body_normals, forward=(1.0, 0.0, 0.0)):
     weights = np.array([len(where) for where in spread], dtype=np.float64)
     every = np.concatenate(spread)
     centre = (every.min(axis=0) + every.max(axis=0)) / 2.0
+    tree = body_tree(body_points)
     tried = []
     for degrees in TURNS:
         matrix = turn_about_z(degrees, centre)
         turned = [lineup.apply_matrix(matrix, where) for where in spread]
-        placements = [place(where, body_points, body_normals) for where in turned]
+        placements = [place(where, body_points, body_normals, tree=tree) for where in turned]
         tried.append((degrees, matrix, turned, placements))
     turn = pick_turn([[placement.cost for placement in attempt[3]] for attempt in tried],
                      [[placement.ok for placement in attempt[3]] for attempt in tried], weights, forward)
@@ -1384,7 +1391,7 @@ def line_up(context, meshes, body, stretch, fit, around=True, path=None):
         keys = {}
         for block in obj.data.shape_keys.key_blocks if obj.data.shape_keys is not None else ():
             keys[block.name] = np.empty(len(obj.data.vertices) * 3)
-            block.data.foreach_get("co", keys[block.name])
+            block.points.foreach_get("co", keys[block.name])  # ``data`` is about 100 times slower
         saved.append((obj, obj.matrix_world.copy(), co, keys, obj.data))
         if obj.data.users > 1:
             # Its own mesh, so baking doesn't move the others using it (before loading the body, which removes
@@ -1425,7 +1432,7 @@ def line_up(context, meshes, body, stretch, fit, around=True, path=None):
             # Pieces put together that can't be placed as one (a wrong pair, or pieces too far apart for one place on
             # the body) go back where they were and are placed each on its own, as without seams, and no longer count
             # as put together.
-            units, apart = [], set()
+            units, apart, tree = [], set(), None
             for (members, moves), where, placement in zip(together, spread, placements):
                 if placement.ok or len(members) == 1:
                     units.append((members, where, placement))
@@ -1436,7 +1443,9 @@ def line_up(context, meshes, body, stretch, fit, around=True, path=None):
                         pieces[k].data.transform(Matrix.Translation(Vector(-(matrix[:3, :3] @ move))), shape_keys=True)
                         each[k] = each[k] - move
                     alone = lineup.apply_matrix(matrix, each[k])
-                    units.append(([k], alone, place(alone, points, normals)))
+                    if tree is None:
+                        tree = body_tree(points)
+                    units.append(([k], alone, place(alone, points, normals, tree=tree)))
             joined = [pair for pair in joined if pair[0] not in apart]
             met = [pair for pair in met if pair[0] not in apart]
             middles = [(where.min(axis=0) + where.max(axis=0)) / 2.0 for _members, where, _placement in units]

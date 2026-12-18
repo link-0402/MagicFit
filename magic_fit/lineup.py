@@ -65,7 +65,7 @@ import numpy as np
 from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 
-from . import easing, fitting, resizing, straighten
+from . import easing, fitting, hairing, resizing, straighten
 
 TORSO, NECK, HEAD = "torso", "neck", "head"
 SIDES = ("l", "r")
@@ -755,6 +755,15 @@ class Weights:
         first = np.cumsum([0] + [weights.count for weights in sets])
         return cls(first[-1], names, np.concatenate([w.vertex + f for w, f in zip(sets, first)]),
                    np.concatenate([w.group for w in sets]), np.concatenate([w.weight for w in sets]))
+
+    def rows(self, points):
+        """The weights of only the points ``points`` (indices, ascending), as they are (not normalized again)."""
+        number = np.full(self.count, -1, dtype=np.int64)
+        number[points] = np.arange(len(points))
+        kept = number[self.vertex] >= 0
+        result = Weights(len(points), self.names)
+        result.vertex, result.group, result.weight = number[self.vertex[kept]], self.group[kept], self.weight[kept]
+        return result
 
     def column(self, group):
         """Every point's weight in one group."""
@@ -2046,23 +2055,26 @@ def _evenly(indices, count):
 
 
 class _PartTrees:
-    """Nearest points on a mesh (``points``, ``tris``; ``usable``: which triangles count) for points of given
-    parts: per part a BVH tree of the triangles of the parts it may match (``labels``: part of each
-    triangle), or one tree for all when the parts aren't known (``labels`` None, parts -1)."""
+    """Nearest points on a mesh (``tris``; ``usable``: which triangles count) for points of given parts: per
+    part a BVH tree of the triangles of the parts it may match (``labels``: part of each triangle), or one tree
+    for all when the parts aren't known (``labels`` None, parts -1). The triangles are chosen once; `build`
+    makes the trees on the mesh's points, again whenever they move."""
 
-    def __init__(self, points, tris, labels, parts, usable):
-        self.trees, self.faces = {}, {}
+    def __init__(self, tris, labels, parts, usable):
+        self.trees, self.faces, self.polygons = {}, {}, {}
         for part in ([-1] if labels is None else parts):
             chosen = usable if labels is None else usable & np.isin(labels, list(_NEAR[part]))
             chosen = np.flatnonzero(chosen)
             if len(chosen):
-                # Only the points these triangles use, numbered anew.
-                used = np.zeros(len(points), dtype=bool)
-                used[tris[chosen].ravel()] = True
-                number = np.cumsum(used) - 1
-                self.trees[part] = BVHTree.FromPolygons(points[used].tolist(), number[tris[chosen]].tolist(),
-                                                        all_triangles=True)
                 self.faces[part] = chosen
+                self.polygons[part] = tris[chosen].tolist()
+
+    def build(self, points):
+        """The trees on the mesh's ``points`` (a list: every point, so the triangles keep their numbers; the
+        points they don't use change nothing). Returns itself."""
+        self.trees = {part: BVHTree.FromPolygons(points, polygons, all_triangles=True)
+                      for part, polygons in self.polygons.items()}
+        return self
 
     def nearest(self, queries, parts, reach):
         """The nearest point within ``reach`` to each of ``queries`` (whose parts are ``parts``): (location,
@@ -2315,8 +2327,11 @@ def fit_shape(points, tris, weights, group_parts, body_points, body_tris, body_l
         body_triangle_labels = _triangle_parts(body_tris, np.maximum(body_labels, 0))
         body_usable = ~np.isin(body_triangle_labels, skipped)
         model_query, body_query = labels[model_rows], body_labels[body_rows]
-    body_trees = _PartTrees(body_points, body_tris, body_triangle_labels, model_parts, body_usable)
+    body_trees = _PartTrees(body_tris, body_triangle_labels, model_parts, body_usable).build(body_points.tolist())
     body_parts = [int(part) for part in np.unique(body_query)]
+    # The model's trees are made anew each round, on its points as they've moved: the triangles stay.
+    model_trees = _PartTrees(tris, None if body_labels is None else triangle_labels, body_parts, model_usable)
+    polygons = tris.tolist()
     reach = FIT_REACH * size
 
     changes = np.zeros((count, 9))
@@ -2324,6 +2339,7 @@ def fit_shape(points, tris, weights, group_parts, body_points, body_tris, body_l
     current = np.array(points, dtype=np.float64)
     result = ShapeFit([names[k] for k in fitted], centers, axes, extent)
     for round_ in range(FIT_ROUNDS):
+        listed = current.tolist()
         normals = straighten.vertex_normals(current, tris)
         # The model's points onto the body: its normal, and the gap as how far the model lies out from it.
         found, corners, bary, normal, gap = _match(body_trees, body_points, body_tris, body_normals,
@@ -2334,7 +2350,7 @@ def fit_shape(points, tris, weights, group_parts, body_points, body_tris, body_l
         outside = np.flatnonzero(gap_m > 0.0)
         if len(outside):
             # Only the innermost layer: nothing of the model between the body and the point.
-            whole = BVHTree.FromPolygons(current.tolist(), tris.tolist(), all_triangles=True)
+            whole = BVHTree.FromPolygons(listed, polygons, all_triangles=True)
             ways = current[rows_m[outside]] - target_m[outside]
             distances = np.linalg.norm(ways, axis=1)
             ways /= np.maximum(distances, 1e-12)[:, None]
@@ -2347,9 +2363,7 @@ def fit_shape(points, tris, weights, group_parts, body_points, body_tris, body_l
                     keep[index] = False
             rows_m, normal_m, gap_m, target_m = rows_m[keep], normal_m[keep], gap_m[keep], target_m[keep]
         # The body's points onto the model: the model's normal, and how far it lies out from the body.
-        model_trees = _PartTrees(current, tris, None if body_labels is None else triangle_labels, body_parts,
-                                 model_usable)
-        found, corners_b, bary_b, normal_b, gap_b = _match(model_trees, current, tris, normals,
+        found, corners_b, bary_b, normal_b, gap_b = _match(model_trees.build(listed), current, tris, normals,
                                                            body_points[body_rows], body_query,
                                                            body_normals[body_rows], reach, size)
         rows_b = body_rows[found]
@@ -2541,8 +2555,9 @@ def spread_out(joints):
 
 
 def _key_positions(block):
-    co = np.empty(len(block.data) * 3, dtype=np.float32)
-    block.data.foreach_get("co", co)
+    # Through ``points``: ``data`` gives the same values about 100 times slower.
+    co = np.empty(len(block.points) * 3, dtype=np.float32)
+    block.points.foreach_get("co", co)
     return co.reshape(-1, 3).astype(np.float64)
 
 
@@ -2558,16 +2573,13 @@ def mesh_positions(obj):
 def mesh_weights(obj, names):
     """Weights of the vertices of mesh ``obj`` in the groups ``names`` (rows normalized)."""
     index = {name: k for k, name in enumerate(names)}
-    local = [index.get(group.name, -1) for group in obj.vertex_groups]
-    vertex, group, weight = [], [], []
-    for vert in obj.data.vertices:
-        for element in vert.groups:
-            k = local[element.group] if element.group < len(local) else -1
-            if k >= 0 and element.weight > 0.0:
-                vertex.append(vert.index)
-                group.append(k)
-                weight.append(element.weight)
-    return Weights(len(obj.data.vertices), names, vertex, group, weight)
+    # Each vertex group's place in ``names``, -1 for the others and (the last) for groups no longer there.
+    local = np.array([index.get(group.name, -1) for group in obj.vertex_groups] + [-1], dtype=np.int64)
+    sizes, groups, values = hairing.deform_weights(obj)
+    group = local[np.minimum(groups, len(local) - 1)]
+    kept = (group >= 0) & (values > 0.0)
+    vertex = np.repeat(np.arange(len(sizes)), sizes)
+    return Weights(len(sizes), names, vertex[kept], group[kept], values[kept])
 
 
 def _fill_unweighted(weights, points):
@@ -2981,11 +2993,14 @@ def _write_mesh(obj, part_weights, solution, shape=None, weights=None, rigid=Non
     matrix = _matrix(obj)
     inverse = np.linalg.inv(matrix)
 
-    def moved(local):
-        world = _moved(apply_matrix(matrix, local), part_weights, solution, shape, weights, rigid)
-        if shift is not None:
-            world = world + shift
-        return apply_matrix(inverse, world)
+    def moved(local, rows=None):
+        """``local`` moved: the mesh's points, or only its ``rows`` (indices, ascending)."""
+        if rows is None:
+            world = _moved(apply_matrix(matrix, local), part_weights, solution, shape, weights, rigid)
+            return apply_matrix(inverse, world if shift is None else world + shift)
+        world = _moved(apply_matrix(matrix, local), part_weights[rows], solution, shape,
+                       None if weights is None else weights.rows(rows), None if rigid is None else rigid[rows])
+        return apply_matrix(inverse, world if shift is None else world + shift[rows])
 
     keys = mesh.shape_keys
     if keys is None:
@@ -2993,8 +3008,23 @@ def _write_mesh(obj, part_weights, solution, shape=None, weights=None, rigid=Non
         mesh.vertices.foreach_get("co", co)
         mesh.vertices.foreach_set("co", moved(co.reshape(-1, 3).astype(np.float64)).astype(np.float32).ravel())
     else:
+        # A key moves each point as the basis does, but for the points it moves (and every rigid part they're in,
+        # which turns as a whole): only those are worked out again.
+        basis = _key_positions(keys.reference_key)
+        done = moved(basis)
         for block in keys.key_blocks:
-            result = moved(_key_positions(block)).astype(np.float32).ravel()
+            if block == keys.reference_key:
+                result = done
+            else:
+                local = _key_positions(block)
+                changed = (local != basis).any(axis=1)
+                if rigid is not None:
+                    changed |= np.isin(rigid, rigid[changed & (rigid >= 0)])
+                rows = np.flatnonzero(changed)
+                result = done.copy()
+                if len(rows):
+                    result[rows] = moved(local[rows], rows)
+            result = result.astype(np.float32).ravel()
             block.data.foreach_set("co", result)
             if block == keys.reference_key:
                 mesh.vertices.foreach_set("co", result)
