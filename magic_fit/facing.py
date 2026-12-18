@@ -1094,16 +1094,40 @@ def eye_opening(skin_bvh, eye, step=SCAN_STEP, box=None, anywhere=False):
     if box is not None:
         j0, j1 = int(np.searchsorted(xs, box[0])), int(np.searchsorted(xs, box[1], side="right"))
         i0, i1 = int(np.searchsorted(zs, box[2])), int(np.searchsorted(zs, box[3], side="right"))
+    # Per ray: the skin's distance (inf where it misses) and the eyeball's front (nan where it misses), the same
+    # numbers as `eyeball_front` gives, the sphere's for the whole grid at once.
     direction = Vector(view)
-    for i, z in enumerate(zs[i0:i1], i0):
-        for j, x in enumerate(xs[j0:j1], j0):
-            origin = np.array((x, c[1] - 0.3, z))
-            front = eyeball_front(eye, origin, view)
-            hit = skin_bvh.ray_cast(Vector(origin), direction, 0.6)
-            if hit[0] is not None:
-                hits[i, j] = hit[0]
-            if front is not None:
-                shows[i, j] = hit[0] is None or hit[3] > front + EYEBALL_TOLERANCE
+    y = float(c[1] - 0.3)
+    xl, zl = xs[j0:j1].tolist(), zs[i0:i1].tolist()
+    skin, found, where = [], [], []
+    ball = eye.bvh
+    front = []
+    for z in zl:
+        for x in xl:
+            origin = (x, y, z)
+            hit = skin_bvh.ray_cast(origin, direction, 0.6)
+            if hit[0] is None:
+                skin.append(math.inf)
+            else:
+                where.append(len(skin))
+                skin.append(hit[3])
+                found.append(hit[0])
+            if ball is not None:
+                hit = ball.ray_cast(origin, direction, 1.0)
+                front.append(math.nan if hit[0] is None else hit[3])
+    size = (len(zl), len(xl))
+    if ball is not None:
+        front = np.array(front, dtype=np.float64).reshape(size)
+    else:
+        ox, oy, oz = xs[None, j0:j1] - c[0], y - c[1], zs[i0:i1, None] - c[2]
+        disc = oy * oy - ((ox * ox + oy * oy) + oz * oz - eye.radius * eye.radius)
+        with np.errstate(invalid="ignore"):
+            front = np.where(disc > 0.0, -oy - np.sqrt(disc), np.nan)
+    if found:
+        block = np.full((size[0] * size[1], 3), np.nan)
+        block[where] = np.array(found, dtype=np.float64)
+        hits[i0:i1, j0:j1] = block.reshape(size + (3,))
+    shows[i0:i1, j0:j1] = np.array(skin, dtype=np.float64).reshape(size) > front + EYEBALL_TOLERANCE
     if anywhere:
         return xs, zs, hits, shows
     mask = np.zeros_like(shows)
@@ -4625,7 +4649,7 @@ def rest_points(obj, offset=None):
     keys = mesh.shape_keys
     co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
     if keys is not None and keys.reference_key is not None:
-        keys.reference_key.data.foreach_get("co", co)
+        keys.reference_key.points.foreach_get("co", co)
     else:
         mesh.vertices.foreach_get("co", co)
     points = painting.transform_points(co.reshape(-1, 3).astype(np.float64), obj.matrix_world)
@@ -4671,9 +4695,9 @@ def move_vertices(obj, verts, world_offsets):
         mesh.vertices.foreach_set("co", moved(co))
     else:
         for block in keys.key_blocks:
-            block.data.foreach_get("co", co)
+            block.points.foreach_get("co", co)
             result = moved(co)
-            block.data.foreach_set("co", result)
+            block.points.foreach_set("co", result)
             if block == keys.reference_key:
                 mesh.vertices.foreach_set("co", result)
     mesh.update()
