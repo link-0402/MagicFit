@@ -1440,10 +1440,11 @@ class _EditedPart:
     ``start`` holds the edit positions (object space, the active shape key) when the stroke began and
     ``origin`` the displayed ones (world space). ``inverse`` turns a move of a displayed position into
     the move of the edit position that makes it: one 3x3 matrix, or one per vertex when the mesh is
-    displayed deformed in Edit Mode. ``frozen`` marks vertices that can't be moved (or None).
+    displayed deformed in Edit Mode. ``frozen`` marks vertices that can't be moved (or None). ``bm`` is
+    the edit mesh's BMesh once written to (see `edit_bm`).
     """
 
-    __slots__ = ("obj", "mesh", "first", "count", "start", "origin", "inverse", "frozen")
+    __slots__ = ("obj", "mesh", "first", "count", "start", "origin", "inverse", "frozen", "bm")
 
     def __init__(self, obj, first, start):
         self.obj = obj
@@ -1455,6 +1456,15 @@ class _EditedPart:
         self.origin = painting.transform_points(start.astype(np.float64), matrix)
         self.inverse = np.linalg.inv(matrix[:3, :3])
         self.frozen = None
+        self.bm = None
+
+    def edit_bm(self):
+        """The BMesh of the part's edit mesh, kept until `release_edited`: each time Python lets go of one,
+        Blender takes time in proportion to the whole mesh, which a stroke writing on every mouse move paid
+        every time (a write of 500 vertices of 150k with vertex groups: 26 ms, 0.7 ms with the BMesh kept)."""
+        if self.bm is None or not self.bm.is_valid:
+            self.bm = bmesh.from_edit_mesh(self.mesh)
+        return self.bm
 
     def to_edit(self, indices, co):
         """Edit positions (object space) that display the part's vertices ``indices`` at ``co``."""
@@ -1470,7 +1480,7 @@ class _EditedPart:
         if keys is None:
             return self.origin.copy()
         basis = np.empty(self.count * 3, dtype=np.float32)
-        keys.reference_key.data.foreach_get("co", basis)
+        keys.reference_key.points.foreach_get("co", basis)
         delta = basis.reshape(-1, 3).astype(np.float64) - self.start
         if self.inverse.ndim == 2:
             return self.origin + delta @ np.linalg.inv(self.inverse).T
@@ -1507,17 +1517,16 @@ def _displayed_positions(obj, depsgraph, count):
         obj_eval.to_mesh_clear()
 
 
-def _translate(mesh, offset):
-    bm = bmesh.from_edit_mesh(mesh)
+def _translate(part, offset):
+    bm = part.edit_bm()
     bmesh.ops.translate(bm, vec=offset, verts=list(bm.verts))
-    bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
+    bmesh.update_edit_mesh(part.mesh, loop_triangles=False, destructive=False)
 
 
-def _set_positions(mesh, co):
-    bm = bmesh.from_edit_mesh(mesh)
-    for vert, position in zip(bm.verts, co.tolist()):
+def _set_positions(part, co):
+    for vert, position in zip(part.edit_bm().verts, co.tolist()):
         vert.co = position
-    bmesh.update_edit_mesh(mesh, loop_triangles=True, destructive=False)
+    bmesh.update_edit_mesh(part.mesh, loop_triangles=True, destructive=False)
 
 
 # Per object, how its displayed vertices followed its edit positions at the last probe: (edit
@@ -1578,16 +1587,16 @@ def follow_displayed(context, parts):
             for part, (_shown, step) in probes.items():
                 offset = [0.0, 0.0, 0.0]
                 offset[axis] = step
-                _translate(part.mesh, offset)
+                _translate(part, offset)
             depsgraph = context.evaluated_depsgraph_get()
             for part, (shown, step) in probes.items():
                 follow[part][:, :, axis] = (_displayed_positions(part.obj, depsgraph, part.count) - shown) / step
                 offset = [0.0, 0.0, 0.0]
                 offset[axis] = -step
-                _translate(part.mesh, offset)
+                _translate(part, offset)
     finally:
         for part in probes:
-            _set_positions(part.mesh, part.start)
+            _set_positions(part, part.start)
 
     for part, (shown, _step) in probes.items():
         matrices = follow[part]
@@ -1731,14 +1740,17 @@ class _EditMeshStroke(_BrushStroke):
             context.region is not None and context.region.type == 'WINDOW'
         )
 
-    def _begin(self, context, event, edited, settings):
-        """Set the brush up over ``edited`` (an `_EditedMeshes`), place the first dab, and go modal."""
+    def _begin(self, context, event, edited, settings, bvh=None):
+        """Set the brush up over ``edited`` (an `_EditedMeshes`), place the first dab, and go modal. The brush
+        follows ``bvh``, or a search tree over the visible faces as displayed."""
         for part in edited.unmatched:
             self.report({'WARNING'}, "'{:s}': modifiers shown in Edit Mode change its geometry, so its "
                                      "shape without them is used".format(part.obj.name))
         self.parts = edited.parts
         self.start = edited.start
-        self.bvh = BVHTree.FromPolygons(edited.co.tolist(), edited.visible_tris.tolist(), all_triangles=True)
+        if bvh is None:
+            bvh = BVHTree.FromPolygons(edited.co.tolist(), edited.visible_tris.tolist(), all_triangles=True)
+        self.bvh = bvh
         # Mirroring follows the active mesh's options and axes.
         active = next((part.obj for part in self.parts if part.obj == context.object), self.parts[0].obj)
         self.matrix = active.matrix_world.copy()
@@ -1768,15 +1780,19 @@ class _EditMeshStroke(_BrushStroke):
     def modal(self, context, event):
         if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
             self._stroke_to((event.mouse_region_x, event.mouse_region_y), event.pressure)
-            self._update(context)
+            # More moves queued after this one: the dabs wait in ``pending`` to be written with the last.
+            if event.type == 'MOUSEMOVE':
+                self._update(context)
         elif event.type == self.button and event.value == 'RELEASE':
             self._update(context)
+            release_edited(self.parts)
             return {'FINISHED'} if self.stroke.moved.any() else {'CANCELLED'}
         elif event.type in {'ESC', 'RIGHTMOUSE'} and event.value == 'PRESS':
             moved = np.flatnonzero(self.stroke.moved)
             if len(moved):
                 self._write(moved, self.start[moved])
                 context.area.tag_redraw()
+            release_edited(self.parts)
             return {'CANCELLED'}
         return {'RUNNING_MODAL'}
 
@@ -1820,12 +1836,17 @@ def write_edited(parts, indices, co=None, local_co=None):
             positions = part.to_edit(part_indices - part.first, co[inside])
         else:
             positions = local_co[inside]
-        bm = bmesh.from_edit_mesh(part.mesh)
-        bm.verts.ensure_lookup_table()
-        verts = bm.verts
+        verts = part.edit_bm().verts
+        verts.ensure_lookup_table()
         for index, position in zip((part_indices - part.first).tolist(), positions.tolist()):
             verts[index].co = position
         bmesh.update_edit_mesh(part.mesh, loop_triangles=True, destructive=False)
+
+
+def release_edited(parts):
+    """Let go of the BMeshes the parts kept for writing (see `_EditedPart.edit_bm`), when the stroke ends."""
+    for part in parts:
+        part.bm = None
 
 
 class MAGIC_FIT_OT_body_fit(_EditMeshStroke, bpy.types.Operator):
@@ -1869,7 +1890,12 @@ class MAGIC_FIT_OT_body_fit(_EditMeshStroke, bpy.types.Operator):
             weld_distance=settings.seam_distance,
             fade_distance=settings.fade_distance if settings.use_fade else 0.0,
         )
-        return self._begin(context, event, edited, settings)
+        # With no face hidden, the stroke's search tree over the meshes as it found them is the one the brush
+        # follows: the same positions and triangles, in the same order.
+        bvh = None
+        if self.stroke.layered and len(edited.visible_tris) == len(edited.tris):
+            bvh = self.stroke._tree()
+        return self._begin(context, event, edited, settings, bvh)
 
 
 class MAGIC_FIT_OT_texture_relax(_EditMeshStroke, bpy.types.Operator):
@@ -1997,8 +2023,12 @@ class FitMoveOperator:
         return None
 
     def _apply(self, translation):
-        self.touched = np.union1d(self.touched, self.move.indices)
         write_edited(self.parts, self.touched, self.move.positions(translation, self.touched))
+
+    def _between(self):
+        """The mouse moved, with more moves queued after this one: the move catches up at the last of them
+        (each vertex goes by the latest move alone)."""
+        self.behind = True
 
     def _done(self, translation):
         """The move is confirmed, by ``translation``."""
@@ -2022,6 +2052,7 @@ class FitMoveOperator:
             return {'CANCELLED'}
         control = self._control()
         self._apply(control)
+        release_edited(self.parts)
         self._done(control)
         return {'FINISHED'}
 
@@ -2043,6 +2074,8 @@ class FitMoveOperator:
         self.axis = None
         self.plane = False
         self.translation = Vector((0.0, 0.0, 0.0))
+        # Whether the mouse has moved since the meshes were last written (see `_between`).
+        self.behind = False
         # What the move shows its text in, to clear again wherever the mouse is by then.
         self.area = context.area
         self.workspace = context.workspace
@@ -2072,7 +2105,10 @@ class FitMoveOperator:
             xy = Vector((event.mouse_region_x, event.mouse_region_y))
             self.xy += (xy - self.last_xy) * (PRECISION if event.shift else 1.0)
             self.last_xy = xy
-            self._update(context)
+            if kind == 'MOUSEMOVE':
+                self._update(context)
+            else:
+                self._between()
         elif kind in {'X', 'Y', 'Z'} and value == 'PRESS':
             axis, plane = 'XYZ'.index(kind), event.shift
             if (self.axis, self.plane) == (axis, plane):
@@ -2089,9 +2125,12 @@ class FitMoveOperator:
                 step = PROPORTIONAL_STEP if kind in {'WHEELDOWNMOUSE', 'PAGE_UP'} else 1.0 / PROPORTIONAL_STEP
                 tool.proportional_size = self.move.size * step
                 self.move.set_proportional(tool.proportional_size, tool.proportional_edit_falloff)
+                self.touched = np.union1d(self.touched, self.move.indices)
                 self._update(context)
         elif ((kind in {'RET', 'NUMPAD_ENTER', 'SPACE'} and value == 'PRESS') or
               (kind == 'LEFTMOUSE' and value == ('RELEASE' if self.release_confirm else 'PRESS'))):
+            if self.behind:
+                self._update(context)
             self._store()
             self._finish(context)
             self._done(np.array(self.translation))
@@ -2125,6 +2164,7 @@ class FitMoveOperator:
         return move - axis * move.dot(axis) if self.plane else axis * move.dot(axis)
 
     def _update(self, context):
+        self.behind = False
         self.translation = self._translation()
         self._apply(np.array(self.translation))
         self._show(context)
@@ -2144,6 +2184,7 @@ class FitMoveOperator:
 
     def _finish(self, context):
         """Take the drawing and the texts down. Safe to call again, and after the area is gone."""
+        release_edited(self.parts)
         handle, self._handle = self._handle, None
         if handle is not None:
             bpy.types.SpaceView3D.draw_handler_remove(handle, 'WINDOW')
@@ -2259,6 +2300,18 @@ class MAGIC_FIT_OT_fit_slide(FitMoveOperator, bpy.types.Operator):
         return np.array(view3d_utils.region_2d_to_vector_3d(self.region, self.rv3d, self.xy))
 
     def _apply(self, translation):
+        self._slide(translation)
+        write_edited(self.parts, self.touched, self.move.co[self.touched])
+
+    def _between(self):
+        # A slide follows the path the mouse leads it along: it goes every step of the way, only writing the
+        # meshes waits for the last move queued.
+        super()._between()
+        self.translation = self._translation()
+        self._slide(np.array(self.translation))
+
+    def _slide(self, translation):
+        """Slide on to where ``translation`` takes the selection."""
         slide = self.move
         along = (getattr(self, "axis", None), getattr(self, "plane", False))
         if along != self.along:
@@ -2288,7 +2341,6 @@ class MAGIC_FIT_OT_fit_slide(FitMoveOperator, bpy.types.Operator):
             else:
                 self.path.append((delta, view))
         self.touched = slide.touched
-        write_edited(self.parts, self.touched, slide.co[self.touched])
 
 
 # Where the meshes were before the Squish moves that left them where they are (see `squishing.Memory`).
