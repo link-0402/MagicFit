@@ -288,9 +288,34 @@ class SizeRun:
         self.skin = []
 
 
+# The last resize's Shared (see resizing.Shared), kept for the next of the same clothing from the same From shape with
+# the same options: Resize run again (to another size, a key deleted) finds the clothing's distances from the body,
+# how it blends the two moves and the body's crease-free copy made (~3-4 s on a 59k-vertex garment). Its entries are
+# found by their exact inputs, so what's reused is what would be made again. Only one is kept (up to a few hundred
+# megabytes with several sizes' first steps); clear_cache lets it go.
+_kept = None
+
+
+def _kept_shared(key, first_steps):
+    """The Shared kept under ``key``, or a new one (with ``first_steps``, see resizing.Shared) kept in its place."""
+    global _kept
+    if _kept is None or _kept[0] != key:
+        # The old one let go before the new one fills.
+        _kept = None
+        _kept = (key, resizing.Shared(first_steps=first_steps))
+    return _kept[1]
+
+
+def clear_cache():
+    """Let go of the kept Shared (see _kept)."""
+    global _kept
+    _kept = None
+
+
 class _Sizes:
     """resize_meshes for ``meshes`` and ``job``, a size at a time: what it reads of the meshes and the From body
-    once and, with ``share`` (for several sizes), what resizing to each size shares (see resizing.Shared)."""
+    once, and what resizing to each size shares (see resizing.Shared), kept for the next resize too (see _kept). With
+    ``share`` (for several sizes), that's the first step's averages too."""
 
     def __init__(self, meshes, job, share=True):
         self.meshes, self.job = meshes, job
@@ -377,7 +402,7 @@ class _Sizes:
             self.mesh_prints.append(resizing.fingerprint(*inputs))
         match = _match_inputs(job, tris)
         self.match_print = [resizing.fingerprint(*match)] if match else []
-        self.shared = resizing.Shared() if share else None
+        self.shared = _kept_shared(resizing._digest(self.source, tris, self.points, job.options(), share), share)
 
     def size(self, size, label, show=False, progress=None):
         """Resize to ``size`` (Size, or None for the To shape alone) into keys named ``label``. Returns (SizeRun,
@@ -1103,7 +1128,8 @@ class Resizer:
             # Given with the first size resized.
             self._notes = notes + self._switch.notes
             self._work = _Sizes(self.clothing, job, share=len(self.sizes) > 1)
-        # What the sizes share is let go once each of them is resized (it can take hundreds of megabytes).
+        # What the sizes share is let go once each of them is resized (it can take hundreds of megabytes), but for the
+        # last resize's, kept for the next (see _kept).
         self._pending = list(self.sizes)
 
     def _sizes(self, sizes):

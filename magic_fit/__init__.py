@@ -44,3 +44,4 @@ def unregister():
     fitting.FitStroke.clear_cache()
     operators.clear_follow_cache()
     facing.clear_cache()
+    api.clear_cache()

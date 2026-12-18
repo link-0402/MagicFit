@@ -194,6 +194,10 @@ class Job:
         self.to_body, self.sized, self.match = None, body, 'AUTO'
         self.bridge = settings["bridge"]
 
+    def options(self):
+        # Read by api._Sizes as part of what it keeps between resizes (from 2026-12-18 on).
+        return (self.match, '', '', None, round(self.bridge, 9), round(self.rigid_size, 9), self.keep_close)
+
     def source_values(self):
         return {}
 

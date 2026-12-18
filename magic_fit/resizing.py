@@ -375,16 +375,16 @@ class _Levels:
         return mean(displacement)[keep]
 
 
-def _weights(points, reach, co, area):
-    """The samples at ``co`` (areas ``area``) within ``reach`` of each of ``points``, weighted by their area
-    and (1 - (distance / reach)^2)^3. Yields, per chunk of the points, (its first point, its size, point
-    in the chunk, sample, weight) for every pair weighing anything, by point."""
+def _chunk_weights(points, reach, co, area):
+    """`_weights` of one chunk: a function of the chunk's first point giving its (first point, size, point in
+    the chunk, sample, weight)."""
     grid = _Grid(co, float(reach.max()))
     # Pairs are worked out in single precision, relative to each point, which is plenty for weights.
     co = co.astype(np.float32)
     area = area.astype(np.float32)
     inverse = (1.0 / reach ** 2).astype(np.float32)
-    for first in range(0, len(points), CHUNK):
+
+    def weights(first):
         chunk = slice(first, first + CHUNK)
         p = points[chunk].astype(np.float32)
         owner, sample = grid.pairs(points[chunk], reach[chunk])
@@ -392,7 +392,40 @@ def _weights(points, reach, co, area):
         falloff = np.maximum(1.0 - np.einsum("ij,ij->i", delta, delta) * inverse[chunk][owner], 0.0)
         near = np.flatnonzero(falloff > 0.0)
         owner, sample, falloff = owner[near], sample[near], falloff[near]
-        yield first, len(p), owner, sample, area[sample] * falloff * falloff * falloff
+        return first, len(p), owner, sample, area[sample] * falloff * falloff * falloff
+    return weights
+
+
+def _weights(points, reach, co, area):
+    """The samples at ``co`` (areas ``area``) within ``reach`` of each of ``points``, weighted by their area
+    and (1 - (distance / reach)^2)^3. Yields, per chunk of the points, (its first point, its size, point
+    in the chunk, sample, weight) for every pair weighing anything, by point."""
+    weights = _chunk_weights(points, reach, co, area)
+    for first in range(0, len(points), CHUNK):
+        yield weights(first)
+
+
+# Chunks of `_each_chunk` run in THREADS threads, each on its own rows of the result, so the result is the same as
+# in one. Line Up's carry of an 80,135-vertex outfit: 15 s in one thread, 8-11 s in 8 (as busy as the machine was),
+# its peak working set 0.35 GB larger; of a 214,975-vertex one 33 s and 19 s, 0.42 GB larger.
+THREADS = 8
+
+
+def _each_chunk(points, reach, co, area, work):
+    """Call ``work(first, size, owner, sample, weight)`` for each chunk of `_weights`, in THREADS threads: it
+    may only write the chunk's own rows of what it fills."""
+    if not len(co):
+        return
+    weights = _chunk_weights(points, reach, co, area)
+    firsts = range(0, len(points), CHUNK)
+    if len(firsts) <= 1:
+        for first in firsts:
+            work(*weights(first))
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(min(THREADS, len(firsts))) as pool:
+        for _done in pool.map(lambda first: work(*weights(first)), firsts):
+            pass
 
 
 def _average(points, reach, samples):
@@ -400,16 +433,16 @@ def _average(points, reach, samples):
     its area and (1 - (distance / reach)^2)^3. Points without any sample in reach don't move."""
     co, area, displacement = samples
     result = np.zeros_like(points)
-    if not len(co):
-        return result
     displacement = displacement.astype(np.float32)
-    for first, size, owner, sample, weight in _weights(points, reach, co, area):
+
+    def work(first, size, owner, sample, weight):
         chunk = slice(first, first + size)
         total = np.bincount(owner, weights=weight, minlength=size)
         moved = displacement[sample]
         for k in range(3):
             result[chunk, k] = np.bincount(owner, weights=weight * moved[:, k], minlength=size)
         result[chunk] /= np.maximum(total, 1e-300)[:, None]
+    _each_chunk(points, reach, co, area, work)
     return result
 
 
@@ -592,9 +625,13 @@ class Shared:
     pass one to each of their ShapeChanges. That's the From shape's clusters and crease-free copy, and for
     the same clothing, its distances from the body, how it blends the two moves (Bridge Creases), the
     first step's averages and Keep Close's measurements. Each is found by the exact values it's made
-    from, so changed inputs just make another."""
+    from, so changed inputs just make another.
 
-    def __init__(self):
+    Without ``first_steps``, the first step is worked out as without a Shared, as for a single size: its
+    kept averages round differently (in single precision), so a single size's keys stay as they were made."""
+
+    def __init__(self, first_steps=True):
+        self.first_steps = first_steps
         self._entries = {}
 
     def get(self, key, make):
@@ -728,7 +765,7 @@ class ShapeChange:
         after = source + (target - source) * ((step + 1) / self.steps)
         used = self._used
         displacement = (after - before)[used]
-        if step == 0 and self._shared is not None:
+        if step == 0 and self._shared is not None and self._shared.first_steps:
             first = clothing.first_step(self, crease_free)
             if first.full:
                 return first.moves(which, area, displacement, levels)
@@ -1134,10 +1171,16 @@ def _blend_shares(points, shares):
     cube = cube.reshape(-1)
     count = np.bincount(cube).astype(np.float64)
     center = np.stack([np.bincount(cube, weights=points[:, k]) for k in range(3)], 1) / count[:, None]
-    values = np.zeros_like(center)
-    values[:, 0] = np.bincount(cube, weights=shares) / count
+    # Averaged as `_average` averages a displacement, on one column.
+    values = (np.bincount(cube, weights=shares) / count).astype(np.float32)
     reach = np.full(len(points), KERNEL_REACH * BRIDGE_BLEND_WIDTH)
-    shares = _average(points, reach, (center, count, values))[:, 0]
+    shares = np.zeros(len(points))
+
+    def work(first, size, owner, sample, weight):
+        total = np.bincount(owner, weights=weight, minlength=size)
+        shares[first:first + size] = (np.bincount(owner, weights=weight * values[sample], minlength=size)
+                                      / np.maximum(total, 1e-300))
+    _each_chunk(points, reach, center, count, work)
     # A point barely blended takes one move alone, which saves working out the other.
     return np.where(shares < 0.01, 0.0, np.where(shares > 0.99, 1.0, shares))
 
@@ -2410,8 +2453,9 @@ def check_shape_match(match, name, other_name):
 # Shapes of Blender meshes
 
 def _key_positions(block):
-    co = np.empty(len(block.data) * 3, dtype=np.float32)
-    block.data.foreach_get("co", co)
+    # Through `points`: the same positions through `data` took ~100x as long (2 ms for a 22k-vertex key).
+    co = np.empty(len(block.points) * 3, dtype=np.float32)
+    block.points.foreach_get("co", co)
     return co.reshape(-1, 3).astype(np.float64)
 
 
@@ -2419,22 +2463,40 @@ def _group_weights(obj, name):
     """Weight of each vertex of ``obj`` in its vertex group ``name`` (0 where it isn't in it), or None
     when Blender applies a shape key limited to that group fully: without such a group, or when the mesh
     was never given any weights."""
-    group = obj.vertex_groups.get(name)
-    if group is None:
-        return None
+    return _groups_weights(obj, [name])[name]
+
+
+def _groups_weights(obj, names):
+    """{name: `_group_weights` of it} for the vertex groups ``names`` of ``obj``, read at once."""
+    result = {name: None for name in names}
+    indices = {}
+    for name in result:
+        group = obj.vertex_groups.get(name)
+        if group is not None:
+            indices[group.index] = name
+    if not indices:
+        return result
     # Read through a BMesh: reading a vertex's groups gives a mesh never given weights a weight layer,
-    # which changes how Blender applies the key.
+    # which changes how Blender applies the key. One BMesh for all of them: making it is most of the time
+    # (15 groups of a 22,500-vertex mesh: 0.26 s one by one, 0.02 s at once).
     import bmesh
     bm = bmesh.new()
     try:
         bm.from_mesh(obj.data)
         layer = bm.verts.layers.deform.active
         if layer is None:
-            return None
-        index = group.index
-        return np.array([vert[layer].get(index, 0.0) for vert in bm.verts], dtype=np.float64)
+            return result
+        weights = {index: np.zeros(len(bm.verts), dtype=np.float64) for index in indices}
+        for vertex, vert in enumerate(bm.verts):
+            for index, weight in vert[layer].items():
+                column = weights.get(index)
+                if column is not None:
+                    column[vertex] = weight
     finally:
         bm.free()
+    for index, name in indices.items():
+        result[name] = weights[index]
+    return result
 
 
 def contributing_keys(obj):
@@ -2471,22 +2533,23 @@ def rest_shape(obj, values=None, groups=None):
             positions[block.name] = _key_positions(block)
         return positions[block.name]
 
-    result = co_of(reference).copy()
+    mixed = []
     for block in keys.key_blocks:
         if block == reference:
             continue
         value = values[block.name] if block.name in values else (0.0 if block.mute else block.value)
-        if value == 0.0:
-            continue
+        if value != 0.0:
+            mixed.append((block, value))
+    # The groups the keys mixed are limited to, those not read before at once.
+    groups = {} if groups is None else groups
+    unread = list(dict.fromkeys(block.vertex_group for block, _value in mixed
+                                if block.vertex_group and block.vertex_group not in groups))
+    if unread:
+        groups.update(_groups_weights(obj, unread))
+    result = co_of(reference).copy()
+    for block, value in mixed:
         delta = co_of(block) - co_of(block.relative_key)
-        weights = None
-        if block.vertex_group:
-            if groups is None:
-                weights = _group_weights(obj, block.vertex_group)
-            else:
-                if block.vertex_group not in groups:
-                    groups[block.vertex_group] = _group_weights(obj, block.vertex_group)
-                weights = groups[block.vertex_group]
+        weights = groups[block.vertex_group] if block.vertex_group else None
         if weights is not None:
             delta *= weights[:, None]
         result += value * delta
@@ -2782,7 +2845,7 @@ def _put_key(obj, block, name, world_co, show):
         block = obj.shape_key_add(name=name, from_mix=False)
         block.value = 0.0
     inverse = np.linalg.inv(np.array(obj.matrix_world, dtype=np.float64))
-    block.data.foreach_set("co", _transform(world_co, inverse).astype(np.float32).ravel())
+    block.points.foreach_set("co", _transform(world_co, inverse).astype(np.float32).ravel())
     block.relative_key = obj.data.shape_keys.reference_key
     stuck = []
     if show:
