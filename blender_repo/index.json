@@ -7,7 +7,7 @@
       "id": "magic_fit",
       "name": "Magic Fit",
       "tagline": "Transfer weights, fit, resize, line up and repair meshes",
-      "version": "1.2.2",
+      "version": "1.3.0",
       "type": "add-on",
       "maintainer": "Luci_xiv",
       "license": [
@@ -30,8 +30,8 @@
         "3.13"
       ],
       "archive_url": "./MagicFit.zip",
-      "archive_size": 33562470,
-      "archive_hash": "sha256:b93796846a09aea5c10e17e632de6bdc5750a6ed99a9beb24b6f9f5fe9c33b4e"
+      "archive_size": 33568628,
+      "archive_hash": "sha256:3cf827f00082d505b9e1d05283686d3b1696b16ad78af980c12709e0b2e5d5ff"
     }
   ]
 }
